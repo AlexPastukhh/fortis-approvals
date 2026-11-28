@@ -129,5 +129,3 @@ def observe_native_ci(c, p, policy, *, expected_main=None):
         and c.list_check_runs(repo,head)==checks and c.get_commit_status(repo,head)==statuses and pr()==row,
         'BOOTSTRAP_CI_CHANGED')
     return ci
-
-

@@ -2763,6 +2763,7 @@ the corrective source is not installed. No added grants or policy waiver.
 The owner must still observe applicable current rules and the actual
 protected pre-merge ceremony. Local tests are not host acceptance.
 Publication, merge, actual accounting, provisioning and installation
-remain separate approvals; the correction's actual HEAD and CI do not
-yet exist. After accepted single delivery the expected first E2 (#290)
-starts at revision 5, subject to actual journal readback.
+remain separate approvals. Exact correction HEAD and mandatory CI must
+be independently verified before the owner Review and merge. After
+accepted single delivery the expected first E2 (#290) starts at revision
+5, subject to actual journal readback.
