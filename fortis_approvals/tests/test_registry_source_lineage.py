@@ -302,6 +302,12 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 boot.verify_bootstrap_backup(pin,root=root)
 
     def test_bootstrap_offline_pair_exact_check_and_lost_ack(self):
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False)
+
+    def test_exceptional_pair_and_subsequent_ordinary_lifecycle(self):
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True)
+
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -359,14 +365,59 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 'proposal':req['proposal'],'authorityDigest':'a'*64,'authorityWitnessDigest':'b'*64,
                 'primaryRecordDigest':'c'*64,'gatewayBackupDigest':'d'*64,
                 'registryBackupDigest':'e'*64,'ownerReviewProofDigest':'f'*64}
+            if exceptional:
+                external=copy.deepcopy(req)
+                pin('_RECOVERY_291',external['observation']['mergeSha'])
+                pin('_RECOVERY_291_HEAD',external['proposal']['headSha'])
+                pin('_RECOVERY_291_TREE',external['proposal']['treeSha'])
+                req=self.merge(number=292,targets=targets)
+                req['proposal'].update(baseSha=src._RECOVERY_291,expectedSourceRevision=4)
+                req['observation']['parents']=[src._RECOVERY_291,req['proposal']['headSha']]
+                external_material={'observation':external['observation'],'ci':{},'body':'external fixture','association':[]}
+                review.update(schemaVersion=2,reviewInputDigest='6'*64,proposal=req['proposal'],external={
+                    'proposal':external['proposal'],'observation':external['observation'],
+                    'materialDigest':sc.digest(external_material),'mergedAt':80,
+                    'preMergeReview':'NOT_PERFORMED','historicalRules':'UNKNOWN','bodyAtMerge':'UNKNOWN'})
             review_pin=write('bootstrap-review.json',sc.canonical(review).encode())
             evidence={'reviewDigest':review_pin,'observation':req['observation'],'ci':{},'body':'fixture','bundleSha256':write('bootstrap-main.bundle',b'fixture-bootstrap')}
+            if exceptional:evidence.update(external=external_material,association=[])
             evidence_pin=write('bootstrap-evidence.json',sc.canonical(evidence).encode())
-            req.update(kind=src.BOOTSTRAP_MIGRATION,parentRequestId=None,evidenceDigest=evidence_pin,
-                operationId=src.bootstrap_migration_id(prev['operationId'],req['observation']['mergeSha']),
-                transition={'schemaVersion':1,'predecessorOperationId':prev['operationId'],
-                    'predecessorEventDigest':prev['eventDigest'],'reviewDigest':review_pin})
-            receipt=append(req)
+            if exceptional:
+                edges=[{k:row[k] for k in ('proposal','observation')} for row in (external,req)]
+                def account(rows=edges):
+                    with self.store._db() as db:
+                        result=src.append_bootstrap_recovery(self.store,db,rows,{},review_digest=review_pin,evidence_digest=evidence_pin)
+                        self.domain._project(db)
+                        return result
+                invalid=copy.deepcopy(edges);invalid[1]['proposal']['expectedSourceRevision']=3
+                with self.assertRaises(Denied):account(invalid)
+                self.assertEqual(self.domain.snapshot()['sourceRevision'],3)
+                with patch.object(src,'_append',wraps=src._append) as original:
+                    def fail_second(*args,**kw):
+                        if args[2]['kind']==src.BOOTSTRAP_RECOVERY_SUCCESSOR:raise OSError('fixture abort')
+                        return original._mock_wraps(*args,**kw)
+                    original.side_effect=fail_second
+                    with self.assertRaisesRegex(OSError,'fixture abort'):account()
+                self.assertEqual(self.domain.snapshot()['sourceRevision'],3)
+                receipts=account()
+                self.assertEqual([r['sourceRevision'] for r in receipts],[4,5])
+                self.assertEqual(account(),receipts)
+                receipt=receipts[-1]
+                for r in receipts:
+                    saved=self.domain.snapshot()['sourceOperations'][r['operationId']]
+                    with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED'):
+                        self.domain.register_source(saved[0])
+                self.assertEqual(self.domain.snapshot()['sourceOperations'][receipts[0]['operationId']][0]['kind'],src.BOOTSTRAP_EXTERNAL_291)
+                self.assertEqual(self.domain.snapshot()['sourceOperations'][receipt['operationId']][0]['transition']['predecessorEventDigest'],receipts[0]['eventDigest'])
+                self.assertEqual(self.component()['desired']['provenance'],'REVIEWED_BOOTSTRAP_RECOVERY_SUCCESSOR')
+                # Normal SQLite close/checkpoint, just as the real offline accounting entrypoint.
+                with self.store._db() as db:self.domain._project(db)
+            else:
+                req.update(kind=src.BOOTSTRAP_MIGRATION,parentRequestId=None,evidenceDigest=evidence_pin,
+                    operationId=src.bootstrap_migration_id(prev['operationId'],req['observation']['mergeSha']),
+                    transition={'schemaVersion':1,'predecessorOperationId':prev['operationId'],
+                        'predecessorEventDigest':prev['eventDigest'],'reviewDigest':review_pin})
+                receipt=append(req)
             write('legacy-release-profile.json',sc.canonical(self.profile).encode())
             write('successor-release-profile.json',sc.canonical(self.successor).encode())
             pins={'legacyWitness':self.witness,'transitionDigest':self.pin,
@@ -502,7 +553,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             self.assertEqual(sealed['profileDigest'],sc.digest(mc.staged_registry_profile(cfg,
                 handoff=final['handoff'],staged_record=final['record'])))
             self.assertEqual(before_files,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in config_root.iterdir()})
-            self.assertEqual(self.domain.snapshot()['snapshotRevision'],6)
+            self.assertEqual(self.domain.snapshot()['snapshotRevision'],7 if exceptional else 6)
             seed.return_value=(controller.record,{'interlockDigest':controller.pin})
             with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_FINAL_PUBLICATION_CHANGED'):seal(True)
             for bad in ({'state':'Pending'},{'sourceRecordHash':'0'*64},{'registryDigest':'0'*64},
@@ -653,7 +704,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             # historical evidence and reseal without a second migration.
             import shutil
             from fortis_approvals.integrations.registry_contracts import maintenance_seal as seal_contract
-            req=self.merge(number=292,targets=targets)
+            req=self.merge(number=293 if exceptional else 292,targets=targets)
             self.domain.register_source(req)
             prepared=self.root/'next-prepared';shutil.copytree(target,prepared)
             cfg2=copy.deepcopy(final_config)
@@ -735,6 +786,31 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 self.assertEqual(next_seal(True),actual_next)
                 self.assertEqual(actual_next['generation'],auth['targetGeneration'])
                 self.assertEqual(actual_next['fileHashes']['bootstrap-evidence.json'],evidence_pin)
+                self.assertEqual(actual_next['fileHashes']['bootstrap-review.json'],review_pin)
+                self.assertEqual((dest/'bootstrap-evidence.json').read_bytes(),(config_root/'bootstrap-evidence.json').read_bytes())
+                self.assertEqual((dest/'bootstrap-main.bundle').read_bytes(),(config_root/'bootstrap-main.bundle').read_bytes())
+                if exceptional:
+                    # Independent original-journal Return projection. No
+                    # physical host action and no phase publication here;
+                    # continue the ordinary successful path below.
+                    material_names=('bootstrap-review.json','bootstrap-evidence.json','bootstrap-main.bundle')
+                    before={name:(target/name).read_bytes() for name in material_names}
+                    return_pub={**pub,'record':staged['final']['record'],
+                        'digest':sc.digest(staged['final']['record']),'previous':stop['next']}
+                    saved_seed=seed.return_value
+                    seed.return_value=(return_pub['record'],mc.latest_projection(return_pub['record'],
+                        committed=True,registry_digest=return_pub['registryDigest']))
+                    try:
+                        with patch.object(boot,'_successor_inputs',return_value=(final_config,target,final_config['semantic'])), \
+                             patch.object(ir,'read_controller_begin',return_value={'intent':intent,'revoked':False}), \
+                             patch.object(pt,'_check_owner_readonly_mount'):
+                            returned=boot.read_ordinary_return(sealed['profileDigest'],intent=intent,begin=begin2,
+                                check=check,source_receipt=frozen,stop=stop,publication=return_pub)
+                        self.assertEqual(returned['record']['phase'],'RECOVERY_HOLD')
+                        self.assertEqual(returned['checkpoint'],begin2['checkpoint'])
+                        self.assertEqual(self.domain.snapshot(),held_source)
+                        self.assertEqual(before,{name:(target/name).read_bytes() for name in material_names})
+                    finally:seed.return_value=saved_seed
             # Continue the same ordinary staged DB through the existing
             # backup/promote/completion path. The old held source is retained.
             pair,holds=pair2,rb['holdSnapshot']

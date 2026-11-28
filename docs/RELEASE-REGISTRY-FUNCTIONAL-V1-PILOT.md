@@ -2726,3 +2726,43 @@ unheld and independently inspected. Actual Windows/Docker execution,
 owner PR/rules/merge timestamp, fresh capacity and exact retained probes
 are still required. Local preparation tests do not establish host
 acceptance, and no policy, publication, merge, or installation is authorized.
+
+### Exceptional #291 accounting (2026-11-29, local source candidate)
+
+The owner confirmed that the original #291 pre-merge Review was not
+performed. Do not construct it retroactively. The only new accounting
+shape is the exact retained revision-3 #289 prefix followed by the
+accepted #291 edge and one reviewed corrective successor. A schema-2
+protected review binds the original #291 pre-merge candidate material
+and explicit UNKNOWN historical rules/body, independently owner-observed
+merge time, and the still-open correction's exact proposal and CI.
+The schema-2 review also binds the SHA256 of the canonical original
+owner review input, including original owner-observed rules and #291
+merge-response bytes, retained separately in the protected owner directory.
+These observations are not historical rules/body proof.
+Its distinct owner decision is ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR;
+the actual #291 merge precedes that decision and the correction follows
+it. Original schema-1 review remains strict and unchanged.
+
+One inactive copy, one existing SQLite transaction, two separate
+immutable source receipts, one delivery. Replay rejects an incomplete
+pair; original operations are returned on exact retry. No recovery kind
+is allowed through the live writer or semantic ingress. Both real merge
+parents, trees, Impact and retained CI are verified using one final Git
+bundle. The existing final checkpoint and compatibility digest bind the
+two chained source receipts without a new maintenance protocol.
+Ordinary reseal retains the combined material verbatim; original
+receipts and cumulative action coverage remain distinct. No deployment
+authority follows from accounting.
+
+The bounded native CI reader uses existing typed READ methods, stable
+recent paginated inventory, exact run/attempt/job/check IDs, PR
+association and repeated evidence readback, not the Publisher-only
+head-workflow route. A pinned exact transfer copy supports review while
+the corrective source is not installed. No added grants or policy waiver.
+The owner must still observe applicable current rules and the actual
+protected pre-merge ceremony. Local tests are not host acceptance.
+Publication, merge, actual accounting, provisioning and installation
+remain separate approvals; the correction's actual HEAD and CI do not
+yet exist. After accepted single delivery the expected first E2 (#290)
+starts at revision 5, subject to actual journal readback.

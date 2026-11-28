@@ -426,7 +426,7 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
     semantic operation or a replacement for protected Check/Apply.
     """
     from . import source_event_journal as sources
-    from .protected_transition import (bootstrap_prefix, reviewed_bootstrap_migration,
+    from .protected_transition import (bootstrap_prefix, reviewed_bootstrap_migration, reviewed_bootstrap_recovery,
                                        read_bootstrap_review, verify_bootstrap_owner_review, _pinned_bootstrap_material, staged_domain)
     from .release_event_journal import ReleaseEventJournal
     from ..integrations.registry_contracts import semantic_contract as sc
@@ -446,23 +446,35 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
     domain=staged_domain(journal,root,pins)
     before=domain.snapshot()
     prefix=bootstrap_prefix(before,journal)
-    req=reviewed_bootstrap_migration(root,config,expected_review_sha256=review_sha256,
-        expected_evidence_sha256=evidence_sha256,expected_source_sha=source_sha,
-        view=before,store=journal)
+    recovery=review['schemaVersion']==2
+    revision=5 if recovery else 4
+    if recovery:
+        edges=reviewed_bootstrap_recovery(root,config,review=review,evidence=evidence,
+            expected_review_sha256=review_sha256,expected_evidence_sha256=evidence_sha256,
+            expected_source_sha=source_sha,view=before,store=journal)
+    else:
+        req=reviewed_bootstrap_migration(root,config,expected_review_sha256=review_sha256,
+            expected_evidence_sha256=evidence_sha256,expected_source_sha=source_sha,
+            view=before,store=journal)
     with journal._db() as db:
         view=domain._project(db)
-        retry=req['operationId'] in view['sourceOperations']
-        sc.need(bootstrap_prefix(view,journal)==prefix and view['sourceRevision']==3+int(retry),
+        sc.need(bootstrap_prefix(view,journal)==prefix and view['sourceRevision'] in (3,revision),
                 'SOURCE_BOOTSTRAP_STATE_CHANGED')
-        receipt=sources.append(journal,db,req,view['operations'])
+        if recovery:
+            receipts=sources.append_bootstrap_recovery(journal,db,edges,view['operations'],
+                review_digest=review_sha256,evidence_digest=evidence_sha256)
+            receipt=receipts[-1]
+        else:
+            receipt=sources.append(journal,db,req,view['operations'])
+            receipts=[receipt]
         domain._project(db)
     # Full replay on a final normal connection also checkpoints any WAL before
     # the owner takes the staged readback. Never discard an existing WAL.
     with journal._db() as db:
         view=domain._project(db)
-        row=view['sourceOperations'].get(req['operationId'])
-        sc.need(bootstrap_prefix(view,journal)==prefix and view['sourceRevision']==4
-                and view['sourceCursor']==source_sha and row is not None and row[1]==receipt,
+        sc.need(bootstrap_prefix(view,journal)==prefix and view['sourceRevision']==revision
+                and view['sourceCursor']==source_sha
+                and all(view['sourceOperations'].get(r['operationId'],(None,None))[1]==r for r in receipts),
                 'SOURCE_BOOTSTRAP_READBACK_CHANGED')
         checkpoint={'sourceRevision':view['sourceRevision'],'sourceCursor':view['sourceCursor'],
                     'snapshotRevision':view['snapshotRevision'],'eventDigest':view['eventDigest']}
@@ -472,7 +484,8 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
     return {'result':'SOURCE_ONLY_REGISTRY_BOOTSTRAP_MIGRATION_ACCOUNTED',
             'profileSha256':expected_profile_sha256,'reviewSha256':review_sha256,
             'evidenceSha256':evidence_sha256,'prefix':prefix,'sourceMigrationReceipt':receipt,
-            'checkpoint':checkpoint,'hostAccepted':False,'admissionAllowed':False}
+            'checkpoint':checkpoint,'hostAccepted':False,'admissionAllowed':False,
+            **({'sourceRecoveryReceipts':receipts} if recovery else {})}
 
 
 def _bootstrap_pair_inputs(expected_profile_sha256, *, review_sha256, evidence_sha256, source_sha, writable, recovery=False):
@@ -509,19 +522,31 @@ def _bootstrap_pair_inputs(expected_profile_sha256, *, review_sha256, evidence_s
     else:
         domain=staged_domain(journal,root,pins)
         view=domain.snapshot()
-    prior=sources.bootstrap_predecessor(view['sourceOperations'])
-    ident=sources.bootstrap_migration_id(prior[1]['operationId'],source_sha)
-    row=view['sourceOperations'].get(ident)
-    sc.need(view['sourceRevision']==4 and view['sourceCursor']==source_sha and row is not None
-            and row[0]['kind']==sources.BOOTSTRAP_MIGRATION
-            and row[0]['proposal']==review['proposal'] and row[0]['evidenceDigest']==evidence_sha256
-            and evidence['reviewDigest']==review_sha256 and evidence['observation']==row[0]['observation']
-            and row[0]['transition']['reviewDigest']==review_sha256
+    history=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
+    exceptional=review['schemaVersion']==2
+    revision=5 if exceptional else 4
+    sc.need(view['sourceRevision']==revision and view['sourceCursor']==source_sha
+            and len(history)==revision and evidence['reviewDigest']==review_sha256
             and review['authorityDigest']==config['sourceWrite']['policyAuthorityDigest']
             and view['profileDigest']==pins['successorProfileDigest'],
             'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
-    # Verify the retained prefix even on exact begin readback. The source
-    # accounting path itself remains restricted to pre-product journals.
+    if exceptional:
+        ext=review['external']
+        sc.need(sc.digest(evidence['external'])==ext['materialDigest']
+                and evidence['external']['observation']==ext['observation'],
+                'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
+        expected=zip(history[3:],sources.RECOVERY_KINDS,
+            (ext['proposal'],review['proposal']),(ext['observation'],evidence['observation']))
+    else:
+        expected=zip(history[3:],(sources.BOOTSTRAP_MIGRATION,),
+                     (review['proposal'],),(evidence['observation'],))
+    for row,kind,proposal,observation in expected:
+        sc.need(row[0]['kind']==kind and row[0]['proposal']==proposal
+                and row[0]['observation']==observation
+                and row[0]['evidenceDigest']==evidence_sha256
+                and row[0]['transition']['reviewDigest']==review_sha256,
+                'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
+    row=history[-1]
     sc.need(bootstrap_source_prefix(view,journal)==review['prefix'],'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
     private_planner_key(root/'semantic-peer.key',pins['peerKeyDigest'])
     private_planner_key(root/'semantic-frame.key',pins['frameKeyDigest'])
@@ -543,7 +568,9 @@ def _bootstrap_review_witness(review):
     # without a circular dependency on the proof file's own digest.
     return {**{k:review[k] for k in ('authorityWitnessDigest','primaryRecordDigest','gatewayBackupDigest',
                     'registryBackupDigest','ownerReviewProofDigest')},
-            'reviewContentDigest':sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})}
+            'reviewContentDigest':sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'}),
+            **({'reviewSchemaVersion':2,'externalMergedAt':review['external']['mergedAt']}
+               if review['schemaVersion']==2 else {})}
 
 
 def _bootstrap_candidate(domain,view,review,receipt,binding,profile):
@@ -552,14 +579,15 @@ def _bootstrap_candidate(domain,view,review,receipt,binding,profile):
     from ..integrations.registry_contracts import semantic_contract as sc
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
 
-    sc.need(bootstrap_prefix(view,domain.store)==review['prefix'] and view['sourceRevision']==4,
+    revision=5 if review['schemaVersion']==2 else 4
+    sc.need(bootstrap_prefix(view,domain.store)==review['prefix'] and view['sourceRevision']==revision,
             'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
     items={}
     for role,subject in paired_subjects(domain.store.scope['repository']).items():
         state=view['states'].get(key(subject))
         sc.need(state is not None and state['desired'] is not None
                 and state['desired']['evidenceVerified'] is True
-                and state['desired']['sourceRevision']==4
+                and state['desired']['sourceRevision']==revision
                 and state['desired']['sourceEventDigest']==receipt['eventDigest']
                 and state['desired']['source']['sourceSha']==view['sourceCursor'],
                 'SOURCE_BOOTSTRAP_PAIR_DESIRED_CHANGED')
@@ -758,6 +786,7 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
     This is the same exact begin replay and phase proof, not another writer
     or a listener startup. Original prepared files remain intact for retry.
     """
+    from . import source_event_journal as sources
     from .protected_transition import _retained_source_evidence, _pinned_bootstrap_material
     from .local_candidate_read_service import _load_owner_config, _check_successor_profile
     from ..r7_registry_reader_mount import _seal_bootstrap_material
@@ -796,9 +825,9 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
                     'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
         # Historical evidence is retained exactly, not re-issued for the
         # new ordinary source. Its hashes come from the original journal.
-        from . import source_event_journal as sources
         history=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-        sc.need(len(history)>=4 and history[3][0]['kind']==sources.BOOTSTRAP_MIGRATION,
+        sc.need(len(history)>=4 and (history[3][0]['kind']==sources.BOOTSTRAP_MIGRATION
+                or (len(history)>=5 and tuple(row[0]['kind'] for row in history[3:5])==sources.RECOVERY_KINDS)),
                 'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
         migration=history[3][0]
         review_sha256=migration['transition']['reviewDigest']
@@ -828,6 +857,20 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
         source_pins[name]=row[0]['evidenceDigest']
         source_pins[prefix+'-main.bundle']=evidence['bundleSha256']
     evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',evidence_sha256)
+    from .protected_transition import read_bootstrap_review
+    retained_review=read_bootstrap_review(root,review_sha256)
+    sc.need(evidence['reviewDigest']==review_sha256,'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
+    if retained_review['schemaVersion']==2:
+        ext=retained_review['external']
+        sc.need(len(rows)>=5 and tuple(row[0]['kind'] for row in rows[3:5])==sources.RECOVERY_KINDS
+                and sc.digest(evidence['external'])==ext['materialDigest']
+                and all(row[0]['transition']['reviewDigest']==review_sha256
+                        and row[0]['evidenceDigest']==evidence_sha256
+                        and row[0]['proposal']==proposal and row[0]['observation']==observation
+                        for row,proposal,observation in zip(rows[3:5],
+                            (ext['proposal'],retained_review['proposal']),
+                            (ext['observation'],evidence['observation']))),
+                'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
     source_pins['bootstrap-main.bundle']=evidence['bundleSha256']
     limits={n:MAX_BUNDLE if n.endswith('.bundle') else 32 if n.endswith('.key')
             else 65536 if n=='profile.json' else 262144 for n in source_pins}
