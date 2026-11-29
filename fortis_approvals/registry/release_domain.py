@@ -233,14 +233,16 @@ class ReleaseDomain:
                         'provenance':{'TRANSITION':'REVIEWED_TRANSITION','MERGE':'ACCOUNTED_MERGE',
                                       'EXTERNAL_MERGE':'ACCOUNTED_EXTERNAL_MERGE',
                                       sources.DELIVERY_REPAIR:'REVIEWED_DELIVERY_REPAIR',
-                                      sources.BOOTSTRAP_MIGRATION:'REVIEWED_BOOTSTRAP_MIGRATION'}[req['kind']],
+                                      sources.BOOTSTRAP_MIGRATION:'REVIEWED_BOOTSTRAP_MIGRATION',
+                                      sources.BOOTSTRAP_EXTERNAL_291:'OWNER_ACCOUNTED_EXTERNAL_291',
+                                      sources.BOOTSTRAP_RECOVERY_SUCCESSOR:'REVIEWED_BOOTSTRAP_RECOVERY_SUCCESSOR'}[req['kind']],
                         'sourceRevision':receipt['sourceRevision'],
                         'sourceEventDigest':receipt['eventDigest'],
                         'evidenceDigest':req['evidenceDigest'],
                         'pullRequest':{'repository':p['repository'],'number':p['number'],
                                        'headSha':p['headSha'],'baseSha':p['baseSha']},
                         'evidenceVerified':req['kind'] in ('MERGE','EXTERNAL_MERGE',sources.DELIVERY_REPAIR,
-                                                         sources.BOOTSTRAP_MIGRATION)}
+                                                         sources.BOOTSTRAP_MIGRATION,*sources.RECOVERY_KINDS)}
                     self._add_actions(state,state['desired']['recordId'],row['actions'])
                     previous={sc.canonical(dep):dep for dep in state['sourceRequirements']}
                     previous.update({sc.canonical(dep):dep for dep in p['dependencies']})
@@ -630,6 +632,7 @@ class ReleaseDomain:
         req=sources.request(value,self.store)
         sc.need(req['kind'] != sources.DELIVERY_REPAIR, 'SOURCE_DELIVERY_REPAIR_OFFLINE_REQUIRED')
         sc.need(req['kind'] != sources.BOOTSTRAP_MIGRATION, 'SOURCE_BOOTSTRAP_OFFLINE_REQUIRED')
+        sc.need(req['kind'] not in sources.RECOVERY_KINDS, 'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
         prior=self.snapshot()['sourceOperations'].get(req['operationId'])
         if prior is not None:
             if prior[0]!=req:

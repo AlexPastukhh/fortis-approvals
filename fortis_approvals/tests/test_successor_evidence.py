@@ -217,6 +217,20 @@ class ImpactTests(unittest.TestCase):
         from fortis_approvals.integrations.registry_contracts import source_lineage_contract as lc
         from fortis_approvals.tests.test_registry_transition_contract import manifest as fixture_manifest
 
+        # This integrated fixture exercises an image deployment, including
+        # the recovery-specific paired image-rebuild requirement. Other
+        # tests retain the config-only fixture from setUp.
+        self.catalog['buildUnits']=[{'id':'app-image','artifactType':'docker-image',
+                                    'recipe':'src.py','inputs':['src.py']}]
+        self.catalog['targets'][0].pop('inputs')
+        self.catalog['targets'][0]['buildUnit']='app-image'
+        self.catalog_text=json.dumps(self.catalog)
+        (self.source/'release/targets.yaml').write_text(self.catalog_text)
+        self.base=self.commit(self.source)
+        (self.source/'src.py').write_text('raise RuntimeError("image fixture must not execute")\n')
+        self.head=self.commit(self.source)
+        self.impact['releaseImpact']['targets'][0]['actions']=['image-rebuild']
+        self.observed=self.observation()
         baseline = self.base
         base_tree = self.git.text(['rev-parse', baseline+'^{tree}'], cwd=self.source)
         head_tree = self.observed['treeSha']
@@ -725,8 +739,9 @@ class ImpactTests(unittest.TestCase):
                     'authorityWitnessDigest':'1'*64,'primaryRecordDigest':'2'*64,'gatewayBackupDigest':'3'*64,
                     'registryBackupDigest':'4'*64}
             def proof_for(content):
-                return sc.canonical({'schema':'fortis-registry-bootstrap-review-v1',
-                    'decision':'APPROVE_BOOTSTRAP_MERGE','reviewContentDigest':sc.digest(
+                recovery=content['schemaVersion']==2
+                return sc.canonical({'schema':'fortis-registry-bootstrap-recovery-v2' if recovery else 'fortis-registry-bootstrap-review-v1',
+                    'decision':'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR' if recovery else 'APPROVE_BOOTSTRAP_MERGE','reviewContentDigest':sc.digest(
                         {k:v for k,v in content.items() if k!='ownerReviewProofDigest'}),'reviewedAt':100}).encode()
             proof_raw=proof_for(review)
             review['ownerReviewProofDigest']=sha(proof_raw)
@@ -818,6 +833,82 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(incumbent_path.read_bytes(),after_second)
             self.assertEqual({p.name:p.read_bytes() for p in incumbent_config.iterdir()},incumbent_files)
             print('BOOTSTRAP_MIGRATION_LOCAL_PREFIX_AND_READBACK_PASS')
+
+            # Same real Git/validator/SQLite environment, distinct inactive
+            # clone. Only actual host mount/owner/paired subject identities
+            # are substituted; both merge trees and impacts are rederived.
+            fixture(source_events,'_RECOVERY_291',migration_merge)
+            fixture(source_events,'_RECOVERY_291_HEAD',migration_head)
+            fixture(source_events,'_RECOVERY_291_TREE',migration_tree)
+            from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+            # This Git fixture has one app; the real two-target lifecycle is
+            # exercised separately by test_exceptional_pair_and_subsequent_ordinary_lifecycle.
+            fixture(mc,'paired_subjects',lambda repo:{'fixture':migration_proposal['targets'][0]['subject']})
+            def association(p,ci):
+                return [{'id':r['runId'],'attempt':r['attempt'],'workflowId':r['workflowId'],
+                    'workflowPath':r['workflowPath'],'event':'pull_request','headSha':p['headSha'],
+                    'repository':p['repository'],'headRepository':p['repository'],
+                    'pullRequests':[{k:p[k] for k in ('number','headSha','baseSha')}],
+                    'status':'completed','conclusion':'success'} for r in ci['runs']]
+            ext_material={'observation':migration_post,'ci':migration_ci,'body':migration_observed['body'],
+                          'association':association(migration_proposal,migration_ci)}
+            (self.source/'src.py').write_text('raise RuntimeError("recovery candidate must not execute")\n')
+            self.git.run(['add','src.py'],cwd=self.source)
+            correction_tree=self.git.text(['write-tree'],cwd=self.source)
+            correction_head=commit(correction_tree,[migration_merge],'correction head')
+            correction_merge=commit(correction_tree,[migration_merge,correction_head],'correction merge')
+            correction_observed={**migration_observed,'number':292,'baseSha':migration_merge,
+                                 'headSha':correction_head,'treeSha':correction_tree}
+            correction_impact=self.verifier.verify(correction_observed)
+            correction_ci={**deepcopy(migration_ci),'number':292,'baseSha':migration_merge,'headSha':correction_head,
+                           'validatedImpactDigest':sc.digest(correction_impact)}
+            for run in correction_ci['runs']:
+                run['runId']+=1000
+                for job in run['jobs']:job['id']+=1000
+            for check in correction_ci['checks']:
+                check['headSha']=correction_head;check['checkRunId']+=1000;check['runId']+=1000
+            correction_proposal={**migration_proposal,'number':292,'baseSha':migration_merge,'headSha':correction_head,
+                                 'treeSha':correction_tree,'expectedSourceRevision':4}
+            assoc=association(correction_proposal,correction_ci)
+            for run,row in zip(correction_ci['runs'],assoc):run['association']=row
+            correction_proposal['ciDigest']=sc.digest(correction_ci)
+            correction_post={**migration_post,'number':292,'headSha':correction_head,'treeSha':correction_tree,
+                'mergeSha':correction_merge,'mainSha':correction_merge,'parents':[migration_merge,correction_head],
+                'ciDigest':correction_proposal['ciDigest']}
+            combined_review={**review,'schemaVersion':2,'reviewInputDigest':'6'*64,'proposal':correction_proposal,'external':{
+                'proposal':migration_proposal,'observation':migration_post,'materialDigest':sc.digest(ext_material),
+                'mergedAt':80,'preMergeReview':'NOT_PERFORMED','historicalRules':'UNKNOWN','bodyAtMerge':'UNKNOWN'}}
+            combined_proof=proof_for(combined_review)
+            combined_review['ownerReviewProofDigest']=sha(combined_proof)
+            combined_evidence={'reviewDigest':sc.digest(combined_review),'observation':correction_post,'ci':correction_ci,
+                'body':correction_observed['body'],'bundleSha256':repair_bundle(correction_merge,'bootstrap'),
+                'mergedAt':101,'external':ext_material,'association':assoc}
+            state_path=self.state/'recovery-integrated'/'registry.sqlite'
+            state_path.parent.mkdir(mode=0o700)
+            cfg={**cfg,'registryStatePath':str(state_path)}
+            profile_file_sha=write('profile.json',cfg)
+            fixture(boot,'STATE_PATH',state_path)
+            def recover(r=combined_review,e=combined_evidence):
+                return account(r,e,source=correction_merge)
+            wrong_review=deepcopy(combined_review);wrong_review['external']['mergedAt']=100
+            with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_OWNER_REVIEW_ORDER_UNPROVEN'):
+                recover(wrong_review,{**combined_evidence,'reviewDigest':sc.digest(wrong_review)})
+            self.assertFalse(state_path.exists())
+            wrong=deepcopy(combined_evidence);wrong['association']=deepcopy(wrong['association']);wrong['association'][0]['pullRequests']=[]
+            with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION'):recover(e=wrong)
+            with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
+                recovered=recover()
+                self.assertEqual(imported.call_count,1)
+            receipts=recovered['sourceRecoveryReceipts']
+            self.assertEqual([r['sourceRevision'] for r in receipts],[4,5])
+            self.assertEqual([r['kind'] for r in receipts],list(source_events.RECOVERY_KINDS))
+            self.assertEqual(recovered['checkpoint']['sourceCursor'],correction_merge)
+            self.assertEqual(recovered['sourceMigrationReceipt'],receipts[-1])
+            self.assertEqual(recover(),recovered)
+            self.assertEqual(incumbent_path.read_bytes(),after_second)
+            self.assertEqual({p.name:p.read_bytes() for p in incumbent_config.iterdir()},incumbent_files)
+            print('BOOTSTRAP_RECOVERY_TWO_REAL_GIT_EDGES_ATOMIC_SQLITE_PASS')
+
 
 
     def test_owner_portal_exact_merge_register_and_shared_read(self):

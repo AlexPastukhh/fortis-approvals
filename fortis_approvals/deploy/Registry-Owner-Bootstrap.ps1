@@ -483,7 +483,20 @@ if($RepairDelivery){
     return
 }
 if($AccountBootstrap){
-    # This result accounts a source edge only, on an inactive clone. It
+    $Recovery=$Receipt.PSObject.Properties['sourceRecoveryReceipts']
+    $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
+    if($Recovery){
+        $Rows=@($Recovery.Value)
+        if($Rows.Count -ne 2 -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
+           $Rows[0].sourceRevision -ne 4 -or $Rows[0].sourceCursor -cne 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf' -or
+           $Rows[0].deploymentAuthorized -isnot [bool] -or $Rows[0].deploymentAuthorized -ne $false -or
+           $Rows[0].operationId -ceq $Rows[1].operationId -or
+           (ConvertTo-Json -InputObject $Rows[1] -Depth 20 -Compress) -cne (ConvertTo-Json -InputObject $Receipt.sourceMigrationReceipt -Depth 20 -Compress)){
+            throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
+        }
+        $ExpectedRevision=5;$ExpectedKind='BOOTSTRAP_RECOVERY_SUCCESSOR'
+    }
+    # This result accounts source edges only, on an inactive clone. It
     # never authorizes pair startup, a release or a host mutation.
     if($Receipt.result -cne 'SOURCE_ONLY_REGISTRY_BOOTSTRAP_MIGRATION_ACCOUNTED' -or
        $Receipt.profileSha256 -cne $SuccessorProfileSha256 -or
@@ -493,12 +506,12 @@ if($AccountBootstrap){
        $Receipt.admissionAllowed -isnot [bool] -or $Receipt.admissionAllowed -ne $false -or
        $Receipt.prefix.predecessorReceipt.sourceRevision -ne 3 -or
        $Receipt.prefix.predecessorReceipt.sourceCursor -cne '073d6f8701595e499eac5a1fa0cbe90accb05819' -or
-       $Receipt.sourceMigrationReceipt.kind -cne 'BOOTSTRAP_MIGRATION' -or
-       $Receipt.sourceMigrationReceipt.sourceRevision -ne 4 -or
+       $Receipt.sourceMigrationReceipt.kind -cne $ExpectedKind -or
+       $Receipt.sourceMigrationReceipt.sourceRevision -ne $ExpectedRevision -or
        $Receipt.sourceMigrationReceipt.sourceCursor -cne $SourceSha -or
        $Receipt.sourceMigrationReceipt.deploymentAuthorized -isnot [bool] -or
        $Receipt.sourceMigrationReceipt.deploymentAuthorized -ne $false -or
-       $Receipt.checkpoint.sourceRevision -ne 4 -or $Receipt.checkpoint.snapshotRevision -ne 4 -or
+       $Receipt.checkpoint.sourceRevision -ne $ExpectedRevision -or $Receipt.checkpoint.snapshotRevision -ne $ExpectedRevision -or
        $Receipt.checkpoint.sourceCursor -cne $SourceSha -or
        $Receipt.checkpoint.eventDigest -cnotmatch '^[0-9a-f]{64}$'){
         throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'

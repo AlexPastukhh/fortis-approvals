@@ -84,7 +84,6 @@ def _verify_action_pin(git, repo, head, action_revision):
 
 def _verify_git(*, config, base_catalog, action_revision, proposal, observation,
                 body, bundle, workflows, gap=None):
-    writer = config['sourceWrite']
     _check_owner_readonly_mount(VALIDATOR_MOUNT)
     with tempfile.TemporaryDirectory(prefix='registry-transition-') as path:
         work = Path(path)
@@ -96,29 +95,38 @@ def _verify_git(*, config, base_catalog, action_revision, proposal, observation,
         merge = observation['mergeSha']
         import_source_bundle(git, repo, bundle_file, expected=merge, target='main')
 
-        old_catalog = git.run(['--no-replace-objects','cat-file','blob',
-                               proposal['baseSha']+':release/targets.yaml'],cwd=repo)[1]
-        sc.need(hashlib.sha256(old_catalog).hexdigest()==base_catalog,
-                'SOURCE_TRANSITION_OLD_CATALOG_CHANGED')
+        return _verify_imported_git(git,repo,work,config=config,base_catalog=base_catalog,
+            action_revision=action_revision,proposal=proposal,observation=observation,
+            body=body,workflows=workflows,gap=gap)
 
-        # Recheck the actual original graph. The pre-publication owner witness
-        # separately anchors historical intake and the protected state.
-        if gap is not None:
-            history = git.text(['--no-replace-objects','rev-list','--first-parent',
-                                '--merges','--parents','--reverse','--max-count=32',
-                                lineage.BASELINE+'..'+proposal['baseSha']], cwd=repo)
-            rows = [row.split() for row in history.splitlines()]
-            sc.need(len(rows)==len(gap['merges']) and all(
-                len(row)==3 and (row[0],row[2])==(item['mergeSha'],item['headSha'])
-                for row,item in zip(rows,gap['merges'])), 'SOURCE_TRANSITION_GIT_GAP_CHANGED')
 
-        _verify_action_pin(git,repo,proposal['headSha'],action_revision)
-        impact = SuccessorImpact(validator_repository=VALIDATOR_MOUNT/'validator.git',
-            validator_revision=writer['validatorRevision'], source_repository=repo,
-            state_root=work, repository=proposal['repository'], binding=writer['impactBinding'],
-            build_pins=writer['buildPins'], profile_digest=proposal['profileDigest'])
-        impact.verify_workflows(proposal['headSha'],workflows)
-        return impact.merged_impact(proposal, merge, body)
+def _verify_imported_git(git,repo,work,*,config,base_catalog,action_revision,proposal,
+                         observation,body,workflows,gap=None):
+    writer=config['sourceWrite']
+    merge=observation['mergeSha']
+    old_catalog = git.run(['--no-replace-objects','cat-file','blob',
+                           proposal['baseSha']+':release/targets.yaml'],cwd=repo)[1]
+    sc.need(hashlib.sha256(old_catalog).hexdigest()==base_catalog,
+            'SOURCE_TRANSITION_OLD_CATALOG_CHANGED')
+
+    # Recheck the actual original graph. The pre-publication owner witness
+    # separately anchors historical intake and the protected state.
+    if gap is not None:
+        history = git.text(['--no-replace-objects','rev-list','--first-parent',
+                            '--merges','--parents','--reverse','--max-count=32',
+                            lineage.BASELINE+'..'+proposal['baseSha']], cwd=repo)
+        rows = [row.split() for row in history.splitlines()]
+        sc.need(len(rows)==len(gap['merges']) and all(
+            len(row)==3 and (row[0],row[2])==(item['mergeSha'],item['headSha'])
+            for row,item in zip(rows,gap['merges'])), 'SOURCE_TRANSITION_GIT_GAP_CHANGED')
+
+    _verify_action_pin(git,repo,proposal['headSha'],action_revision)
+    impact = SuccessorImpact(validator_repository=VALIDATOR_MOUNT/'validator.git',
+        validator_revision=writer['validatorRevision'], source_repository=repo,
+        state_root=work, repository=proposal['repository'], binding=writer['impactBinding'],
+        build_pins=writer['buildPins'], profile_digest=proposal['profileDigest'])
+    impact.verify_workflows(proposal['headSha'],workflows)
+    return impact.merged_impact(proposal, merge, body)
 
 
 def reviewed_transition(root, config, *, expected_evidence_sha256, expected_source_sha):
@@ -259,15 +267,20 @@ def reviewed_delivery_repair(root, config, *, expected_evidence_sha256, expected
     }
 
 
+def _bootstrap_rows(rows):
+    kinds=tuple(row[0]['kind'] for row in rows[3:])
+    return kinds in ((),(sources.BOOTSTRAP_MIGRATION,),sources.RECOVERY_KINDS)
+
+
 def bootstrap_prefix(view, store):
     """The exact pre-product prefix, also checked on a readback of its one append."""
     rows = sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(view['sourceRevision'] in (3,4) and view['snapshotRevision']==view['sourceRevision']
+    sc.need(view['sourceRevision'] in (3,4,5) and view['snapshotRevision']==view['sourceRevision']
             and not view['operations'] and not view['sourceTransitionPending']
             and len(rows)==view['sourceRevision'] and all(row[2]==0 for row in rows)
             and all(state['activeAttempt'] is None and state['installed'] is None
                     and state['ownerReported'] is None for state in view['states'].values())
-            and (len(rows)==3 or rows[3][0]['kind']==sources.BOOTSTRAP_MIGRATION),
+            and _bootstrap_rows(rows),
             'SOURCE_BOOTSTRAP_STATE_CHANGED')
     return bootstrap_source_prefix(view,store)
 
@@ -277,8 +290,8 @@ def bootstrap_source_prefix(view,store):
     # This never relaxes bootstrap_prefix's pre-product accounting guard.
     prior=sources.bootstrap_predecessor(view['sourceOperations'])
     rows=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(len(rows) in (3,4) and all(row[2]==0 for row in rows)
-            and (len(rows)==3 or rows[3][0]['kind']==sources.BOOTSTRAP_MIGRATION),
+    sc.need(len(rows) in (3,4,5) and all(row[2]==0 for row in rows)
+            and _bootstrap_rows(rows),
             'SOURCE_BOOTSTRAP_STATE_CHANGED')
     return {'instanceId':store.instance_id,'scopeDigest':sc.digest(store.scope),
             'legacyWitnessDigest':sc.digest(store.expected_legacy),
@@ -297,18 +310,30 @@ def _pinned_bootstrap_material(root,name,pin):
 
 def read_bootstrap_review(root, expected_review_sha256):
     review=_pinned_bootstrap_material(root,'bootstrap-review.json',expected_review_sha256)
-    sc.fields(review,('schemaVersion','prefix','proposal','authorityDigest',
-                      'authorityWitnessDigest','primaryRecordDigest','gatewayBackupDigest',
-                      'registryBackupDigest','ownerReviewProofDigest'))
-    sc.need(type(review['schemaVersion']) is int and review['schemaVersion']==1,
-            'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+    version=review.get('schemaVersion')
+    sc.need(type(version) is int and version in (1,2),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+    fields=('schemaVersion','prefix','proposal','authorityDigest','authorityWitnessDigest',
+            'primaryRecordDigest','gatewayBackupDigest','registryBackupDigest','ownerReviewProofDigest')
+    sc.fields(review,fields+('external','reviewInputDigest') if version==2 else fields)
+    if version==2:
+        sc.hex_id(review['reviewInputDigest'],64)
+        external=review['external']
+        sc.fields(external,('proposal','observation','materialDigest','mergedAt',
+                            'preMergeReview','historicalRules','bodyAtMerge'))
+        lineage.observation(external['observation'],external['proposal'])
+        sc.hex_id(external['materialDigest'],64)
+        sc.need(type(external['mergedAt']) is int and external['mergedAt']>0
+                and external['preMergeReview']=='NOT_PERFORMED'
+                and external['historicalRules']=='UNKNOWN'
+                and external['bodyAtMerge']=='UNKNOWN',
+                'SOURCE_BOOTSTRAP_RECOVERY_PROVENANCE')
     for k in ('authorityDigest','authorityWitnessDigest','primaryRecordDigest',
               'gatewayBackupDigest','registryBackupDigest','ownerReviewProofDigest'):
         sc.hex_id(review[k],64)
     return review
 
 
-def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, action_revision):
+def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, action_revision, recovery_successor=False):
     """Offline candidate projection, before owner review. No source event or merge.
 
     The caller obtains fresh native typed PR/body/CI evidence and the exact
@@ -317,8 +342,14 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
     """
     sc.need(type(verifier) is SuccessorImpact,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
     old=predecessor['proposal']
-    sc.need(observed['baseSha']==predecessor['observation']['mergeSha']==sources._BOOTSTRAP_BASE
-            and observed['number']>289 and observed['catalogSha256']==old['catalogSha256']
+    if recovery_successor:
+        sc.need(old['number']==291 and old['headSha']==sources._RECOVERY_291_HEAD
+                and old['treeSha']==sources._RECOVERY_291_TREE
+                and old['baseSha']==sources._BOOTSTRAP_BASE,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+    base=sources._RECOVERY_291 if recovery_successor else sources._BOOTSTRAP_BASE
+    sc.need(observed['baseSha']==predecessor['observation']['mergeSha']==base
+            and observed['number']>(291 if recovery_successor else 289)
+            and observed['catalogSha256']==old['catalogSha256']
             and verifier.profile_digest==old['profileDigest']
             and verifier.repository==old['repository'],
             'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
@@ -332,7 +363,7 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
     p={k:observed[k] for k in ('repository','number','baseSha','headSha','treeSha',
                               'catalogSha256','bodyDigest','impactDigest','pathsDigest')}
     p.update({k:impact[k] for k in ('profileDigest','classification','targets','dependencies')})
-    p= lineage.proposal({**p,'expectedSourceRevision':3,'ciDigest':sc.digest(ci),
+    p= lineage.proposal({**p,'expectedSourceRevision':4 if recovery_successor else 3,'ciDigest':sc.digest(ci),
                          'dependencyDigest':sc.digest(impact['dependencies'])})
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
     required=list(paired_subjects(p['repository']).values())
@@ -359,12 +390,16 @@ def verify_bootstrap_owner_review(review, raw, *, merged_at):
             'SOURCE_BOOTSTRAP_OWNER_REVIEW_CHANGED')
     proof=sc.loads_strict(raw)
     sc.fields(proof,('schema','decision','reviewContentDigest','reviewedAt'))
-    sc.need(proof['schema']=='fortis-registry-bootstrap-review-v1'
-            and proof['decision']=='APPROVE_BOOTSTRAP_MERGE'
+    recovery=review.get('schemaVersion')==2
+    sc.need(proof['schema']==('fortis-registry-bootstrap-recovery-v2' if recovery else
+                              'fortis-registry-bootstrap-review-v1')
+            and proof['decision']==('ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR' if recovery else
+                                    'APPROVE_BOOTSTRAP_MERGE')
             and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items()
                                                         if k!='ownerReviewProofDigest'})
             and type(proof['reviewedAt']) is int and type(merged_at) is int
-            and 0<proof['reviewedAt']<merged_at,
+            and 0<proof['reviewedAt']<merged_at
+            and (not recovery or 0<review['external']['mergedAt']<proof['reviewedAt']),
             'SOURCE_BOOTSTRAP_OWNER_REVIEW_ORDER_UNPROVEN')
     return proof
 
@@ -380,6 +415,7 @@ def reviewed_bootstrap_migration(root, config, *, expected_review_sha256,
     """
     sc.hex_id(expected_source_sha,40)
     review=read_bootstrap_review(root,expected_review_sha256)
+    sc.need(review['schemaVersion']==1,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
     evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',expected_evidence_sha256)
     sc.fields(evidence,('reviewDigest','observation','ci','body','bundleSha256','mergedAt'))
     sc.need(type(evidence['mergedAt']) is int and evidence['mergedAt']>0,
@@ -423,6 +459,104 @@ def reviewed_bootstrap_migration(root, config, *, expected_review_sha256,
         'transition':{'schemaVersion':1,'predecessorOperationId':third_receipt['operationId'],
                       'predecessorEventDigest':third_receipt['eventDigest'],
                       'reviewDigest':expected_review_sha256}},store)
+
+
+def _recovery_ci_association(ci,association,proposal):
+    sc.need(type(association) is list and len(association)==len(ci['runs']),
+            'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
+    expected={row['runId']:row for row in ci['runs']}
+    for row in association:
+        sc.fields(row,('id','attempt','workflowId','workflowPath','event','headSha','repository',
+                       'headRepository','pullRequests','status','conclusion'))
+        want=expected.pop(row['id'],None)
+        sc.need(want is not None and row['attempt']==want['attempt']
+                and row['workflowId']==want['workflowId'] and row['workflowPath']==want['workflowPath']
+                and row['event']=='pull_request' and row['headSha']==proposal['headSha']
+                and row['repository']==row['headRepository']==proposal['repository']
+                and row['pullRequests']==[{k:proposal[k] for k in ('number','headSha','baseSha')}]
+                and row['status']=='completed' and row['conclusion']=='success',
+                'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
+    sc.need(not expected,'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
+
+
+def reviewed_bootstrap_recovery(root,config,*,review,evidence,expected_review_sha256,
+                               expected_evidence_sha256,expected_source_sha,view,store):
+    """Two concrete accepted edges, one pinned Git import, no synthetic parent.
+
+    Caller checks the original protected owner decision before clone staging.
+    The #291 historical facts explicitly remain UNKNOWN where not retained.
+    """
+    sc.need(review['schemaVersion']==2 and sc.digest(review)==expected_review_sha256
+            and sc.digest(evidence)==expected_evidence_sha256
+            and review['prefix']==bootstrap_prefix(view,store),
+            'SOURCE_BOOTSTRAP_RECOVERY_REVIEW_CHANGED')
+    sc.fields(evidence,('reviewDigest','observation','ci','body','bundleSha256','mergedAt','external','association'))
+    ext=review['external']
+    material=evidence['external']
+    sc.fields(material,('observation','ci','body','association'))
+    sc.need(evidence['reviewDigest']==expected_review_sha256
+            and material['observation']==ext['observation']
+            and sc.digest(material)==ext['materialDigest'],
+            'SOURCE_BOOTSTRAP_RECOVERY_EVIDENCE_CHANGED')
+    first,first_receipt,_=sources.delivery_repair_predecessor(view['sourceOperations'])
+    second,second_receipt,_=sources.delivery_repair_predecessor(view['sourceOperations'],2)
+    third,third_receipt,_=sources.bootstrap_predecessor(view['sourceOperations'])
+    original=_retained_source_evidence(root,'transition-evidence.json',first)
+    prior=_retained_source_evidence(root,'delivery-repair-evidence.json',second)
+    last=_retained_source_evidence(root,'delivery-repair-2-evidence.json',third)
+    manifest=first['transition']['manifest']
+    writer=config['sourceWrite']
+    sc.need(prior['predecessorReceipt']==first_receipt and last['predecessorReceipt']==second_receipt
+            and writer['validatorRevision']==manifest['successor']['validatorRevision']
+            and review['authorityDigest']==writer['policyAuthorityDigest']==manifest['successor']['authorityDigest'],
+            'SOURCE_BOOTSTRAP_RUNTIME_PINS_CHANGED')
+    edges=[]
+    for proposal,record,base,revision in ((ext['proposal'],material,third_receipt['sourceCursor'],3),
+            (review['proposal'],evidence,sources._RECOVERY_291,4)):
+        p=lineage.proposal(proposal)
+        o=lineage.observation(record['observation'],p)
+        sc.need(p['baseSha']==base and p['expectedSourceRevision']==revision
+                and p['catalogSha256']==third['proposal']['catalogSha256']
+                and p['profileDigest']==third['proposal']['profileDigest']==config['semantic']['successorProfileDigest']
+                and p['classification']=='deployment','SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+        if revision==3:
+            sc.need((p['number'],p['headSha'],p['treeSha'],o['mergeSha'])==
+                    (291,sources._RECOVERY_291_HEAD,sources._RECOVERY_291_TREE,sources._RECOVERY_291),
+                    'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+        else:
+            sc.need(p['number']>291 and o['mergeSha']==expected_source_sha,
+                    'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+        workflows=_same_delivery_ci(record['ci'],original['ci'],p,writer['validatorRevision'],
+                                    error='SOURCE_BOOTSTRAP_CI_CHANGED')
+        _recovery_ci_association(record['ci'],record['association'],p)
+        if revision==4:
+            sc.need(all(run.get('association')==next((r for r in record['association']
+                            if r['id']==run['runId']),None) for run in record['ci']['runs']),
+                    'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
+        body=record['body']
+        sc.need(type(body) is str and 0<len(body.encode())<=20000,'SOURCE_TRANSITION_BODY_INVALID')
+        edges.append((p,o,record,workflows))
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    required=list(paired_subjects(config['scope']['repository']).values())
+    sc.need(all(any(r['subject']==subject and 'image-rebuild' in r['actions']
+                    for r in edges[-1][0]['targets']) for subject in required),
+            'SOURCE_BOOTSTRAP_RECOVERY_PAIR_IMPACT_REQUIRED')
+    bundle=_owner_runtime_bytes(root/'bootstrap-main.bundle',MAX_BUNDLE)
+    sc.need(hashlib.sha256(bundle).hexdigest()==evidence['bundleSha256'],'SOURCE_BOOTSTRAP_BUNDLE_CHANGED')
+    _check_owner_readonly_mount(VALIDATOR_MOUNT)
+    with tempfile.TemporaryDirectory(prefix='registry-transition-') as path:
+        work=Path(path);git=Git(work/'git',protocols='file');repo=work/'source.git'
+        git.run(['init','--bare','--template=',repo])
+        bundle_file=work/'main.bundle';bundle_file.write_bytes(bundle)
+        import_source_bundle(git,repo,bundle_file,expected=expected_source_sha,target='main')
+        for p,o,record,workflows in edges:
+            impact=_verify_imported_git(git,repo,work,config=config,base_catalog=p['catalogSha256'],
+                action_revision=manifest['successor']['actionRevision'],proposal=p,observation=o,
+                body=record['body'],workflows=workflows)
+            sc.need(record['ci']['validatedImpactDigest']==sc.digest(impact),
+                    'SOURCE_TRANSITION_CI_IMPACT_CHANGED')
+    return [{'proposal':p,'observation':o} for p,o,_,_ in edges]
+
 
 
 def staged_domain(journal, root, pins):

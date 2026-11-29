@@ -1331,8 +1331,15 @@ function Read-BootstrapOwnerReviewProof {
     if(-not $Path){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
     $Witness=$Pair.checked.registry.review
     $Proof=Read-Private $Path
-    if($Proof.schema -cne 'fortis-registry-bootstrap-review-v1' -or
-       $Proof.decision -cne 'APPROVE_BOOTSTRAP_MERGE' -or
+    $Recovery=$Witness.PSObject.Properties['reviewSchemaVersion']
+    $Schema='fortis-registry-bootstrap-review-v1';$Decision='APPROVE_BOOTSTRAP_MERGE'
+    if($Recovery){
+        if($Recovery.Value -ne 2 -or $Witness.externalMergedAt -le 0 -or
+           $Witness.externalMergedAt -ge $Proof.reviewedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
+        $Schema='fortis-registry-bootstrap-recovery-v2';$Decision='ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR'
+    }
+    if($Proof.schema -cne $Schema -or
+       $Proof.decision -cne $Decision -or
        $Proof.reviewContentDigest -cnotmatch '^[0-9a-f]{64}$' -or
        $Proof.reviewContentDigest -cne $Witness.reviewContentDigest -or
        ($Proof.reviewedAt -isnot [long] -and $Proof.reviewedAt -isnot [int]) -or
@@ -3390,6 +3397,28 @@ function Assert-BootstrapFrozenPairSelfTest {
             if($LiteralPath -ceq $Source.path){return @{Hash=$Source.hash}}
             if($LiteralPath -ceq 'fixture-review'){return @{Hash=('5'*64)}}
             throw 'BOOTSTRAP_BRIDGE_SELFTEST_PATH'}
+        # The schema-2 decision is distinct and the external event must
+        # precede it. Preserve the existing schema-1 fixture afterward.
+        $OriginalProof=$Fixture.records['fixture-review']
+        $RecoveryWitness=$Pair.checked.registry.review
+        $RecoveryWitness|Add-Member -NotePropertyName reviewSchemaVersion -NotePropertyValue 2
+        $RecoveryWitness|Add-Member -NotePropertyName externalMergedAt -NotePropertyValue 80
+        $Fixture.records['fixture-review']=[pscustomobject]@{schema='fortis-registry-bootstrap-recovery-v2'
+            decision='ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR';reviewContentDigest=('0'*64);reviewedAt=100}
+        $null=Read-BootstrapOwnerReviewProof 'fixture-review' $Pair
+        $RecoveryWitness.externalMergedAt=100
+        $Denied=$false
+        try{$null=Read-BootstrapOwnerReviewProof 'fixture-review' $Pair}catch{
+            if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'){throw};$Denied=$true}
+        if(-not $Denied){throw 'BOOTSTRAP_RECOVERY_SELFTEST_CHRONOLOGY'}
+        $RecoveryWitness.externalMergedAt=80
+        $Fixture.records['fixture-review']=$OriginalProof
+        $Denied=$false
+        try{$null=Read-BootstrapOwnerReviewProof 'fixture-review' $Pair}catch{
+            if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'){throw};$Denied=$true}
+        if(-not $Denied){throw 'BOOTSTRAP_RECOVERY_SELFTEST_LEGACY_PROOF'}
+        $RecoveryWitness.PSObject.Properties.Remove('reviewSchemaVersion')
+        $RecoveryWitness.PSObject.Properties.Remove('externalMergedAt')
         function Read-Host {param($Prompt) return $Fixture.answer}
         function Save {param([switch]$FlushToDisk)
             if(-not $FlushToDisk -or $script:RecordPath -cne 'fixture-attempt'){throw 'BOOTSTRAP_BRIDGE_SELFTEST_FLUSH'}
@@ -5153,6 +5182,17 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
         evidence=$BootstrapEvidenceSha256;source=$SourceSha;gateway=$Gateway;artifacts=$Artifacts;backup=$Backup;recheck=[bool]$Recheck}
     $Result=(Python-Code $RegistryArgs $RegistryCode $RegistryInput)|ConvertFrom-Json
     $Review=$Result.checked.registry.review
+    $Recovery=$Review.PSObject.Properties['reviewSchemaVersion']
+    $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
+    if($Recovery){
+        if($Recovery.Value -ne 2){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'}
+        $ExpectedRevision=5;$ExpectedKind='BOOTSTRAP_RECOVERY_SUCCESSOR'
+    }
+    if($Result.checked.registry.sourceMigrationReceipt.kind -cne $ExpectedKind -or
+       $Result.checked.registry.sourceMigrationReceipt.sourceRevision -ne $ExpectedRevision -or
+       $Result.checked.registry.sourceMigrationReceipt.sourceCursor -cne $SourceSha){
+        throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'
+    }
     $BackupPath=(Read-Private (Join-Path $ReleaseBase 'primary-backup.json')).record
     $BackupRecord=Read-Private $BackupPath
     if($Review.primaryRecordDigest -cne '1a4a83906c54f878f21f7acec0c999d4ecfa09e9efa5e2c65be70679a30f2e2d' -or
@@ -5166,8 +5206,8 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
        $Result.checked.gateway.profileDigest -cne $Gateway.profileDigest -or
        $Result.checked.registry.profileDigest -cne $BootstrapRegistryProfileSha256 -or
        $Result.checked.registry.checkpoint.sourceCursor -cne $SourceSha -or
-       $Result.checked.registry.checkpoint.sourceRevision -ne 4 -or
-       $Result.checked.registry.checkpoint.snapshotRevision -ne 4 -or
+       $Result.checked.registry.checkpoint.sourceRevision -ne $ExpectedRevision -or
+       $Result.checked.registry.checkpoint.snapshotRevision -ne $ExpectedRevision -or
        $Result.checked.registry.binding.interlockDigest -cne $Anchor.digest -or
        $Result.checked.registry.binding.generation -cne $Anchor.record.generation){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'
