@@ -429,7 +429,7 @@ def reviewed_successor_delivery(*, expected_release_nonce, expected_source_diges
 def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest,
                                incumbent_nonce, incumbent_source_digest, incumbent_profile_digest,
                                incumbent_core, root=MOUNT,
-                               incumbent_root=Path('/run/r7-registry-incumbent-reader'),ordinary=False):
+                               incumbent_root=Path('/run/r7-registry-incumbent-reader'),ordinary=False,delivery_proof=None):
     """Inspect two sealed profiles and the existing companion, without a listener.
 
     Both bootstrap and ordinary successor controllers use this pre-effect
@@ -461,13 +461,24 @@ def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest
                      old['plannerKeySha256'],old['semanticFrameKeySha256']})==4,
             'R7_REGISTRY_BOOTSTRAP_PROFILE_CHANGED')
     _check_owner_readonly_mount(Path(incumbent_core).parent.parent)
+    projection={}
+    sc.need(not ordinary or delivery_proof is None,'SOURCE_BOOTSTRAP_HISTORY_CONTINUITY_CHANGED')
+    def verify_history(db):
+        existing=target[0]._policy_history.verify_successor_storage(db,composition['successorDigest'])
+        if delivery_proof is not None:
+            from .extensions.bootstrap_delivery_history import verify_delivery_history
+            sc.fields(delivery_proof,('review','delivery'))
+            projection.update(verify_delivery_history(db,**delivery_proof))
+        return existing
     witness=inspect_staged_successor(incumbent_core,expected_digest=composition['companionDigest'],
-        verify_history=lambda db:target[0]._policy_history.verify_successor_storage(db,composition['successorDigest']),
-        require_empty=False,require_quiescent=True)
+        verify_history=verify_history,require_empty=False,require_quiescent=True)
+    if delivery_proof is not None:
+        sc.need(witness['authorityWitnessDigest']==projection['deliveryWitnessDigest'],
+                'SOURCE_BOOTSTRAP_HISTORY_CONTINUITY_CHANGED')
     sc.need(_load_sealed_registry_reader(root,expected_release_nonce,expected_source_digest)[2]==target[2]
             and _load_sealed_registry_reader(incumbent_root,incumbent_nonce,incumbent_source_digest)[2]==current[2],
             'R7_REGISTRY_BOOTSTRAP_PROFILE_CHANGED')
-    return {'result':'ORDINARY_GATEWAY_MATERIAL_ONLY' if ordinary else 'BOOTSTRAP_GATEWAY_MATERIAL_ONLY','profileDigest':target[2],
+    return {**projection,'result':'ORDINARY_GATEWAY_MATERIAL_ONLY' if ordinary else 'BOOTSTRAP_GATEWAY_MATERIAL_ONLY','profileDigest':target[2],
             'sourceDigest':expected_source_digest,'releaseNonce':expected_release_nonce,
             'incumbentProfileDigest':current[2],'companion':witness,
             'binding':{'instanceId':candidate['instanceId'],'scopeDigest':candidate['scopeDigest'],

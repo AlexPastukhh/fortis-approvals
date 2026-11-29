@@ -2767,3 +2767,47 @@ remain separate approvals. Exact correction HEAD and mandatory CI must
 be independently verified before the owner Review and merge. After
 accepted single delivery the expected first E2 (#290) starts at revision
 5, subject to actual journal readback.
+
+### #292 authority continuity correction (local candidate; no new merge)
+
+The genuine protected schema-2 Review of #292 predates its accepted merge.
+The later authorized workspace update_main_from_pr changed Core history;
+the previous full-witness equality therefore correctly stopped Prepare.
+Do not alter the original Review or reinterpret it as a delivery approval.
+
+The bounded schema-3 continuation separates original source approval,
+append-only continuity and the current protected delivery witness. It
+requires the exact retained original sync receipt and original witness,
+one exact task/PR publication (bounded successful same-task inspect and up to two same-scope CI repair cycles before Review), a fresh pre-merge
+Review bound to that publication and a previously unused sync UUID, then
+the exact successful owner-merged correction sync. All other history,
+policy/epoch bytes, companion coverage, quiescence, Registry prefix,
+profile, keys/backup and protected controller guards remain independently
+checked. A matching authority digest alone is insufficient. No unrelated
+request/event, changed old row, failed/unknown attempt or new
+authority epoch is accepted on this finite path. Successful pre-Review repair
+commits/pushes remain on the same task and PR, with unchanged PR body and
+initial path scope; post-Review exactly one successful semantic sync is still required. The reviewed first UUID may differ from the actual receipt only if absent from Core (pre-Core retry); no persisted failed attempt is admitted. Exact same-row positive-receipt Core reconciliation is admitted with the native recovered event, never a repeated effect. For workspace.update_main_from_pr only, the incumbent may record one exact ERROR_OBSERVED (WORKSPACE_ADAPTER/RUNTIME_ERROR) after DISPATCHED, then UNCERTAIN and EXECUTED recovered=true, or directly EXECUTED recovered=true if reconciliation wins the race. Full original receipt and audit digests remain required; the diagnostic is not proof of nonexecution.
+A native retry that adds a Core row or event outside this contract is a
+remaining explicit owner risk: never merge with an unadmitted suffix.
+After merge it blocks delivery pending separately reviewed recovery.
+
+The correction itself requires genuine pre-merge approval. The existing
+inactive-clone transaction admits three concrete source edges only:
+#291 with its retained NOT_PERFORMED/UNKNOWN disposition, #292 with its
+original Review/evidence pins, and the future correction with its own
+review/evidence and delivery proof. All three are independently verified
+from one full bundle. An incomplete continuation is rejected on replay;
+exact retry returns the original receipts; live writer admission remains
+denied. No prior receipt or review record is rewritten. Final Registry
+sealing and subsequent ordinary resealing retain the correction's pinned
+material (which embeds the unchanged canonical original records and raw
+prior owner proof). The ordinary route does not rerun this historical
+bootstrap admission after further lawful source events.
+
+Local fixture evidence does not establish Windows or runtime acceptance.
+Future publication, exact-head CI, protected Review, owner merge, guarded
+sync/Mirror, image builds, fresh capacity, Prepare, Check, Apply, Backup
+and Promote retain their distinct gates. No source revision is asserted
+before actual journal readback. The first useful #290 E2 remains blocked
+until the accepted paired delivery and scoped owner admission.

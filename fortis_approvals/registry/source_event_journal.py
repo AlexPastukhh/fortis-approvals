@@ -8,12 +8,15 @@ import uuid
 from ..core import Conflict, Denied, Stale
 from ..integrations.registry_contracts import semantic_contract as sc
 from ..integrations.registry_contracts import source_lineage_contract as lc
+from ..integrations.registry_contracts import bootstrap_continuation as bc
 
 DELIVERY_REPAIR = 'DELIVERY_REPAIR'
 BOOTSTRAP_MIGRATION = 'BOOTSTRAP_MIGRATION'
 BOOTSTRAP_EXTERNAL_291 = 'BOOTSTRAP_EXTERNAL_291'
 BOOTSTRAP_RECOVERY_SUCCESSOR = 'BOOTSTRAP_RECOVERY_SUCCESSOR'
 RECOVERY_KINDS = (BOOTSTRAP_EXTERNAL_291, BOOTSTRAP_RECOVERY_SUCCESSOR)
+BOOTSTRAP_DELIVERY_CORRECTION = 'BOOTSTRAP_DELIVERY_CORRECTION'
+CONTINUATION_KINDS = (*RECOVERY_KINDS, BOOTSTRAP_DELIVERY_CORRECTION)
 _RECOVERY_291 = 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf'
 _RECOVERY_291_HEAD = 'bd8eff5f948c453d91973f3ba89cb4004bd8d650'
 _RECOVERY_291_TREE = '74c2d97eba75916905614d32c21d058f76cc4540'
@@ -44,7 +47,7 @@ def request(value,store):
     sc.fields(value,('operationId','kind','parentRequestId','proposal','observation',
                      'evidenceDigest','transition'))
     sc.uuid_id(value['operationId'])
-    sc.need(value['kind'] in ('TRANSITION','MERGE','EXTERNAL_MERGE',DELIVERY_REPAIR,BOOTSTRAP_MIGRATION,*RECOVERY_KINDS))
+    sc.need(value['kind'] in ('TRANSITION','MERGE','EXTERNAL_MERGE',DELIVERY_REPAIR,BOOTSTRAP_MIGRATION,*CONTINUATION_KINDS))
     p=lc.proposal(value['proposal'])
     sc.need(p['repository']==store.scope['repository'])
     lc.observation(value['observation'],p)
@@ -77,6 +80,31 @@ def request(value,store):
                 and value['operationId']==bootstrap_migration_id(
                     detail['predecessorOperationId'],value['observation']['mergeSha']),
                 'SOURCE_BOOTSTRAP_SCOPE')
+    elif value['kind'] in CONTINUATION_KINDS and type(value['transition']) is dict and value['transition'].get('schemaVersion')==3:
+        detail=value['transition']
+        sc.fields(detail,('schemaVersion','predecessorOperationId','predecessorEventDigest','reviewDigest',
+                          'continuationReviewDigest','continuationEvidenceDigest'))
+        sc.uuid_id(detail['predecessorOperationId'])
+        for key in ('predecessorEventDigest','reviewDigest','continuationReviewDigest','continuationEvidenceDigest'):
+            sc.hex_id(detail[key],64)
+        index=CONTINUATION_KINDS.index(value['kind'])
+        sc.need(type(detail['schemaVersion']) is int and value['parentRequestId'] is None
+                and p['expectedSourceRevision']==3+index and p['classification']=='deployment'
+                and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,bc.MERGE_292)[index]
+                and value['operationId']==recovery_id(detail['predecessorOperationId'],value['kind'],
+                                                      value['observation']['mergeSha']),
+                'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
+        if index<2:
+            sc.need((detail['reviewDigest'],value['evidenceDigest'])==(bc.REVIEW_292,bc.EVIDENCE_292)
+                    and (p['number'],p['headSha'],p['treeSha'],value['observation']['mergeSha'])==
+                    ((291,_RECOVERY_291_HEAD,_RECOVERY_291_TREE,_RECOVERY_291),
+                     (292,bc.HEAD_292,bc.TREE_292,bc.MERGE_292))[index]
+                    and (index!=0 or detail['predecessorEventDigest']==_BOOTSTRAP_EVENT),
+                    'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
+        else:
+            sc.need(p['number']>292 and detail['reviewDigest']==detail['continuationReviewDigest']
+                    and value['evidenceDigest']==detail['continuationEvidenceDigest'],
+                    'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
     elif value['kind'] in RECOVERY_KINDS:
         detail = value['transition']
         sc.fields(detail, ('schemaVersion','predecessorOperationId','predecessorEventDigest','reviewDigest'))
@@ -136,7 +164,7 @@ def bootstrap_predecessor(events):
 
 
 def recovery_id(predecessor_id, kind, merge_sha):
-    sc.need(kind in RECOVERY_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+    sc.need(kind in CONTINUATION_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
     return str(uuid.uuid5(uuid.UUID(predecessor_id),kind+':'+merge_sha))
 
 
@@ -169,6 +197,7 @@ def _replay(store,db,seen,*,pending_recovery=False):
     events={}
     numbers=set()
     merges={cursor}
+    pending=None
     for rev,ident,anchor,anchor_digest,raw,prev,event,receipt in db.execute(
             'SELECT * FROM source_events ORDER BY revision'):
         try:
@@ -183,6 +212,12 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 anchor_digest==release_anchor(store,seen,anchor) and
                 p['expectedSourceRevision']==rev-1 and p['number'] not in numbers
                 and o['mergeSha'] not in merges,'SOURCE_EVENT_CHAIN')
+        if pending is not None:
+            expected_kind,expected_schema,expected_pins=pending
+            sc.need(req['kind']==expected_kind and req['transition']['schemaVersion']==expected_schema
+                    and tuple(req['transition'].get(k) for k in ('continuationReviewDigest','continuationEvidenceDigest'))==expected_pins,
+                    'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
+            pending=None
         if rev==1:
             sc.need(req['kind']=='TRANSITION' and anchor==0,'SOURCE_TRANSITION_FIRST_REQUIRED')
         else:
@@ -199,8 +234,24 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 sc.need(anchor==0 and req['transition']['predecessorOperationId']==predecessor['operationId']
                         and req['transition']['predecessorEventDigest']==predecessor['eventDigest'],
                         'SOURCE_BOOTSTRAP_PREDECESSOR')
+            elif req['kind'] in CONTINUATION_KINDS and req['transition']['schemaVersion']==3:
+                index=CONTINUATION_KINDS.index(req['kind'])
+                prior=bootstrap_predecessor(events) if index==0 else list(events.values())[-1]
+                predecessor=prior[1]
+                sc.need(anchor==0 and (index==0 or (
+                    prior[0]['kind']==CONTINUATION_KINDS[index-1]
+                    and prior[0]['transition']['schemaVersion']==3
+                    and all(prior[0]['transition'][k]==req['transition'][k]
+                            for k in ('continuationReviewDigest','continuationEvidenceDigest'))))
+                    and req['transition']['predecessorOperationId']==predecessor['operationId']
+                    and req['transition']['predecessorEventDigest']==predecessor['eventDigest'],
+                    'SOURCE_BOOTSTRAP_CONTINUATION_PREDECESSOR')
+                if index<2:
+                    pending=(CONTINUATION_KINDS[index+1],3,
+                             tuple(req['transition'][k] for k in ('continuationReviewDigest','continuationEvidenceDigest')))
             elif req['kind'] in RECOVERY_KINDS:
                 first=req['kind']==BOOTSTRAP_EXTERNAL_291
+                if first:pending=(BOOTSTRAP_RECOVERY_SUCCESSOR,2,(None,None))
                 prior=bootstrap_predecessor(events) if first else list(events.values())[-1]
                 predecessor=prior[1]
                 sc.need(anchor==0 and (first or (
@@ -223,8 +274,7 @@ def _replay(store,db,seen,*,pending_recovery=False):
         events[ident]=(req,result,anchor)
         numbers.add(p['number']);merges.add(o['mergeSha'])
         previous,cursor,catalog,profile,last_anchor=calculated,o['mergeSha'],p['catalogSha256'],p['profileDigest'],anchor
-    sc.need(pending_recovery or not events
-            or list(events.values())[-1][0]['kind']!=BOOTSTRAP_EXTERNAL_291,
+    sc.need(pending_recovery or pending is None,
             'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
     return {'sourceRevision':len(events),'cursor':cursor,'eventDigest':previous,
             'catalogSha256':catalog,'profileDigest':profile,'events':events,
@@ -242,7 +292,7 @@ def require_merge_capacity(view, proposal):
 
 
 def append(store,db,req,seen):
-    sc.need(req['kind'] not in RECOVERY_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
+    sc.need(req['kind'] not in CONTINUATION_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
     return _append(store,db,req,seen)
 
 
@@ -265,6 +315,29 @@ def append_bootstrap_recovery(store,db,edges,seen,*,review_digest,evidence_diges
     final=replay(store,db,seen)
     sc.need(final['sourceRevision']==5 and final['cursor']==result[-1]['sourceCursor'],
             'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
+    return result
+
+
+def append_bootstrap_continuation(store,db,edges,seen,*,review_digest,evidence_digest):
+    """Only the bounded reviewed correction to the exact uninstalled pair."""
+    sc.need(db.in_transaction and not seen and len(edges)==3,'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
+    current=replay(store,db,seen)
+    sc.need(current['sourceRevision'] in (3,6),'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
+    predecessor=bootstrap_predecessor(current['events'])[1]
+    result=[]
+    for index,(kind,edge) in enumerate(zip(CONTINUATION_KINDS,edges)):
+        review,evidence=(bc.REVIEW_292,bc.EVIDENCE_292) if index<2 else (review_digest,evidence_digest)
+        req=request({'operationId':recovery_id(predecessor['operationId'],kind,edge['observation']['mergeSha']),
+            'kind':kind,'parentRequestId':None,'proposal':edge['proposal'],'observation':edge['observation'],
+            'evidenceDigest':evidence,'transition':{'schemaVersion':3,
+            'predecessorOperationId':predecessor['operationId'],'predecessorEventDigest':predecessor['eventDigest'],
+            'reviewDigest':review,'continuationReviewDigest':review_digest,
+            'continuationEvidenceDigest':evidence_digest}},store)
+        predecessor=_append(store,db,req,seen,pending_recovery=True)
+        result.append(predecessor)
+    final=replay(store,db,seen)
+    sc.need(final['sourceRevision']==6 and final['cursor']==result[-1]['sourceCursor'],
+            'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
     return result
 
 
