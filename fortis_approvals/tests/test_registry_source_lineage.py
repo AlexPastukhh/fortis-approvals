@@ -388,7 +388,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             if continuation:
                 from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
                 from fortis_approvals.extensions import bootstrap_delivery_history as h
-                from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture,uid
+                from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture
                 # Synthetic pins only; actual old production records are never reconstructed.
                 old_req=req
                 old_review,old_evidence=copy.deepcopy(review),copy.deepcopy(evidence)
