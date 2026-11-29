@@ -307,7 +307,10 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
     def test_exceptional_pair_and_subsequent_ordinary_lifecycle(self):
         self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True)
 
-    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional):
+    def test_continuation_pair_and_subsequent_ordinary_lifecycle(self):
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True)
+
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -382,7 +385,78 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             evidence={'reviewDigest':review_pin,'observation':req['observation'],'ci':{},'body':'fixture','bundleSha256':write('bootstrap-main.bundle',b'fixture-bootstrap')}
             if exceptional:evidence.update(external=external_material,association=[])
             evidence_pin=write('bootstrap-evidence.json',sc.canonical(evidence).encode())
-            if exceptional:
+            if continuation:
+                from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+                from fortis_approvals.extensions import bootstrap_delivery_history as h
+                from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture,uid
+                # Synthetic pins only; actual old production records are never reconstructed.
+                old_req=req
+                old_review,old_evidence=copy.deepcopy(review),copy.deepcopy(evidence)
+                old_evidence['mergedAt']=bc.ORIGINAL_MERGED_AT
+                stack.enter_context(patch.multiple(bc,BASE_292=src._RECOVERY_291,HEAD_292=req['proposal']['headSha'],
+                    TREE_292=req['proposal']['treeSha'],MERGE_292=req['observation']['mergeSha']))
+                req=self.merge(number=293,targets=targets)
+                body='continuation fixture'
+                req['proposal'].update(baseSha=bc.MERGE_292,expectedSourceRevision=5,bodyDigest=hashlib.sha256(body.encode()).hexdigest())
+                req['observation'].update(parents=[bc.MERGE_292,req['proposal']['headSha']],bodyDigest=req['proposal']['bodyDigest'])
+                fx=HistoryFixture(self.root,stack,req['proposal'],body=body,merge=req['observation']['mergeSha'],repair=True)
+                old_review['authorityWitnessDigest']=bc.ORIGINAL_WITNESS
+                old_proof={'schema':'fortis-registry-bootstrap-recovery-v2',
+                    'decision':'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR',
+                    'reviewContentDigest':sc.digest({k:v for k,v in old_review.items() if k!='ownerReviewProofDigest'}),
+                    'reviewedAt':bc.ORIGINAL_REVIEWED_AT}
+                import base64,json
+                old_raw=json.dumps(old_proof,separators=(',',':')).encode()
+                old_review['ownerReviewProofDigest']=hashlib.sha256(old_raw).hexdigest()
+                old_evidence['reviewDigest']=sc.digest(old_review)
+                stack.enter_context(patch.multiple(bc,REVIEW_292=sc.digest(old_review),
+                    EVIDENCE_292=sc.digest(old_evidence),PROOF_292=hashlib.sha256(old_raw).hexdigest()))
+                review={k:v for k,v in old_review.items() if k!='external'}
+                review.update(schemaVersion=3,proposal=req['proposal'],authorityWitnessDigest=fx.pre['authorityWitnessDigest'],
+                    continuity=fx.pre['continuity'],priorReviewDigest=bc.REVIEW_292,priorEvidenceDigest=bc.EVIDENCE_292)
+                new_proof={'schema':'fortis-registry-bootstrap-continuation-v3',
+                    'decision':'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION',
+                    'reviewContentDigest':sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'}),
+                    'reviewedAt':fx.reviewed_at}
+                review['ownerReviewProofDigest']=sc.digest(new_proof)
+                delivery=fx.delivery(review,request_id=uid(),recover="diagnostic-race")
+                with fx.snapshot() as db:
+                    delivery_projection=h.verify_delivery_history(db,review=review,delivery=delivery)
+                review_pin=write('bootstrap-review.json',sc.canonical(review).encode())
+                evidence={'reviewDigest':review_pin,'observation':req['observation'],'ci':{},'body':body,
+                    'bundleSha256':write('bootstrap-main.bundle',b'fixture-continuation'),'association':[],
+                    'mergedAt':fx.merged_at,'priorReview':old_review,'priorEvidence':old_evidence,
+                    'priorOwnerProof':base64.b64encode(old_raw).decode(),'delivery':delivery}
+                evidence_pin=write('bootstrap-evidence.json',sc.canonical(evidence).encode())
+                pt.continuation_material(review,evidence)
+                pt.verify_bootstrap_owner_review(review,sc.canonical(new_proof).encode(),merged_at=fx.merged_at)
+                edges=[{k:row[k] for k in ('proposal','observation')} for row in (external,old_req,req)]
+                def account(rows=edges):
+                    with self.store._db() as db:
+                        result=src.append_bootstrap_continuation(self.store,db,rows,{},review_digest=review_pin,evidence_digest=evidence_pin)
+                        self.domain._project(db)
+                        return result
+                invalid=copy.deepcopy(edges);invalid[2]['proposal']['expectedSourceRevision']=4
+                with self.assertRaises(Denied):account(invalid)
+                self.assertEqual(self.domain.snapshot()['sourceRevision'],3)
+                original_append=src._append
+                def fail_third(*args,**kw):
+                    if args[2]['kind']==src.BOOTSTRAP_DELIVERY_CORRECTION:raise OSError('fixture abort')
+                    return original_append(*args,**kw)
+                with patch.object(src,'_append',side_effect=fail_third):
+                    with self.assertRaisesRegex(OSError,'fixture abort'):account()
+                self.assertEqual(self.domain.snapshot()['sourceRevision'],3)
+                receipts=account()
+                self.assertEqual([r['sourceRevision'] for r in receipts],[4,5,6])
+                self.assertEqual(account(),receipts)
+                receipt=receipts[-1]
+                for r in receipts:
+                    saved=self.domain.snapshot()['sourceOperations'][r['operationId']]
+                    with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED'):
+                        self.domain.register_source(saved[0])
+                self.assertEqual(self.component()['desired']['provenance'],'REVIEWED_BOOTSTRAP_DELIVERY_CORRECTION')
+                with self.store._db() as db:self.domain._project(db)
+            elif exceptional:
                 edges=[{k:row[k] for k in ('proposal','observation')} for row in (external,req)]
                 def account(rows=edges):
                     with self.store._db() as db:
@@ -446,6 +520,14 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             gateway={'result':'BOOTSTRAP_GATEWAY_MATERIAL_ONLY','profileDigest':'4'*64,'sourceDigest':'5'*64,
                      'releaseNonce':uid(),'incumbentProfileDigest':'6'*64,
                      'companion':{'authorityWitnessDigest':'b'*64},'binding':registry['binding']}
+            if continuation:
+                gateway=fx.gateway_check(registry['binding'],review,delivery)
+                self.assertEqual({k:gateway[k] for k in delivery_projection},delivery_projection)
+                wrong=copy.deepcopy(delivery);wrong['sync']['receiptDigest']='0'*64
+                with self.assertRaises(Denied):fx.gateway_check(registry['binding'],review,wrong)
+                bad=copy.deepcopy(gateway);bad['deliveryProofDigest']='0'*64
+                with self.assertRaises(Denied):
+                    boot.bootstrap_compatibility_digest({'gateway':bad,'registry':registry,'artifacts':{'gateway':'7'*64,'registry':'8'*64}})
             checked={'gateway':gateway,'registry':registry,'artifacts':{'gateway':'7'*64,'registry':'8'*64}}
             go={'schemaVersion':1,'attemptId':uid(),'checkDigest':'9'*64,
                 'compatibilityDigest':boot.bootstrap_compatibility_digest(checked),'sourceRecordDigest':'a'*64,
@@ -553,7 +635,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             self.assertEqual(sealed['profileDigest'],sc.digest(mc.staged_registry_profile(cfg,
                 handoff=final['handoff'],staged_record=final['record'])))
             self.assertEqual(before_files,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in config_root.iterdir()})
-            self.assertEqual(self.domain.snapshot()['snapshotRevision'],7 if exceptional else 6)
+            self.assertEqual(self.domain.snapshot()['snapshotRevision'],8 if continuation else 7 if exceptional else 6)
             seed.return_value=(controller.record,{'interlockDigest':controller.pin})
             with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_FINAL_PUBLICATION_CHANGED'):seal(True)
             for bad in ({'state':'Pending'},{'sourceRecordHash':'0'*64},{'registryDigest':'0'*64},
@@ -704,7 +786,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             # historical evidence and reseal without a second migration.
             import shutil
             from fortis_approvals.integrations.registry_contracts import maintenance_seal as seal_contract
-            req=self.merge(number=293 if exceptional else 292,targets=targets)
+            req=self.merge(number=294 if continuation else 293 if exceptional else 292,targets=targets)
             self.domain.register_source(req)
             prepared=self.root/'next-prepared';shutil.copytree(target,prepared)
             cfg2=copy.deepcopy(final_config)
@@ -727,7 +809,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 material=boot.inspect_ordinary_pair(next_pin,incumbent_profile_sha256=sealed['profileDigest'],
                     source_sha=req['observation']['mergeSha'],normal=normal)
                 witness={'schemaDigest':'1'*64,'companionDigest':'2'*64,'authorityWitnessDigest':'3'*64}
-                checked2={'gateway':{**gateway,'result':'ORDINARY_GATEWAY_MATERIAL_ONLY',
+                checked2={'gateway':{**{k:v for k,v in gateway.items() if k not in ('deliveryWitnessDigest','deliveryProofDigest','deliverySourceSha')},'result':'ORDINARY_GATEWAY_MATERIAL_ONLY',
                     'releaseNonce':nonce,'companion':witness,'binding':material['binding']},
                     'registry':material,'artifacts':{'gateway':'4'*64,'registry':'5'*64},
                     'roots':{k:{'device':path.stat().st_dev,'inode':path.stat().st_ino}

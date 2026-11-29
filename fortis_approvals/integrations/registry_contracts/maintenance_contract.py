@@ -233,15 +233,30 @@ def bind_record(value, *, instance_id, scope_digest, generation, expected_digest
 def bootstrap_compatibility_digest(checked):
     sc.fields(checked,('gateway','registry','artifacts'))
     gateway,registry=checked['gateway'],checked['registry']
-    sc.fields(gateway,('result','profileDigest','sourceDigest','releaseNonce','incumbentProfileDigest','companion','binding'))
     sc.fields(registry,('result','profileDigest','binding','checkpoint','items','sourceMigrationReceipt','review'))
+    review=registry['review']
+    continuation=review.get('reviewSchemaVersion')==3
+    delivery_fields=('deliveryProofDigest','deliveryWitnessDigest','deliverySourceSha')
+    sc.fields(gateway,('result','profileDigest','sourceDigest','releaseNonce','incumbentProfileDigest','companion','binding')
+              + (delivery_fields if continuation else ()))
     sc.fields(checked['artifacts'],('gateway','registry'))
     for v in checked['artifacts'].values():sc.hex_id(v,64)
     sc.need(gateway['result']=='BOOTSTRAP_GATEWAY_MATERIAL_ONLY'
             and registry['result']=='BOOTSTRAP_REGISTRY_MATERIAL_ONLY'
-            and gateway['binding']==registry['binding']
-            and gateway['companion']['authorityWitnessDigest']==registry['review']['authorityWitnessDigest'],
+            and gateway['binding']==registry['binding'],
             'SOURCE_BOOTSTRAP_PAIR_COMPATIBILITY_CHANGED')
+    if continuation:
+        for k in delivery_fields:
+            sc.hex_id(review[k],40 if k=='deliverySourceSha' else 64)
+            sc.need(gateway[k]==review[k],'SOURCE_BOOTSTRAP_PAIR_COMPATIBILITY_CHANGED')
+        sc.need(gateway['companion']['authorityWitnessDigest']==review['deliveryWitnessDigest']
+                and registry['checkpoint']['sourceCursor']==review['deliverySourceSha']
+                and registry['sourceMigrationReceipt']['sourceCursor']==review['deliverySourceSha']
+                and registry['sourceMigrationReceipt']['kind']=='BOOTSTRAP_DELIVERY_CORRECTION',
+                'SOURCE_BOOTSTRAP_PAIR_COMPATIBILITY_CHANGED')
+    else:
+        sc.need(gateway['companion']['authorityWitnessDigest']==review['authorityWitnessDigest'],
+                'SOURCE_BOOTSTRAP_PAIR_COMPATIBILITY_CHANGED')
     return sc.digest(checked)
 
 

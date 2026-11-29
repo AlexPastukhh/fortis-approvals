@@ -1333,7 +1333,11 @@ function Read-BootstrapOwnerReviewProof {
     $Proof=Read-Private $Path
     $Recovery=$Witness.PSObject.Properties['reviewSchemaVersion']
     $Schema='fortis-registry-bootstrap-review-v1';$Decision='APPROVE_BOOTSTRAP_MERGE'
-    if($Recovery){
+    if($Recovery -and $Recovery.Value -eq 3){
+        if($Witness.previousMergedAt -ne 1795910579 -or $Proof.reviewedAt -ne $Witness.reviewedAt -or
+           $Witness.previousMergedAt -ge $Proof.reviewedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
+        $Schema='fortis-registry-bootstrap-continuation-v3';$Decision='APPROVE_BOOTSTRAP_DELIVERY_CORRECTION'
+    } elseif($Recovery){
         if($Recovery.Value -ne 2 -or $Witness.externalMergedAt -le 0 -or
            $Witness.externalMergedAt -ge $Proof.reviewedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
         $Schema='fortis-registry-bootstrap-recovery-v2';$Decision='ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR'
@@ -3419,6 +3423,19 @@ function Assert-BootstrapFrozenPairSelfTest {
         if(-not $Denied){throw 'BOOTSTRAP_RECOVERY_SELFTEST_LEGACY_PROOF'}
         $RecoveryWitness.PSObject.Properties.Remove('reviewSchemaVersion')
         $RecoveryWitness.PSObject.Properties.Remove('externalMergedAt')
+        $RecoveryWitness|Add-Member -NotePropertyName reviewSchemaVersion -NotePropertyValue 3
+        $RecoveryWitness|Add-Member -NotePropertyName previousMergedAt -NotePropertyValue 1795910579
+        $RecoveryWitness|Add-Member -NotePropertyName reviewedAt -NotePropertyValue 1795910600
+        $Fixture.records['fixture-review']=[pscustomobject]@{schema='fortis-registry-bootstrap-continuation-v3'
+            decision='APPROVE_BOOTSTRAP_DELIVERY_CORRECTION';reviewContentDigest=('0'*64);reviewedAt=1795910600}
+        $null=Read-BootstrapOwnerReviewProof 'fixture-review' $Pair
+        $RecoveryWitness.reviewedAt++
+        $Denied=$false
+        try{$null=Read-BootstrapOwnerReviewProof 'fixture-review' $Pair}catch{
+            if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'){throw};$Denied=$true}
+        if(-not $Denied){throw 'BOOTSTRAP_CONTINUATION_SELFTEST_REVIEW_TIME'}
+        foreach($Field in @('reviewSchemaVersion','previousMergedAt','reviewedAt')){$RecoveryWitness.PSObject.Properties.Remove($Field)}
+        $Fixture.records['fixture-review']=$OriginalProof
         function Read-Host {param($Prompt) return $Fixture.answer}
         function Save {param([switch]$FlushToDisk)
             if(-not $FlushToDisk -or $script:RecordPath -cne 'fixture-attempt'){throw 'BOOTSTRAP_BRIDGE_SELFTEST_FLUSH'}
@@ -5086,7 +5103,7 @@ print(json.dumps(result,separators=(',',':'),sort_keys=True))
     return $Result
 }
 function Read-PairedGatewayMaterial {
-    param($Source,[switch]$Ordinary)
+    param($Source,[switch]$Ordinary,[string]$DeliveryProofBase64='')
     $OldReader=$Source.runtime.registryReaderVolume
     $Reader=$script:RegistryReaderVolume+'-prepared'
     foreach($V in @($OldReader,$Reader,$script:RegistryReaderVolume,$Source.runtime.stateVolume)){Assert-Volume $V}
@@ -5099,11 +5116,18 @@ sys.path.insert(0,'/opt/fortis')
 from fortis_approvals.r7_unified_server import _installed_policy_source_digest
 from fortis_approvals.r7_registry_reader_mount import reviewed_bootstrap_gateway,inspect_bootstrap_empty_profile_target
 p=json.load(sys.stdin)
+import base64
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+proof=None
+if p['deliveryProofBase64']:
+    raw=base64.b64decode(p['deliveryProofBase64'],validate=True)
+    proof=sc.loads_strict(raw)
+    sc.need(len(raw)<=262144 and sc.canonical(proof).encode()==raw,'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
 actual=_installed_policy_source_digest()
 if actual!=p['sourceDigest']:raise RuntimeError('BOOTSTRAP_GATEWAY_SOURCE_CHANGED')
 result=reviewed_bootstrap_gateway(expected_release_nonce=p['nonce'],expected_source_digest=actual,
     incumbent_nonce=p['oldNonce'],incumbent_source_digest=p['oldSourceDigest'],
-    incumbent_profile_digest=p['oldProfileDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),ordinary=p['ordinary'])
+    incumbent_profile_digest=p['oldProfileDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),ordinary=p['ordinary'],delivery_proof=proof)
 print(json.dumps({'material':result,'finalRoot':inspect_bootstrap_empty_profile_target()},sort_keys=True,separators=(',',':')))
 '@
     $GatewayArgs=@('run','--rm','-i','--pull=never','--network','none','--read-only',
@@ -5115,7 +5139,7 @@ print(json.dumps({'material':result,'finalRoot':inspect_bootstrap_empty_profile_
         '--mount',('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly,volume-nocopy'),
         $script:Image)
     $GatewayInput=ConvertTo-Json -Compress @{nonce=$script:RegistryBoundReleaseNonce;sourceDigest=$script:RegistryGatewaySourceDigest
-        oldNonce=$Source.runtime.registryReleaseNonce;oldSourceDigest=$OldSourceDigest;oldProfileDigest=$Source.runtime.registryProfileDigest;ordinary=[bool]$Ordinary}
+        oldNonce=$Source.runtime.registryReleaseNonce;oldSourceDigest=$OldSourceDigest;oldProfileDigest=$Source.runtime.registryProfileDigest;ordinary=[bool]$Ordinary;deliveryProofBase64=$DeliveryProofBase64}
     $GatewayRead=(Python-Code $GatewayArgs $GatewayCode $GatewayInput)|ConvertFrom-Json
     return $GatewayRead
 }
@@ -5148,7 +5172,16 @@ function Read-BootstrapCompatibility {
     }
     foreach($Volume in @($OldReader,$Reader,$State,$RegistryConfig,$BackupVolume)){Assert-OnlyWriter $Volume}
     Assert-ReleaseVolumeHolders @('fortis-registry-bootstrap-backup-'+$Id) @() 'RELEASE_SUCCESSOR_BOOTSTRAP_BACKUP_HOLDER_CHANGED'
-    $GatewayRead=Read-PairedGatewayMaterial $Source
+    $Proof=Read-Private $BootstrapReviewProofRecord
+    $DeliveryProofBase64=''
+    if($Proof.schema -ceq 'fortis-registry-bootstrap-continuation-v3'){
+        $DeliveryPath=Join-Path (Split-Path $BootstrapReviewProofRecord -Parent) 'bootstrap-delivery.json'
+        $null=Read-Private $DeliveryPath
+        $Bytes=[IO.File]::ReadAllBytes($DeliveryPath)
+        if($Bytes.Length -lt 1 -or $Bytes.Length -gt 262144){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'}
+        $DeliveryProofBase64=[Convert]::ToBase64String($Bytes)
+    }
+    $GatewayRead=Read-PairedGatewayMaterial $Source -DeliveryProofBase64 $DeliveryProofBase64
     $Gateway=$GatewayRead.material
     $RegistryCode=@'
 import json,sys
@@ -5184,7 +5217,9 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
     $Review=$Result.checked.registry.review
     $Recovery=$Review.PSObject.Properties['reviewSchemaVersion']
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
-    if($Recovery){
+    if($Recovery -and $Recovery.Value -eq 3){
+        $ExpectedRevision=6;$ExpectedKind='BOOTSTRAP_DELIVERY_CORRECTION'
+    } elseif($Recovery){
         if($Recovery.Value -ne 2){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'}
         $ExpectedRevision=5;$ExpectedKind='BOOTSTRAP_RECOVERY_SUCCESSOR'
     }

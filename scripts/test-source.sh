@@ -198,6 +198,7 @@ tests=(
   test_registry_release_planner.py
   test_registry_semantic_contract.py
   test_registry_source_lineage.py
+  test_bootstrap_delivery_history.py
   test_registry_transition_contract.py
   test_semantic_access.py
   test_semantic_enrollment.py

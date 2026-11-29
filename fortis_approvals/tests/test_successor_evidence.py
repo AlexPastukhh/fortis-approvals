@@ -909,6 +909,95 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual({p.name:p.read_bytes() for p in incumbent_config.iterdir()},incumbent_files)
             print('BOOTSTRAP_RECOVERY_TWO_REAL_GIT_EDGES_ATOMIC_SQLITE_PASS')
 
+            # New Review MUST precede the mandatory subsequent sync. The
+            # same Git fixture now validates all three actual merge trees
+            # and CI/Impact bindings from a single imported bundle.
+            from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+            from fortis_approvals.extensions import bootstrap_delivery_history as h
+            from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture,uid
+            import base64
+            for name,value in (('BASE_292',migration_merge),('HEAD_292',correction_head),
+                ('TREE_292',correction_tree),('MERGE_292',correction_merge)):
+                fixture(bc,name,value)
+            (self.source/'src.py').write_text('raise RuntimeError("initial CI candidate must not execute")\n')
+            self.git.run(['add','src.py'],cwd=self.source)
+            initial_tree=self.git.text(['write-tree'],cwd=self.source)
+            initial_head=commit(initial_tree,[correction_merge],'initial continuation head')
+            (self.source/'src.py').write_text('raise RuntimeError("continuation candidate must not execute")\n')
+            self.git.run(['add','src.py'],cwd=self.source)
+            final_tree=self.git.text(['write-tree'],cwd=self.source)
+            final_head=commit(final_tree,[initial_head],'continuation CI repair')
+            final_merge=commit(final_tree,[correction_merge,final_head],'continuation merge')
+            final_observed={**correction_observed,'number':293,'baseSha':correction_merge,
+                            'headSha':final_head,'treeSha':final_tree}
+            final_impact=self.verifier.verify(final_observed)
+            final_ci={**deepcopy(correction_ci),'number':293,'baseSha':correction_merge,
+                      'headSha':final_head,'validatedImpactDigest':sc.digest(final_impact)}
+            for run in final_ci['runs']:
+                run['runId']+=1000
+                for job in run['jobs']:job['id']+=1000
+            for check in final_ci['checks']:
+                check['headSha']=final_head;check['checkRunId']+=1000;check['runId']+=1000
+            final_proposal={**correction_proposal,'number':293,'baseSha':correction_merge,
+                'headSha':final_head,'treeSha':final_tree,'expectedSourceRevision':5}
+            final_assoc=association(final_proposal,final_ci)
+            for run,row in zip(final_ci['runs'],final_assoc):run['association']=row
+            final_proposal['ciDigest']=sc.digest(final_ci)
+            final_post={**correction_post,'number':293,'headSha':final_head,'treeSha':final_tree,
+                'mergeSha':final_merge,'mainSha':final_merge,'parents':[correction_merge,final_head],
+                'ciDigest':final_proposal['ciDigest']}
+            fx=HistoryFixture(self.root,contexts,final_proposal,body=final_observed['body'],
+                              authority=authority,merge=final_merge,repair=True,initial_head=initial_head)
+            old_review=deepcopy(combined_review)
+            old_review['authorityWitnessDigest']=bc.ORIGINAL_WITNESS
+            old_proof=sc.canonical({'schema':'fortis-registry-bootstrap-recovery-v2',
+                'decision':'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR',
+                'reviewContentDigest':sc.digest({k:v for k,v in old_review.items() if k!='ownerReviewProofDigest'}),
+                'reviewedAt':bc.ORIGINAL_REVIEWED_AT}).encode()
+            old_review['ownerReviewProofDigest']=sha(old_proof)
+            old_evidence={**combined_evidence,'reviewDigest':sc.digest(old_review),'mergedAt':bc.ORIGINAL_MERGED_AT}
+            for name,value in (('REVIEW_292',sc.digest(old_review)),('EVIDENCE_292',sc.digest(old_evidence)),
+                                ('PROOF_292',sha(old_proof))):fixture(bc,name,value)
+            final_review={k:v for k,v in old_review.items() if k!='external'}
+            final_review.update(schemaVersion=3,proposal=final_proposal,
+                authorityWitnessDigest=fx.pre['authorityWitnessDigest'],continuity=fx.pre['continuity'],
+                priorReviewDigest=bc.REVIEW_292,priorEvidenceDigest=bc.EVIDENCE_292)
+            final_proof=sc.canonical({'schema':'fortis-registry-bootstrap-continuation-v3',
+                'decision':'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION',
+                'reviewContentDigest':sc.digest({k:v for k,v in final_review.items() if k!='ownerReviewProofDigest'}),
+                'reviewedAt':fx.reviewed_at}).encode()
+            final_review['ownerReviewProofDigest']=sha(final_proof)
+            delivery=fx.delivery(final_review,request_id=uid(),recover="diagnostic")
+            with fx.snapshot() as db:
+                h.verify_delivery_history(db,review=final_review,delivery=delivery)
+            final_evidence={'reviewDigest':sc.digest(final_review),'observation':final_post,'ci':final_ci,
+                'body':final_observed['body'],'bundleSha256':repair_bundle(final_merge,'bootstrap'),
+                'mergedAt':fx.merged_at,'association':final_assoc,'priorReview':old_review,
+                'priorEvidence':old_evidence,'priorOwnerProof':base64.b64encode(old_proof).decode(),'delivery':delivery}
+            state_path=self.state/'continuation-integrated'/'registry.sqlite'
+            state_path.parent.mkdir(mode=0o700)
+            cfg={**cfg,'registryStatePath':str(state_path)}
+            profile_file_sha=write('profile.json',cfg)
+            fixture(boot,'STATE_PATH',state_path)
+            def continue_account(e=final_evidence):
+                return account(final_review,e,source=final_merge,proof=final_proof)
+            wrong=deepcopy(final_evidence)
+            wrong['priorEvidence']['mergedAt']+=1
+            with self.assertRaises(Denied):continue_account(wrong)
+            self.assertFalse(state_path.exists())
+            with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
+                continued=continue_account()
+                self.assertEqual(imported.call_count,1)
+            self.assertEqual([r['sourceRevision'] for r in continued['sourceRecoveryReceipts']],[4,5,6])
+            self.assertEqual([r['kind'] for r in continued['sourceRecoveryReceipts']],list(source_events.CONTINUATION_KINDS))
+            self.assertEqual(continued['checkpoint']['sourceCursor'],final_merge)
+            self.assertFalse(continued['admissionAllowed'])
+            self.assertEqual(continue_account(),continued)
+            self.assertEqual(incumbent_path.read_bytes(),after_second)
+            self.assertEqual({p.name:p.read_bytes() for p in incumbent_config.iterdir()},incumbent_files)
+            print('BOOTSTRAP_CONTINUATION_REVIEW_THEN_SYNC_THREE_REAL_GIT_EDGES_ATOMIC_SQLITE_PASS')
+
+
 
 
     def test_owner_portal_exact_merge_register_and_shared_read(self):

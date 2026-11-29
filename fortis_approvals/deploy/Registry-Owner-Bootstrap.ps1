@@ -487,14 +487,23 @@ if($AccountBootstrap){
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
     if($Recovery){
         $Rows=@($Recovery.Value)
-        if($Rows.Count -ne 2 -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
+        if($Rows.Count -notin @(2,3) -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
            $Rows[0].sourceRevision -ne 4 -or $Rows[0].sourceCursor -cne 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf' -or
            $Rows[0].deploymentAuthorized -isnot [bool] -or $Rows[0].deploymentAuthorized -ne $false -or
            $Rows[0].operationId -ceq $Rows[1].operationId -or
-           (ConvertTo-Json -InputObject $Rows[1] -Depth 20 -Compress) -cne (ConvertTo-Json -InputObject $Receipt.sourceMigrationReceipt -Depth 20 -Compress)){
+           (ConvertTo-Json -InputObject $Rows[-1] -Depth 20 -Compress) -cne (ConvertTo-Json -InputObject $Receipt.sourceMigrationReceipt -Depth 20 -Compress)){
             throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
         }
         $ExpectedRevision=5;$ExpectedKind='BOOTSTRAP_RECOVERY_SUCCESSOR'
+        if($Rows.Count -eq 3){
+            if($Rows[1].kind -cne 'BOOTSTRAP_RECOVERY_SUCCESSOR' -or
+               $Rows[1].sourceRevision -ne 5 -or $Rows[1].sourceCursor -cne '7bbf86bc6e0517b85296aa9645940a9d33ed02c6' -or
+               $Rows[1].deploymentAuthorized -isnot [bool] -or $Rows[1].deploymentAuthorized -ne $false -or
+               $Rows[2].operationId -cin @($Rows[0].operationId,$Rows[1].operationId)){
+                throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
+            }
+            $ExpectedRevision=6;$ExpectedKind='BOOTSTRAP_DELIVERY_CORRECTION'
+        }
     }
     # This result accounts source edges only, on an inactive clone. It
     # never authorizes pair startup, a release or a host mutation.
