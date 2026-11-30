@@ -1016,7 +1016,7 @@ def preflight_bootstrap_postmerge(journal,root,config,*,content,evidence,bundle)
     sc.need('ownerPrepareProofDigest' not in content,bc.POSTMERGE_ERROR)
     review={**content,'ownerPrepareProofDigest':'0'*64}
     pins=config['semantic']
-    with _corrective_snapshot_copy(journal) as copy:
+    with _corrective_snapshot_copy(journal, live_readers=True) as copy:
         view=staged_domain(copy,root,pins).snapshot()
         sc.need(view['sourceRevision']==3 and not view['operations'],bc.POSTMERGE_ERROR)
         edges=_reviewed_bootstrap_postmerge(root,config,review=review,evidence=evidence,
@@ -1039,12 +1039,15 @@ def staged_domain(journal, root, pins):
 
 
 @contextmanager
-def _corrective_snapshot_copy(journal):
+def _corrective_snapshot_copy(journal, *, live_readers=False):
     """Private scratch copy of a stable RO-mounted DB and WAL.
 
     A running but owner-quiescent source may be copied for staging only.
-    File identities and full replay must match; this does not establish
-    writer exclusion. Admission still requires the later stopped replay.
+    DB/WAL identities and full replay must match. Only live read staging
+    permits SHM timestamp churn: SHM is never copied, and its presence,
+    identity, size and private permissions still have to match. Frozen
+    recovery retains the strict comparison of all files. Neither mode
+    establishes writer exclusion; admission requires stopped replay.
     """
     import os
     import shutil
@@ -1058,7 +1061,11 @@ def _corrective_snapshot_copy(journal):
 
     def identity(path):
         st = path.lstat()
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+        # SQLite readers can update the volatile WAL index without changing
+        # any durable DB/WAL bytes. Do not ignore its identity or permissions.
+        times = (None, None) if live_readers and path.name == source.name+'-shm' else (
+            st.st_mtime_ns, st.st_ctime_ns)
+        return (st.st_dev, st.st_ino, st.st_size, *times,
                 st.st_mode, st.st_uid, st.st_gid, st.st_nlink)
 
     def inputs():
@@ -1138,10 +1145,12 @@ def stage_bootstrap_registry(journal, root, pins, *, target, expected_prefix):
         sc.need(view['sourceRevision']==3,'SOURCE_BOOTSTRAP_STATE_CHANGED')
         return bootstrap_prefix(view,domain.store)
     return _stage_registry_snapshot(journal,root,pins,target=target,
-                                    expected_checkpoint=expected_prefix,checkpoint=checkpoint)
+                                    expected_checkpoint=expected_prefix,checkpoint=checkpoint,
+                                    live_readers=True)
 
 
-def _stage_registry_snapshot(journal, root, pins, *, target, expected_checkpoint, checkpoint):
+def _stage_registry_snapshot(journal, root, pins, *, target, expected_checkpoint, checkpoint,
+                             live_readers=False):
     import os
     import sqlite3
     from ..r7_registry_reader_mount import _exact_mountinfo
@@ -1155,7 +1164,7 @@ def _stage_registry_snapshot(journal, root, pins, *, target, expected_checkpoint
             and _exact_mountinfo(Path('/proc/self/mountinfo').read_bytes(),target.parent,b'rw')
             and not os.statvfs(target.parent).f_flag & os.ST_RDONLY
             and not list(target.parent.iterdir()), 'SOURCE_CORRECTIVE_TARGET_NOT_FRESH')
-    with _corrective_snapshot_copy(journal) as copy:
+    with _corrective_snapshot_copy(journal, live_readers=live_readers) as copy:
         domain=staged_domain(copy,root,pins)
         sc.need(checkpoint(domain,domain.snapshot())==expected_checkpoint,
                 'SOURCE_CORRECTIVE_STAGE_SOURCE_CHANGED')

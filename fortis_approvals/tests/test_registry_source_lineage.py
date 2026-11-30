@@ -4,6 +4,7 @@ Historical gap constants are source facts, all current witness/owner/CI
 observations are synthetic fixtures, never a live readback or owner GO.
 """
 import copy
+from contextlib import contextmanager, closing
 from pathlib import Path
 import tempfile
 import unittest
@@ -30,6 +31,43 @@ def exact_gap():
             'merges':[copy.deepcopy(getattr(gap_source,'_CUTOVER_'+str(n)))
                 for n in range(253,272)]+copy.deepcopy(list(gap_source._POST_285_SUFFIX))+
                 [copy.deepcopy(lc.FINAL_GAP)]}
+
+
+@contextmanager
+def live_shm_reader(path):
+    """Test-only live WAL reader, with deterministic host-observed SHM churn.
+
+    The additional timestamp update reproduces the observed filesystem
+    effect even on SQLite builds that do not refresh SHM mtime on each read.
+    No logical write is performed by either reader.
+    """
+    import os
+    import sqlite3
+    uri=path.as_uri()+'?mode=ro'
+    wal=Path(str(path)+'-wal')
+    shm=Path(str(path)+'-shm')
+
+    def metadata(p):
+        s=p.stat()
+        return (s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns,s.st_mode,s.st_nlink)
+
+    with closing(sqlite3.connect(uri,uri=True)) as held:
+        held.execute('PRAGMA query_only=ON')
+        held.execute('BEGIN')
+        held.execute('SELECT count(*) FROM sqlite_master').fetchone()
+        durable=tuple((metadata(p),p.read_bytes()) for p in (path,wal))
+        assert shm.is_file()
+
+        def pulse():
+            with closing(sqlite3.connect(uri,uri=True)) as reader:
+                reader.execute('PRAGMA query_only=ON')
+                reader.execute('SELECT count(*) FROM sqlite_master').fetchone()
+            old=shm.stat()
+            os.utime(shm,ns=(old.st_atime_ns,old.st_mtime_ns+1000000))
+            assert shm.stat().st_mtime_ns!=old.st_mtime_ns
+            assert tuple((metadata(p),p.read_bytes()) for p in (path,wal))==durable
+
+        yield pulse
 
 
 class LineageFixture:
@@ -139,6 +177,60 @@ class LineageFixture:
 
 
 class SourceLineageTests(LineageFixture,unittest.TestCase):
+    def test_live_snapshot_shm_churn_preserves_exact_replay_and_frozen_guard(self):
+        import shutil
+        from fortis_approvals.registry import protected_transition as pt
+        expected=self.domain.snapshot()
+        original_copy=shutil.copyfileobj
+        with (live_shm_reader(self.store.path) as pulse,
+              patch.object(pt,'_check_owner_readonly_mount')):
+            def copy_with_reader(*args,**kwargs):
+                original_copy(*args,**kwargs)
+                pulse()
+            with patch.object(shutil,'copyfileobj',side_effect=copy_with_reader) as copied:
+                with pt._corrective_snapshot_copy(self.store,live_readers=True) as clone:
+                    self.assertEqual(self.reopen(clone).snapshot(),expected)
+                    pulse()
+                self.assertEqual(copied.call_count,2)
+            with self.assertRaisesRegex(Denied,'SOURCE_CORRECTIVE_FROZEN_CHANGED'):
+                with pt._corrective_snapshot_copy(self.store):
+                    pulse()
+        self.assertEqual(self.domain.snapshot(),expected)
+
+    def test_live_snapshot_still_rejects_durable_changes_and_unsafe_sidecars(self):
+        import os
+        import sqlite3
+        from fortis_approvals.registry import protected_transition as pt
+        path=self.store.path
+        wal=Path(str(path)+'-wal')
+        shm=Path(str(path)+'-shm')
+        rollback=Path(str(path)+'-journal')
+        with (live_shm_reader(path),
+              patch.object(pt,'_check_owner_readonly_mount')):
+            for durable in (path,wal):
+                with self.subTest(durable=durable.name):
+                    with self.assertRaisesRegex(Denied,'SOURCE_CORRECTIVE_FROZEN_CHANGED'):
+                        with pt._corrective_snapshot_copy(self.store,live_readers=True):
+                            st=durable.stat()
+                            os.utime(durable,ns=(st.st_atime_ns,st.st_mtime_ns+1000000))
+            try:
+                with self.assertRaisesRegex(Denied,'REGISTRY_STATE_PERMISSIONS'):
+                    with pt._corrective_snapshot_copy(self.store,live_readers=True):
+                        shm.chmod(0o644)
+            finally:shm.chmod(0o600)
+            try:
+                with self.assertRaisesRegex(Denied,'SOURCE_CORRECTIVE_ROLLBACK_JOURNAL'):
+                    with pt._corrective_snapshot_copy(self.store,live_readers=True):
+                        rollback.touch(mode=0o600)
+            finally:rollback.unlink(missing_ok=True)
+            # A real committed write with an open WAL reader is not SHM churn.
+            with self.assertRaisesRegex(Denied,'SOURCE_CORRECTIVE_FROZEN_CHANGED'):
+                with pt._corrective_snapshot_copy(self.store,live_readers=True):
+                    with closing(sqlite3.connect(path)) as writer:
+                        writer.execute('PRAGMA user_version=5')
+                        writer.commit()
+                    self.assertGreater(wal.stat().st_size,0)
+
     def test_exact_transition_preserves_legacy_genesis_and_only_actual_impact(self):
         self.assertTrue(self.domain.snapshot()['sourceTransitionPending'])
         req=self.transition()
@@ -317,7 +409,10 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
 
     def test_postmerge_pair_and_subsequent_ordinary_lifecycle(self):
         # Linked synthetic host fixture; real Core/journal/paired consumers.
-        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True,postmerge=True)
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True,postmerge=1)
+
+    def test_postmerge_four_suffix_pair_and_subsequent_ordinary_lifecycle(self):
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True,postmerge=4)
 
     def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False):
         import hashlib
@@ -492,20 +587,39 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                     edges.append({k:req[k] for k in ('proposal','observation')})
                 if postmerge:
                     from datetime import datetime,timezone
-                    p=req['proposal'];o=req['observation'];repo=p['repository']
-                    pr=dict(number=p['number'],state='closed',merged=True,draft=False,
-                            merge_commit_sha=o['mergeSha'],head=dict(sha=p['headSha'],ref='task/'+task,repo=dict(full_name=repo)),
-                            base=dict(sha=p['baseSha'],ref='main',repo=dict(full_name=repo)),
-                            merged_by=dict(login=repo.split('/')[0]),body=body,
-                            merged_at=datetime.fromtimestamp(merged_at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
-                    edge=dict(proposal=p,observation=o,task=task,mergedAt=merged_at,publication=pub,sync=sync)
-                    delivery=dict(schemaVersion=3,prior=prior,edges=[edge],deliveryWitnessDigest=fx.witness())
+                    def factual(p,o,task,at,body,pub,sync):
+                        repo=p['repository']
+                        pr=dict(number=p['number'],state='closed',merged=True,draft=False,
+                                merge_commit_sha=o['mergeSha'],head=dict(sha=p['headSha'],ref='task/'+task,repo=dict(full_name=repo)),
+                                base=dict(sha=p['baseSha'],ref='main',repo=dict(full_name=repo)),
+                                merged_by=dict(login=repo.split('/')[0]),body=body,
+                                merged_at=datetime.fromtimestamp(at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                        edge=dict(proposal=p,observation=o,task=task,mergedAt=at,publication=pub,sync=sync)
+                        raw=dict(ci={},body=body,ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode())
+                        return edge,raw
+                    edge,raw=factual(req['proposal'],req['observation'],task,merged_at,body,pub,sync)
+                    suffix=[edge];raw_suffix=[raw]
+                    for extra in range(1,postmerge):
+                        req=self.merge(number=294+extra,targets=targets)
+                        body='linked postmerge fixture '+str(extra)
+                        req['proposal'].update(baseSha=merge,expectedSourceRevision=6+extra,
+                            bodyDigest=hashlib.sha256(body.encode()).hexdigest())
+                        req['observation'].update(parents=[merge,req['proposal']['headSha']],
+                            bodyDigest=req['proposal']['bodyDigest'])
+                        task='linked-postmerge-'+str(extra);sync_id=uid()
+                        pub=append_recovery_publication(fx,req['proposal'],task=task,body=body)
+                        merged_at=fx.now+10;fx.now=merged_at+10
+                        next_merge=req['observation']['mergeSha']
+                        sync=h.receipt_pin(fx.sync(req['proposal']['number'],merge,req['proposal']['headSha'],next_merge,sync_id))
+                        edge,raw=factual(req['proposal'],req['observation'],task,merged_at,body,pub,sync)
+                        suffix.append(edge);raw_suffix.append(raw);merge=next_merge
+                    delivery=dict(schemaVersion=3,prior=prior,edges=suffix,deliveryWitnessDigest=fx.witness())
                     evidence=dict(bundleSha256=evidence['bundleSha256'],priorEvidence=prior_evidence,
                         priorOwnerProof=base64.b64encode(prior_proof).decode(),authorityProvenance=provenance,
-                        delivery=delivery,edgeEvidence=[dict(ci={},body=body,ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode())])
+                        delivery=delivery,edgeEvidence=raw_suffix)
                     review={k:prior['review'][k] for k in ('prefix','authorityDigest','primaryRecordDigest','gatewayBackupDigest','registryBackupDigest')}
                     review.update(schemaVersion=5,authorityWitnessDigest=fx.witness(),deliveryDigest=sc.digest(delivery),
-                                  evidenceDigest=sc.digest(evidence),sourceSha=merge,terminalRevision=7)
+                                  evidenceDigest=sc.digest(evidence),sourceSha=merge,terminalRevision=6+len(suffix))
                     new_proof=dict(schema=bc.POSTMERGE_SCHEMA,decision=bc.POSTMERGE_DECISION,
                         prepareContentDigest=sc.digest(review),confirmedAt=fx.now+10)
                     review['ownerPrepareProofDigest']=sc.digest(new_proof)
@@ -531,7 +645,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 with self.assertRaises(Denied):account(invalid)
                 self.assertEqual(self.domain.snapshot(),before_account)
                 original_append=src._append
-                for fail_kind in (src.postmerge_kinds(7) if postmerge else src.REBIND_KINDS if rebind else (src.BOOTSTRAP_DELIVERY_CORRECTION,)):
+                for fail_kind in (src.postmerge_kinds(review['terminalRevision']) if postmerge else src.REBIND_KINDS if rebind else (src.BOOTSTRAP_DELIVERY_CORRECTION,)):
                     def fail_edge(*args,**kw):
                         if args[2]['kind']==fail_kind:raise OSError('fixture abort')
                         return original_append(*args,**kw)
@@ -729,7 +843,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             self.assertEqual(sealed['profileDigest'],sc.digest(mc.staged_registry_profile(cfg,
                 handoff=final['handoff'],staged_record=final['record'])))
             self.assertEqual(before_files,{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in config_root.iterdir()})
-            self.assertEqual(self.domain.snapshot()['snapshotRevision'],9 if rebind else 8 if continuation else 7 if exceptional else 6)
+            self.assertEqual(self.domain.snapshot()['snapshotRevision'],8+postmerge if postmerge else 9 if rebind else 8 if continuation else 7 if exceptional else 6)
             seed.return_value=(controller.record,{'interlockDigest':controller.pin})
             with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_FINAL_PUBLICATION_CHANGED'):seal(True)
             for bad in ({'state':'Pending'},{'sourceRecordHash':'0'*64},{'registryDigest':'0'*64},
@@ -880,7 +994,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             # historical evidence and reseal without a second migration.
             import shutil
             from fortis_approvals.integrations.registry_contracts import maintenance_seal as seal_contract
-            req=self.merge(number=295 if rebind else 294 if continuation else 293 if exceptional else 292,targets=targets)
+            req=self.merge(number=294+postmerge if postmerge else 295 if rebind else 294 if continuation else 293 if exceptional else 292,targets=targets)
             self.domain.register_source(req)
             prepared=self.root/'next-prepared';shutil.copytree(target,prepared)
             cfg2=copy.deepcopy(final_config)
@@ -900,8 +1014,16 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             with patch.object(boot,'_successor_inputs',return_value=(cfg2,prepared,cfg2['semantic'])), \
                  patch.object(boot,'_BOOTSTRAP_INCUMBENT_CONFIG',target/'profile.json'), \
                  patch.object(pt,'_check_owner_readonly_mount'):
-                material=boot.inspect_ordinary_pair(next_pin,incumbent_profile_sha256=sealed['profileDigest'],
-                    source_sha=req['observation']['mergeSha'],normal=normal)
+                original_domain=pt.staged_domain
+                with live_shm_reader(self.store.path) as pulse:
+                    def live_domain(*args,**kwargs):
+                        result=original_domain(*args,**kwargs)
+                        pulse()
+                        return result
+                    with patch.object(pt,'staged_domain',side_effect=live_domain) as live_call:
+                        material=boot.inspect_ordinary_pair(next_pin,incumbent_profile_sha256=sealed['profileDigest'],
+                            source_sha=req['observation']['mergeSha'],normal=normal)
+                        self.assertEqual(live_call.call_count,1)
                 witness={'schemaDigest':'1'*64,'companionDigest':'2'*64,'authorityWitnessDigest':'3'*64}
                 checked2={'gateway':{**{k:v for k,v in gateway.items() if k not in ('deliveryWitnessDigest','deliveryProofDigest','deliverySourceSha')},'result':'ORDINARY_GATEWAY_MATERIAL_ONLY',
                     'releaseNonce':nonce,'companion':witness,'binding':material['binding']},

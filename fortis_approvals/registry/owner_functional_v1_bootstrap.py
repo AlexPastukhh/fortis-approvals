@@ -411,7 +411,7 @@ def _bootstrap_clone(config,root,pins,review):
     else:
         # A previous invocation may already have copied/accounted the clone.
         # Never overwrite it; prove the incumbent still matches the review.
-        with _corrective_snapshot_copy(journal) as copy:
+        with _corrective_snapshot_copy(journal, live_readers=True) as copy:
             view=staged_domain(copy,source_root,old_pins).snapshot()
             sc.need(view['sourceRevision']==3 and bootstrap_prefix(view,copy)==review['prefix'],
                     'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
@@ -783,7 +783,7 @@ def inspect_ordinary_pair(expected_profile_sha256, *, incumbent_profile_sha256, 
     with InterlockReservations().exclusive() as exclusive:
         sc.need(exclusive,'SOURCE_ORDINARY_PAIR_BUSY')
         phase()
-        with _corrective_snapshot_copy(journal) as copy:
+        with _corrective_snapshot_copy(journal, live_readers=True) as copy:
             domain=staged_domain(copy,root,pins);view=domain.snapshot()
             holds=domain._maintenance_snapshot(view)
             sc.need(not view['sourceTransitionPending'] and not holds['holds'],

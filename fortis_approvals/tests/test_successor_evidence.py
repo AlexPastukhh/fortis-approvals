@@ -246,6 +246,9 @@ class ImpactTests(unittest.TestCase):
     def test_postmerge_three_suffix_edges(self):
         self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=3)
 
+    def test_postmerge_four_suffix_edges_with_live_readers(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=4)
+
     def _prepared_transition_replays_real_bundle_and_commits_once(self, *, rebind=False,postmerge=0):
         from contextlib import ExitStack
         from unittest.mock import patch
@@ -1278,6 +1281,22 @@ class ImpactTests(unittest.TestCase):
                     # Actual verifier on private scratch with unsigned material;
                     # fixture mount identities are substituted, no owner proof.
                     actual_bundle=(config_root/'bootstrap-main.bundle').read_bytes()
+                    if postmerge==4:
+                        # Keep a real read-only SQLite connection alive across
+                        # preflight, fresh clone, rejected evidence and retry.
+                        # Inject only the observed SHM timestamp churn during
+                        # the real staged replay; do not mock its predicates.
+                        from fortis_approvals.tests.test_registry_source_lineage import live_shm_reader
+                        pulse=contexts.enter_context(live_shm_reader(incumbent_path))
+                        original_domain=protected.staged_domain
+                        live_copies=[]
+                        def live_domain(store,*args,**kwargs):
+                            result=original_domain(store,*args,**kwargs)
+                            if store.path.parent.name.startswith('registry-frozen-'):
+                                pulse()
+                                live_copies.append(store.path)
+                            return result
+                        fixture(protected,'staged_domain',live_domain)
                     with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
                         preview=protected.preflight_bootstrap_postmerge(incumbent_store,rebind_incumbent,
                             test_incumbent,content=produced['content'],evidence=evidence,bundle=actual_bundle)
@@ -1316,6 +1335,11 @@ class ImpactTests(unittest.TestCase):
                     self.assertFalse(persisted['operations'])
                     self.assertFalse(result['hostAccepted']);self.assertFalse(result['admissionAllowed'])
                     self.assertEqual(incumbent_path.read_bytes(),after_second)
+                    if postmerge==4:
+                        # At least preflight, first inactive clone and the
+                        # retained clone readback all exercised live staging.
+                        self.assertGreaterEqual(len(live_copies),3)
+                        print('TEST_ONLY_LIVE_SHM_PREFLIGHT_CLONE_AND_RETRY_PASS',len(live_copies))
                     print('TEST_ONLY_POSTMERGE_PRODUCTION_ACCOUNTING_PASS',postmerge)
                     return
                 self.assertEqual(final_view['sourceRevision'],3)
