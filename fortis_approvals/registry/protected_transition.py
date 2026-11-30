@@ -579,7 +579,12 @@ def _reviewed_bootstrap_recovery_edges(root,config,*,review,evidence,expected_re
 
 def _verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest):
     bundle=_owner_runtime_bytes(root/'bootstrap-main.bundle',MAX_BUNDLE)
-    sc.need(hashlib.sha256(bundle).hexdigest()==evidence['bundleSha256'],'SOURCE_BOOTSTRAP_BUNDLE_CHANGED')
+    return _verify_recovery_bundle_bytes(bundle,config,evidence,expected_source_sha,edges,manifest)
+
+
+def _verify_recovery_bundle_bytes(bundle,config,evidence,expected_source_sha,edges,manifest):
+    sc.need(type(bundle) is bytes and 0<len(bundle)<=MAX_BUNDLE
+            and hashlib.sha256(bundle).hexdigest()==evidence['bundleSha256'],'SOURCE_BOOTSTRAP_BUNDLE_CHANGED')
     _check_owner_readonly_mount(VALIDATOR_MOUNT)
     with tempfile.TemporaryDirectory(prefix='registry-transition-') as path:
         work=Path(path);git=Git(work/'git',protocols='file');repo=work/'source.git'
@@ -667,6 +672,25 @@ def _continuation_edge(config,review,evidence,expected_source_sha,original,third
     return (p,o,evidence,workflows)
 
 
+def _verify_authority_provenance(provenance):
+    """Check the pinned factual projection independently of the runtime inputs."""
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    sc.need(sc.digest(provenance)==bc.AUTHORITY_PROVENANCE,bc.REBIND_ERROR)
+    r,g=provenance['registry'],provenance['gateway']
+    sc.need(provenance['pairedBindingsMatch'] is True and provenance['protectedReviewsMatch'] is True
+            and r['registryWriterPreserved'] is True and g['gatewayCompositionPreserved'] is True
+            and g['policyHistoryPreserved'] is True
+            and r['binding288']==g['binding288'] and r['binding289']==g['binding289']
+            and r['profile289Sha256']==bc.REGISTRY_289 and g['profile289Sha256']==bc.GATEWAY_289
+            and r['transitionManifestDigest']==bc.TRANSITION_287
+            and r['historicalAuthorityDigest']==bc.HISTORICAL_AUTHORITY
+            and r['historicalPredecessorPolicyDigest']==g['historicalPredecessorPolicyDigest']==bc.PREDECESSOR_POLICY
+            and r['authority288']==r['authority289']==g['authority288']==g['authority289']==bc.CURRENT_AUTHORITY
+            and bc.HISTORICAL_AUTHORITY!=bc.CURRENT_AUTHORITY
+            and provenance['closedPrefix']['deliveryProofSha256']==bc.DELIVERY_293
+            and provenance['closedPrefix']['deliveryWitnessDigest']==bc.WITNESS_293,bc.REBIND_ERROR)
+
+
 def _verify_authority_rebind(provenance,config,manifest,rows,retained):
     """Exact reviewed #287-289 provenance; no general historic equality bypass.
 
@@ -676,25 +700,15 @@ def _verify_authority_rebind(provenance,config,manifest,rows,retained):
     before cloning. A supplied hash alone cannot select another authority.
     """
     from ..integrations.registry_contracts import bootstrap_continuation as bc
-    sc.need(sc.digest(provenance)==bc.AUTHORITY_PROVENANCE,bc.REBIND_ERROR)
-    r,g=provenance['registry'],provenance['gateway']
-    sc.need(provenance['pairedBindingsMatch'] is True and provenance['protectedReviewsMatch'] is True
-            and r['registryWriterPreserved'] is True and g['gatewayCompositionPreserved'] is True
-            and g['policyHistoryPreserved'] is True
-            and r['binding288']==g['binding288'] and r['binding289']==g['binding289']
-            and r['profile289Sha256']==bc.REGISTRY_289 and g['profile289Sha256']==bc.GATEWAY_289
-            and sc.digest(manifest)==config['semantic']['transitionDigest']==r['transitionManifestDigest']==bc.TRANSITION_287
-            and manifest['successor']['authorityDigest']==r['historicalAuthorityDigest']==bc.HISTORICAL_AUTHORITY
+    _verify_authority_provenance(provenance)
+    r=provenance['registry']
+    sc.need(sc.digest(manifest)==config['semantic']['transitionDigest']==r['transitionManifestDigest']
+            and manifest['successor']['authorityDigest']==r['historicalAuthorityDigest']
             and sc.digest(manifest['old']['policy'])==r['historicalPredecessorPolicyDigest']
-                ==g['historicalPredecessorPolicyDigest']==bc.PREDECESSOR_POLICY
-            and config['sourceWrite']['policyAuthorityDigest']==r['authority288']==r['authority289']
-                ==g['authority288']==g['authority289']==bc.CURRENT_AUTHORITY
-            and bc.HISTORICAL_AUTHORITY!=bc.CURRENT_AUTHORITY
+            and config['sourceWrite']['policyAuthorityDigest']==r['authority289']
             and config['sourceWrite']['validatorRevision']==r['validatorRevision']==manifest['successor']['validatorRevision']
             and tuple(row['evidenceDigest'] for row in rows)==bc.ORIGINAL_EVIDENCE_PINS
-            and tuple(sc.digest(record) for record in retained)==bc.ORIGINAL_EVIDENCE_PINS
-            and provenance['closedPrefix']['deliveryProofSha256']==bc.DELIVERY_293
-            and provenance['closedPrefix']['deliveryWitnessDigest']==bc.WITNESS_293,bc.REBIND_ERROR)
+            and tuple(sc.digest(record) for record in retained)==bc.ORIGINAL_EVIDENCE_PINS,bc.REBIND_ERROR)
 
 
 def rebind_material(review,evidence):
@@ -955,6 +969,13 @@ def postmerge_journal_edges(prepare,evidence):
 
 def reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_sha256,
                                   expected_evidence_sha256,expected_source_sha,view,store):
+    return _reviewed_bootstrap_postmerge(root,config,review=review,evidence=evidence,
+        expected_review_sha256=expected_review_sha256,expected_evidence_sha256=expected_evidence_sha256,
+        expected_source_sha=expected_source_sha,view=view,store=store)
+
+
+def _reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_sha256,
+                                 expected_evidence_sha256,expected_source_sha,view,store,bundle=None):
     from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
             and review['prefix']==bootstrap_prefix(view,store)
@@ -976,10 +997,36 @@ def reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_s
     sc.need(all(any(r['subject']==subject and 'image-rebuild' in r['actions']
                     for r in edges[-1][0]['targets']) for subject in paired_subjects(config['scope']['repository']).values()),
             'SOURCE_BOOTSTRAP_RECOVERY_PAIR_IMPACT_REQUIRED')
-    verified=_verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
+    verified=(_verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
+              if bundle is None else _verify_recovery_bundle_bytes(bundle,config,evidence,expected_source_sha,edges,manifest))
     expected=postmerge_journal_edges(review,evidence)
     sc.need(verified==[{k:r[k] for k in ('proposal','observation')} for r in expected],bc.POSTMERGE_ERROR)
     return expected
+
+
+def preflight_bootstrap_postmerge(journal,root,config,*,content,evidence,bundle):
+    """Validate actual unsigned material against a private copy of a RO incumbent.
+
+    No owner proof is generated, no source event is appended and no candidate
+    mount is written. The later protected accounting repeats the verifier with
+    a genuine proof and independent clone/host admission.
+    """
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    _check_owner_readonly_mount(root)
+    sc.need('ownerPrepareProofDigest' not in content,bc.POSTMERGE_ERROR)
+    review={**content,'ownerPrepareProofDigest':'0'*64}
+    pins=config['semantic']
+    with _corrective_snapshot_copy(journal) as copy:
+        view=staged_domain(copy,root,pins).snapshot()
+        sc.need(view['sourceRevision']==3 and not view['operations'],bc.POSTMERGE_ERROR)
+        edges=_reviewed_bootstrap_postmerge(root,config,review=review,evidence=evidence,
+            expected_review_sha256=sc.digest(review),expected_evidence_sha256=sc.digest(evidence),
+            expected_source_sha=review['sourceSha'],view=view,store=copy,bundle=bundle)
+        sc.need(review['terminalRevision']==view['sourceRevision']+len(edges),bc.POSTMERGE_ERROR)
+    return {'result':'BOOTSTRAP_POSTMERGE_PREFLIGHT_NOT_GO','contentDigest':sc.digest(content),
+            'evidenceDigest':sc.digest(evidence),'sourceSha':review['sourceSha'],
+            'terminalRevision':review['terminalRevision'],'sourceRevision':view['sourceRevision'],
+            'edgeCount':len(edges),'admissionAllowed':False}
 
 
 def staged_domain(journal, root, pins):

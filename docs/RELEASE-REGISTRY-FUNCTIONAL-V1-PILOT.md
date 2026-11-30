@@ -2906,3 +2906,32 @@ publication; exact-head Source CI precedes merge. Accepted final source and actu
 observations precede the owner delivery package. E2 (#290) stays blocked
 until accepted paired delivery/NORMAL and separately scoped owner admission;
 E3–E5 and FUNCTIONAL_V1_GO remain open.
+
+
+### D291 factual provenance correction after accepted #295
+
+The actual #295 owner Prepare reached inactive accounting and stopped at
+the historical authority-rebind predicate, before append. Owner readback
+confirmed the complete original rev3 journal and all other rebind groups,
+eight protected records, eleven roots, and the exact installed #289 pair.
+The previously transcribed Gateway #289 profile digest had 62 hex
+characters. The protected live profile readback and original production pin
+agree on the 64-character digest. Correct only the factual provenance
+projection and its canonical digest, preserving every historical original
+and failed attempt; no new authority decision or bootstrap version.
+
+A local digest-only historical regression uses the corrected factual
+projection with the actual production pins, without substituting both
+sides of the invariant. The same static authority predicate remains part
+of the full runtime rebind check. Before the existing protected Prepare
+confirmation, the owner helper must pass the final actual unsigned material,
+the exact accepted bundle and the original read-only incumbent/validator
+mounts through the existing recovery and Git/CI/Impact verifier on private
+scratch. This is a NOT_GO preflight, not a proof, event append, new service
+or owner review. The later protected accounting independently checks its
+genuine confirmation and repeats full verification on the inactive clone.
+No production claim follows from the local isolated tests. Final exact
+accepted source, provider/receipt inputs, new images, native history,
+host capacity, owner confirmation and subsequent Check/Apply remain gates.
+Terminal revision derives from actual admitted history, including any
+necessary correction merge, not a hardcoded revision.

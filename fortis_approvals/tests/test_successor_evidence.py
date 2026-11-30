@@ -38,6 +38,32 @@ from fortis_approvals.integrations.registry_contracts import semantic_contract a
 def sha(raw):return hashlib.sha256(raw).hexdigest()
 
 
+class HistoricalAuthorityPinsTests(unittest.TestCase):
+    def test_owner_observed_provenance_matches_unmodified_production_pins(self):
+        from fortis_approvals.registry.protected_transition import _verify_authority_provenance
+        from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+        raw=(Path(__file__).parent/'fixtures/bootstrap-authority-provenance.json').read_bytes()
+        value=sc.loads_strict(raw)
+        self.assertEqual(raw,sc.canonical(value).encode())
+        self.assertEqual(sha(raw),bc.AUTHORITY_PROVENANCE)
+        _verify_authority_provenance(value)
+        # Compare factual evidence directly to untouched production literals.
+        self.assertEqual(tuple(value['registry'][k] for k in (
+            'originalTransitionEvidenceSha256','originalRepair288Sha256','originalRepair289Sha256')),
+            bc.ORIGINAL_EVIDENCE_PINS)
+        def walk(v):
+            if isinstance(v,dict):
+                for key,item in v.items():
+                    if key.endswith(('Digest','Sha256')):
+                        self.assertRegex(item,r'^[0-9a-f]{64}$',key)
+                    walk(item)
+        walk(value)
+        bad=copy.deepcopy(value)
+        bad['gateway']['profile289Sha256']='e12d8c21684cfbf4f4998fac5c590237a613fa4b940e0ceb0b31abe5a4f2e8'
+        with self.assertRaisesRegex(Denied,bc.REBIND_ERROR):
+            _verify_authority_provenance(bad)
+
+
 class ImpactTests(unittest.TestCase):
     def setUp(self):
         validator=os.getenv('FORTIS_SUCCESSOR_VALIDATOR_FIXTURE')
@@ -216,6 +242,9 @@ class ImpactTests(unittest.TestCase):
 
     def test_postmerge_two_suffix_edges(self):
         self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=2)
+
+    def test_postmerge_three_suffix_edges(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=3)
 
     def _prepared_transition_replays_real_bundle_and_commits_once(self, *, rebind=False,postmerge=0):
         from contextlib import ExitStack
@@ -1195,27 +1224,27 @@ class ImpactTests(unittest.TestCase):
                         return dict(proposal=p,observation=o,task=task,mergedAt=at,publication=pub,sync=sync),dict(ci=c,body=body,ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode())
                     edge,record=factual(new_proposal,new_post,new_ci,task,merged,new_observed['body'],publication,sync)
                     edges=[edge]; records=[record]; tip=new_merge
-                    if postmerge==2:
-                        (self.source/'src.py').write_text('raise RuntimeError("second postmerge fixture")\n')
+                    for extra in range(1,postmerge):
+                        (self.source/'src.py').write_text(f'raise RuntimeError("postmerge fixture {extra}")\n')
                         self.git.run(['add','src.py'],cwd=self.source)
                         tree=self.git.text(['write-tree'],cwd=self.source)
                         head=commit(tree,[tip],'second factual head')
                         merge=commit(tree,[tip,head],'second factual merge')
-                        observed={**new_observed,'number':301,'baseSha':tip,'headSha':head,'treeSha':tree}
+                        observed={**new_observed,'number':300+extra,'baseSha':tip,'headSha':head,'treeSha':tree}
                         impact=self.verifier.verify(observed)
-                        ci={**deepcopy(new_ci),'number':301,'baseSha':tip,'headSha':head,
+                        ci={**deepcopy(new_ci),'number':300+extra,'baseSha':tip,'headSha':head,
                             'validatedImpactDigest':sc.digest(impact)}
                         for r in ci['runs']:
-                            r['runId']+=1000
-                            for j in r['jobs']:j['id']+=1000
+                            r['runId']+=1000*extra
+                            for j in r['jobs']:j['id']+=1000*extra
                         for c in ci['checks']:
-                            c['headSha']=head;c['checkRunId']+=1000;c['runId']+=1000
-                        p={**new_proposal,'number':301,'baseSha':tip,'headSha':head,'treeSha':tree,'expectedSourceRevision':7}
+                            c['headSha']=head;c['checkRunId']+=1000*extra;c['runId']+=1000*extra
+                        p={**new_proposal,'number':300+extra,'baseSha':tip,'headSha':head,'treeSha':tree,'expectedSourceRevision':6+extra}
                         for r,row in zip(ci['runs'],association(p,ci)):r['association']=row
                         p['ciDigest']=sc.digest(ci)
-                        o={**new_post,'number':301,'headSha':head,'treeSha':tree,'mergeSha':merge,
+                        o={**new_post,'number':300+extra,'headSha':head,'treeSha':tree,'mergeSha':merge,
                            'mainSha':merge,'parents':[tip,head],'ciDigest':p['ciDigest']}
-                        task2='fixture-factual-next'; sid=uid()
+                        task2=f'fixture-factual-next-{extra}'; sid=uid()
                         pub=append_recovery_publication(fx,p,task=task2,body=observed['body'])
                         at2=fx.now+10;fx.now=at2+10
                         sync2=h.receipt_pin(fx.sync(p['number'],tip,head,merge,sid))
@@ -1246,6 +1275,26 @@ class ImpactTests(unittest.TestCase):
                     self.assertEqual(produced['content'],{k:v for k,v in prepare.items() if k!='ownerPrepareProofDigest'})
                     with fx.snapshot() as db:
                         h.verify_postmerge_delivery_history(db,review=prepare,delivery=delivery)
+                    # Actual verifier on private scratch with unsigned material;
+                    # fixture mount identities are substituted, no owner proof.
+                    actual_bundle=(config_root/'bootstrap-main.bundle').read_bytes()
+                    with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
+                        preview=protected.preflight_bootstrap_postmerge(incumbent_store,rebind_incumbent,
+                            test_incumbent,content=produced['content'],evidence=evidence,bundle=actual_bundle)
+                        self.assertEqual(imported.call_count,1)
+                    self.assertEqual(preview['result'],'BOOTSTRAP_POSTMERGE_PREFLIGHT_NOT_GO')
+                    self.assertEqual(preview['terminalRevision'],6+postmerge)
+                    self.assertEqual(preview['edgeCount'],3+postmerge)
+                    self.assertFalse(preview['admissionAllowed'])
+                    with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_BUNDLE_CHANGED'):
+                        protected.preflight_bootstrap_postmerge(incumbent_store,rebind_incumbent,
+                            test_incumbent,content=produced['content'],evidence=evidence,bundle=actual_bundle+b'x')
+                    with self.assertRaises(Denied):
+                        protected.preflight_bootstrap_postmerge(incumbent_store,rebind_incumbent,
+                            test_incumbent,content=prepare,evidence=evidence,bundle=actual_bundle)
+                    self.assertEqual(incumbent_path.read_bytes(),after_second)
+                    self.assertEqual({p.name:p.read_bytes() for p in rebind_incumbent.iterdir()},rebind_incumbent_files)
+                    self.assertFalse(state_path.exists())
                     wrong=deepcopy(evidence)
                     wrong['edgeEvidence'][-1]['ci']['checks'][0]['appId']=1
                     wp=wrong['delivery']['edges'][-1]
