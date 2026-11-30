@@ -1333,7 +1333,11 @@ function Read-BootstrapOwnerReviewProof {
     $Proof=Read-Private $Path
     $Recovery=$Witness.PSObject.Properties['reviewSchemaVersion']
     $Schema='fortis-registry-bootstrap-review-v1';$Decision='APPROVE_BOOTSTRAP_MERGE'
-    if($Recovery -and $Recovery.Value -eq 3){
+    if($Recovery -and $Recovery.Value -eq 4){
+        if($Witness.previousMergedAt -ne 1795976396 -or $Proof.reviewedAt -ne $Witness.reviewedAt -or
+           $Witness.previousMergedAt -ge $Proof.reviewedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
+        $Schema='fortis-registry-bootstrap-rebind-v4';$Decision='APPROVE_BOOTSTRAP_AUTHORITY_REBIND_CORRECTION'
+    } elseif($Recovery -and $Recovery.Value -eq 3){
         if($Witness.previousMergedAt -ne 1795910579 -or $Proof.reviewedAt -ne $Witness.reviewedAt -or
            $Witness.previousMergedAt -ge $Proof.reviewedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
         $Schema='fortis-registry-bootstrap-continuation-v3';$Decision='APPROVE_BOOTSTRAP_DELIVERY_CORRECTION'
@@ -3525,6 +3529,71 @@ function Assert-BootstrapFrozenPairSelfTest {
     Write-Host 'FORTIS_SUCCESSOR_BOOTSTRAP_FROZEN_PAIR_SELFTEST_PASS'
 }
 
+function Assert-BootstrapDeliveryDispatchSelfTest {
+    # Exercise the actual Check/Apply dispatcher, stopping at its consumer
+    # boundary. Only fixture bytes and simulated container observations.
+    $Dir=Join-Path ([IO.Path]::GetTempPath()) ('fortis-dispatch-'+[Guid]::NewGuid().ToString('N'))
+    $null=[IO.Directory]::CreateDirectory($Dir)
+    $BootstrapReviewProofRecord=Join-Path $Dir 'owner-review.json'
+    $DeliveryPath=Join-Path $Dir 'bootstrap-delivery.json'
+    $Bytes=[Text.Encoding]::UTF8.GetBytes('{"fixture":true}')
+    $SourceSha='a'*40
+    $BootstrapRegistryImage='sha256:'+('b'*64)
+    $Prior=@($script:Image,$script:RegistryBoundReleaseNonce,$script:RegistryReaderVolume)
+    $script:Image='sha256:'+('c'*64)
+    $script:RegistryBoundReleaseNonce='11111111-1111-4111-8111-111111111111'
+    $script:RegistryReaderVolume='fixture-reader'
+    $Source=@{runtime=@{registryReaderVolume='fixture-old';stateVolume='fixture-state'}}
+    $Fixture=@{schema='';sent=$null;calls=0;reads=0}
+    function Read-BootstrapSeedSource {param($Source,[switch]$Live) if(-not $Live){throw 'DISPATCH_FIXTURE_MODE'}}
+    function Assert-CorrectiveTargetHolders {}
+    function Assert-Volume {}
+    function Assert-OnlyWriter {}
+    function Assert-ReleaseVolumeHolders {}
+    function Docker-Json {param($Arguments)
+        return [pscustomobject]@{Id=$Arguments[-1];Os='linux';Architecture='amd64';Config=[pscustomobject]@{
+            User='20002:20002';Entrypoint=@();Labels=[pscustomobject]@{'org.opencontainers.image.revision'=$SourceSha}}}}
+    function Read-Private {param($Path)
+        if($Path -ceq $BootstrapReviewProofRecord){return @{schema=$Fixture.schema}}
+        if($Path -cne $DeliveryPath){throw 'DISPATCH_FIXTURE_PATH'}
+        $Fixture.reads++
+        return @{}
+    }
+    function Read-PairedGatewayMaterial {param($Source,[string]$DeliveryProofBase64)
+        $Fixture.sent=$DeliveryProofBase64;$Fixture.calls++
+        throw 'DISPATCH_FIXTURE_CONSUMER'
+    }
+    try {
+        [IO.File]::WriteAllBytes($DeliveryPath,$Bytes)
+        foreach($Recheck in @($false,$true)){
+            foreach($Schema in @('fortis-registry-bootstrap-review-v1','fortis-registry-bootstrap-recovery-v2',
+                'fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
+                $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null
+                try{$null=Read-BootstrapCompatibility $Source -Recheck:$Recheck;throw 'DISPATCH_FIXTURE_NO_CONSUMER'}
+                catch{if($_.Exception.Message -cne 'DISPATCH_FIXTURE_CONSUMER'){throw}}
+                $NeedsProof=$Schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')
+                $Expected=if($NeedsProof){[Convert]::ToBase64String($Bytes)}else{''}
+                if($Fixture.calls -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
+                    throw 'DISPATCH_FIXTURE_PROOF_CHANGED'
+                }
+            }
+        }
+        foreach($Length in @(0,262145)){
+            [IO.File]::WriteAllBytes($DeliveryPath,(New-Object byte[] $Length))
+            foreach($Schema in @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
+                $Fixture.schema=$Schema;$Fixture.calls=0
+                try{$null=Read-BootstrapCompatibility $Source;throw 'DISPATCH_FIXTURE_SIZE_ACCEPTED'}
+                catch{if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'){throw}}
+                if($Fixture.calls){throw 'DISPATCH_FIXTURE_EFFECT_AFTER_DENIAL'}
+            }
+        }
+    } finally {
+        $script:Image=$Prior[0];$script:RegistryBoundReleaseNonce=$Prior[1];$script:RegistryReaderVolume=$Prior[2]
+        [IO.Directory]::Delete($Dir,$true)
+    }
+    Write-Host 'FORTIS_SUCCESSOR_BOOTSTRAP_DELIVERY_DISPATCH_SELFTEST_PASS'
+}
+
 function Assert-SuccessorBootstrapSeedSelfTest {
     $ReleaseBase=Join-Path ([IO.Path]::GetTempPath()) 'fortis-seed-fixture'
     $Source=@{hash=('a'*64);runtime=@{runId=('b'*32)}}
@@ -5174,7 +5243,7 @@ function Read-BootstrapCompatibility {
     Assert-ReleaseVolumeHolders @('fortis-registry-bootstrap-backup-'+$Id) @() 'RELEASE_SUCCESSOR_BOOTSTRAP_BACKUP_HOLDER_CHANGED'
     $Proof=Read-Private $BootstrapReviewProofRecord
     $DeliveryProofBase64=''
-    if($Proof.schema -ceq 'fortis-registry-bootstrap-continuation-v3'){
+    if($Proof.schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
         $DeliveryPath=Join-Path (Split-Path $BootstrapReviewProofRecord -Parent) 'bootstrap-delivery.json'
         $null=Read-Private $DeliveryPath
         $Bytes=[IO.File]::ReadAllBytes($DeliveryPath)
@@ -5217,7 +5286,9 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
     $Review=$Result.checked.registry.review
     $Recovery=$Review.PSObject.Properties['reviewSchemaVersion']
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
-    if($Recovery -and $Recovery.Value -eq 3){
+    if($Recovery -and $Recovery.Value -eq 4){
+        $ExpectedRevision=7;$ExpectedKind='BOOTSTRAP_AUTHORITY_REBIND'
+    } elseif($Recovery -and $Recovery.Value -eq 3){
         $ExpectedRevision=6;$ExpectedKind='BOOTSTRAP_DELIVERY_CORRECTION'
     } elseif($Recovery){
         if($Recovery.Value -ne 2){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'}
@@ -8792,6 +8863,7 @@ if($Action -eq 'SelfTest'){
     Assert-SuccessorLatestPublicationSelfTest
     Assert-SuccessorRuntimeDeliverySelfTest
     Assert-SuccessorRuntimePublicationSelfTest
+    Assert-BootstrapDeliveryDispatchSelfTest
     Assert-SuccessorBootstrapSeedSelfTest
     Assert-BootstrapFrozenCheckSelfTest
     Assert-BootstrapFrozenPairSelfTest

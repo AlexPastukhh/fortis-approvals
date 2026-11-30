@@ -235,7 +235,7 @@ def bootstrap_compatibility_digest(checked):
     gateway,registry=checked['gateway'],checked['registry']
     sc.fields(registry,('result','profileDigest','binding','checkpoint','items','sourceMigrationReceipt','review'))
     review=registry['review']
-    continuation=review.get('reviewSchemaVersion')==3
+    continuation=review.get('reviewSchemaVersion') in (3,4)
     delivery_fields=('deliveryProofDigest','deliveryWitnessDigest','deliverySourceSha')
     sc.fields(gateway,('result','profileDigest','sourceDigest','releaseNonce','incumbentProfileDigest','companion','binding')
               + (delivery_fields if continuation else ()))
@@ -252,7 +252,8 @@ def bootstrap_compatibility_digest(checked):
         sc.need(gateway['companion']['authorityWitnessDigest']==review['deliveryWitnessDigest']
                 and registry['checkpoint']['sourceCursor']==review['deliverySourceSha']
                 and registry['sourceMigrationReceipt']['sourceCursor']==review['deliverySourceSha']
-                and registry['sourceMigrationReceipt']['kind']=='BOOTSTRAP_DELIVERY_CORRECTION',
+                and registry['sourceMigrationReceipt']['kind']==('BOOTSTRAP_AUTHORITY_REBIND' if review['reviewSchemaVersion']==4 else 'BOOTSTRAP_DELIVERY_CORRECTION')
+                and (review['reviewSchemaVersion']!=4 or registry['checkpoint']['sourceRevision']==registry['sourceMigrationReceipt']['sourceRevision']==7),
                 'SOURCE_BOOTSTRAP_PAIR_COMPATIBILITY_CHANGED')
     else:
         sc.need(gateway['companion']['authorityWitnessDigest']==review['authorityWitnessDigest'],

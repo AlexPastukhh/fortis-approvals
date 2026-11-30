@@ -99,3 +99,98 @@ def receipt_pin(details):
         sc.need(details['worker'] is None,ERROR)
     return {'requestId':row['requestId'],'requestDigest':sc.digest(row),
             'eventsDigest':sc.digest(events),'receiptDigest':sc.digest(receipt)}
+
+
+# One finite continuation of the failed #293 delivery, not a recursive
+# recovery protocol. Original records remain immutable; these source pins
+# are from the accepted owner readback of the retained profiles and evidence.
+MERGE_293='1ce9f6bee1f3338d6e5e12de1a48d366c122b1c3'
+HEAD_293='62e60cff8041bc902d7419b3c6d8a68fb9240593'
+TREE_293='a8981735f0d343118336c77418737667c09319ca'
+REVIEW_293='c45692745d052b5d9e7524a47a9e74b2ff7db5cc55d36b26d39def19070c4c93'
+EVIDENCE_293='cf31bb40e7483daeccb8a5f9fa7741a31ffd37a67a3c9452cc40454d32a4cc7e'
+PROOF_293='e80fd2e617c03dc57ec62f9b7f79aa913e37f1f0589e5588d3c468894e689046'
+DELIVERY_293='5943a5ad118e87e06ba4caf6765c6be5839658593324f7477734d73230aced71'
+WITNESS_293='67ab1633c7811e4ab2de44f4ffd5090d1d960559d88c6d7c888cf25444c6f98f'
+REVIEWED_293_AT=1795975784
+MERGED_293_AT=1795976396
+SYNC_293='16eb3902-a6be-4378-be69-6013913add49'
+AUTHORITY_PROVENANCE='1edec4dd2ed68802ce48d192ad63e2a92bc44a562620c00db9071f4e8802cf56'
+HISTORICAL_AUTHORITY='6a4018139b8887f2c2af34be26a179fb9b782059bd019134664011fa8fdfab2e'
+CURRENT_AUTHORITY='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'
+TRANSITION_287='7f8c0294cf1d0146c39022fd3e228868f3a760039fb00f29f7d0492dbd5932d3'
+ORIGINAL_EVIDENCE_PINS=('af75fe3dabf0b08eeee086cde5f1afcc099448d19c95ebb4c462ad7f4fe4448e',
+    '7cdd0c2c09ed9df7ec993c4a6fbf80730467e8c0580e9c592ec61565d322ef9e',
+    '951431db06bdd616d40a239c83cdad0c4b210a3b80c8e7e1fd7f9a242529521b')
+PREDECESSOR_POLICY='f601417ec22767d82561aaf928ebb09665411f7760e02d715e3fc933ef60d28e'
+REGISTRY_289='8f299ab091d1e16e32cc5c905922b3d4e7ee95ca7ac21e17a9654b7aa0757b86'
+GATEWAY_289='e12d8c21684cfbf4f4998fac5c590237a613fa4b940e0ceb0b31abe5a4f4f2e8'
+REBIND_ERROR='SOURCE_BOOTSTRAP_REBIND_CHANGED'
+REBIND_SCHEMA='fortis-registry-bootstrap-rebind-v4'
+REBIND_DECISION='APPROVE_BOOTSTRAP_AUTHORITY_REBIND_CORRECTION'
+
+
+def rebind_review_contract(review):
+    sc.fields(review,REVIEW_FIELDS+('priorDeliveryDigest','authorityProvenanceDigest'))
+    sc.need(type(review['schemaVersion']) is int and review['schemaVersion']==4
+            and review['priorReviewDigest']==REVIEW_293 and review['priorEvidenceDigest']==EVIDENCE_293
+            and review['priorDeliveryDigest']==DELIVERY_293
+            and review['authorityProvenanceDigest']==AUTHORITY_PROVENANCE
+            and review['authorityDigest']==CURRENT_AUTHORITY,REBIND_ERROR)
+    for k in ('authorityWitnessDigest','primaryRecordDigest','gatewayBackupDigest','registryBackupDigest',
+              'ownerReviewProofDigest','reviewInputDigest'):sc.hex_id(review[k],64)
+    p=lc.proposal(review['proposal'])
+    sc.need(p['expectedSourceRevision']==6 and p['baseSha']==MERGE_293
+            and p['number']>293 and p['classification']=='deployment',REBIND_ERROR)
+    c=review['continuity']
+    sc.fields(c,('publicationDigest','task','requestRowid','eventSeq','syncRequestId'))
+    sc.hex_id(c['publicationDigest'],64);sc.name(c['task']);sc.uuid_id(c['syncRequestId'])
+    for k in ('requestRowid','eventSeq'):
+        sc.revision(c[k]);sc.need(c[k]>0,REBIND_ERROR)
+    return review
+
+
+def closed_293_contract(prior):
+    sc.fields(prior,('review','delivery'))
+    review,delivery=prior['review'],prior['delivery']
+    delivery_contract(review,delivery)
+    sc.need(sc.digest(prior)==DELIVERY_293 and sc.digest(review)==REVIEW_293
+            and review['proposal']['number']==293
+            and review['proposal']['headSha']==HEAD_293 and review['proposal']['treeSha']==TREE_293
+            and review['authorityDigest']==CURRENT_AUTHORITY
+            and delivery['mergeSha']==MERGE_293 and delivery['mergedAt']==MERGED_293_AT
+            and delivery['reviewedAt']==REVIEWED_293_AT and delivery['sync']['requestId']==SYNC_293
+            and delivery['deliveryWitnessDigest']==WITNESS_293,REBIND_ERROR)
+    return prior
+
+
+def rebind_delivery_contract(review,delivery):
+    rebind_review_contract(review)
+    sc.fields(delivery,('schemaVersion','reviewSha256','reviewedAt','mergedAt','mergeSha',
+                        'prior','publication','sync','deliveryWitnessDigest'))
+    old=closed_293_contract(delivery['prior'])['review']
+    sc.need(type(delivery['schemaVersion']) is int and delivery['schemaVersion']==2
+            and delivery['reviewSha256']==sc.digest(review)
+            and type(delivery['reviewedAt']) is int and type(delivery['mergedAt']) is int
+            and MERGED_293_AT<delivery['reviewedAt']<delivery['mergedAt']
+            and all(review[k]==old[k] for k in ('prefix','authorityDigest','primaryRecordDigest',
+                                               'gatewayBackupDigest','registryBackupDigest'))
+            and all(review['proposal'][k]==old['proposal'][k] for k in ('repository','catalogSha256','profileDigest'))
+            and publication_size(delivery['publication'])
+            and sc.digest(delivery['publication'])==review['continuity']['publicationDigest'],REBIND_ERROR)
+    sc.hex_id(delivery['mergeSha'],40);sc.hex_id(delivery['deliveryWitnessDigest'],64)
+    for pin in (*delivery['publication'],delivery['sync']):receipt_pin_contract(pin)
+    ids=[p['requestId'] for p in (*delivery['publication'],delivery['sync'])]
+    old_ids={p['requestId'] for p in (*delivery['prior']['delivery']['publication'],delivery['prior']['delivery']['sync'])}
+    old_ids.add(ORIGINAL_SYNC_ID)
+    sc.need(len(set(ids))==len(ids) and not old_ids.intersection(ids)
+            and review['continuity']['syncRequestId'] not in old_ids
+            and review['continuity']['syncRequestId'] not in ids[:-1],REBIND_ERROR)
+    return delivery
+
+
+def rebind_delivery_projection(review,delivery):
+    rebind_delivery_contract(review,delivery)
+    return {'deliveryWitnessDigest':delivery['deliveryWitnessDigest'],
+            'deliveryProofDigest':sc.digest({'review':review,'delivery':delivery}),
+            'deliverySourceSha':delivery['mergeSha']}

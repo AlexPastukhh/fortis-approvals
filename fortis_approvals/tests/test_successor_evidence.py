@@ -206,6 +206,12 @@ class ImpactTests(unittest.TestCase):
         with self.assertRaises(Denied):reader.lookup(ctx,retained)
 
     def test_prepared_transition_replays_real_bundle_and_commits_once(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once()
+
+    def test_four_edge_production_accounting(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True)
+
+    def _prepared_transition_replays_real_bundle_and_commits_once(self, *, rebind=False):
         from contextlib import ExitStack
         from unittest.mock import patch
         from fortis_approvals.registry import owner_functional_v1_bootstrap as boot
@@ -224,6 +230,23 @@ class ImpactTests(unittest.TestCase):
                                     'recipe':'src.py','inputs':['src.py']}]
         self.catalog['targets'][0].pop('inputs')
         self.catalog['targets'][0]['buildUnit']='app-image'
+        if rebind:
+            # Exercise the actual paired-subject predicate with two test
+            # catalog components. The single-app fixture stays unchanged.
+            import copy
+            targets=(('fortis-gateway','production'),('fortis-registry-pilot','non-production'))
+            template=self.catalog['targets'][0]
+            self.catalog['targets']=[]
+            for target,environment in targets:
+                row=copy.deepcopy(template)
+                row['id']=target;row['deployment']['environments']=[environment]
+                self.catalog['targets'].append(row)
+            self.binding={'bindings':[{'targetId':target,'environment':environment,'componentId':target}
+                                      for target,environment in targets],
+                          'components':[{'id':target,'resources':[target+'-state'],'requires':[]}
+                                        for target,_ in targets]}
+            self.verifier.binding=sc.canonical(self.binding)
+            self.impact['releaseImpact']['targets']=[{'id':target,'actions':['image-rebuild']} for target,_ in targets]
         self.catalog_text=json.dumps(self.catalog)
         (self.source/'release/targets.yaml').write_text(self.catalog_text)
         self.base=self.commit(self.source)
@@ -843,7 +866,8 @@ class ImpactTests(unittest.TestCase):
             from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
             # This Git fixture has one app; the real two-target lifecycle is
             # exercised separately by test_exceptional_pair_and_subsequent_ordinary_lifecycle.
-            fixture(mc,'paired_subjects',lambda repo:{'fixture':migration_proposal['targets'][0]['subject']})
+            if not rebind:
+                fixture(mc,'paired_subjects',lambda repo:{'fixture':migration_proposal['targets'][0]['subject']})
             def association(p,ci):
                 return [{'id':r['runId'],'attempt':r['attempt'],'workflowId':r['workflowId'],
                     'workflowPath':r['workflowPath'],'event':'pull_request','headSha':p['headSha'],
@@ -996,6 +1020,217 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(incumbent_path.read_bytes(),after_second)
             self.assertEqual({p.name:p.read_bytes() for p in incumbent_config.iterdir()},incumbent_files)
             print('BOOTSTRAP_CONTINUATION_REVIEW_THEN_SYNC_THREE_REAL_GIT_EDGES_ATOMIC_SQLITE_PASS')
+            if rebind:
+                # The distinct authority epoch is an isolated test config,
+                # not a change to the original fixture or a real profile.
+                # All original source records come from the real preceding
+                # fixture transactions. Do not copy any owner/live data.
+                current=sha(b'fixture current authority')
+                self.assertNotEqual(current,manifest['successor']['authorityDigest'])
+                rebind_incumbent=self.root/'rebind-incumbent-config'
+                shutil.copytree(incumbent_config,rebind_incumbent)
+                config_root=rebind_incumbent
+                test_incumbent=sc.loads_strict(incumbent_files['profile.json'])
+                test_incumbent['sourceWrite']['policyAuthorityDigest']=current
+                incumbent_pin=write('profile.json',test_incumbent)
+                fixture(boot,'_BOOTSTRAP_INCUMBENT_CONFIG',rebind_incumbent/'profile.json')
+                fixture(boot,'_BOOTSTRAP_INCUMBENT_PROFILE',incumbent_pin)
+                rebind_incumbent_files={p.name:p.read_bytes() for p in rebind_incumbent.iterdir()}
+
+                # Use the established test-only history adapter with a
+                # separate disposable database and independent fixture IDs.
+                from fortis_approvals.tests.test_four_edge_history_component import append_recovery_publication
+                fixture(bc,'ORIGINAL_SYNC_ID',uid())
+                fixture(bc,'ORIGINAL_REVIEWED_AT',1000)
+                fixture(bc,'ORIGINAL_MERGED_AT',1100)
+                fxroot=self.root/'rebind-history';fxroot.mkdir(mode=0o700)
+                fx=HistoryFixture(fxroot,contexts,final_proposal,body=final_observed['body'],
+                                  authority=current,merge=final_merge,repair=True,initial_head=initial_head)
+                def test_proof(content,schema,decision,at):
+                    raw=sc.canonical({'schema':schema,'decision':decision,
+                        'reviewContentDigest':sc.digest(content),'reviewedAt':at}).encode()
+                    return {**content,'ownerReviewProofDigest':sha(raw)},raw
+                old_content={k:v for k,v in old_review.items() if k!='ownerReviewProofDigest'}
+                old_content.update(authorityDigest=current,authorityWitnessDigest=bc.ORIGINAL_WITNESS)
+                previous_review,previous_proof=test_proof(old_content,'fortis-registry-bootstrap-recovery-v2',
+                    'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR',bc.ORIGINAL_REVIEWED_AT)
+                previous_evidence={**old_evidence,'reviewDigest':sc.digest(previous_review),
+                    'mergedAt':bc.ORIGINAL_MERGED_AT}
+                for name,value in (('REVIEW_292',sc.digest(previous_review)),
+                    ('EVIDENCE_292',sc.digest(previous_evidence)),('PROOF_292',sha(previous_proof))):
+                    fixture(bc,name,value)
+                prior_content={k:v for k,v in final_review.items() if k!='ownerReviewProofDigest'}
+                prior_content.update(authorityDigest=current,authorityWitnessDigest=fx.pre['authorityWitnessDigest'],
+                    continuity=fx.pre['continuity'],priorReviewDigest=bc.REVIEW_292,priorEvidenceDigest=bc.EVIDENCE_292)
+                prior_review,prior_proof=test_proof(prior_content,'fortis-registry-bootstrap-continuation-v3',
+                    'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION',fx.reviewed_at)
+                prior_delivery=fx.delivery(prior_review)
+                prior={'review':prior_review,'delivery':prior_delivery}
+                prior_evidence={**final_evidence,'reviewDigest':sc.digest(prior_review),'mergedAt':fx.merged_at,
+                    'priorReview':previous_review,'priorEvidence':previous_evidence,
+                    'priorOwnerProof':base64.b64encode(previous_proof).decode(),'delivery':prior_delivery}
+                with fx.snapshot() as db:
+                    h.verify_delivery_history(db,**prior)
+                # Provenance inputs are exclusively fixture-owned values;
+                # no owner evidence or actual authorization is fabricated.
+                originals=tuple(sc.digest(e) for e in (envelope,repair_evidence,next_evidence))
+                historical=manifest['successor']['authorityDigest']
+                predecessor_policy=sc.digest(manifest['old']['policy'])
+                rp=incumbent_pin;gp=sha(b'fixture gateway profile identity')
+                binding288=sha(b'fixture binding 288');binding289=sha(b'fixture binding 289')
+                provenance={'pairedBindingsMatch':True,'protectedReviewsMatch':True,
+                    'registry':{'registryWriterPreserved':True,'binding288':binding288,'binding289':binding289,
+                        'profile289Sha256':rp,'transitionManifestDigest':manifest_pin,
+                        'historicalAuthorityDigest':historical,'historicalPredecessorPolicyDigest':predecessor_policy,
+                        'authority288':current,'authority289':current,'validatorRevision':self.pin},
+                    'gateway':{'gatewayCompositionPreserved':True,'policyHistoryPreserved':True,
+                        'binding288':binding288,'binding289':binding289,'profile289Sha256':gp,
+                        'historicalPredecessorPolicyDigest':predecessor_policy,'authority288':current,'authority289':current},
+                    'closedPrefix':{'deliveryProofSha256':sc.digest(prior),
+                                    'deliveryWitnessDigest':prior_delivery['deliveryWitnessDigest']}}
+                for name,value in (('MERGE_293',final_merge),('HEAD_293',final_head),('TREE_293',final_tree),
+                    ('REVIEW_293',sc.digest(prior_review)),('EVIDENCE_293',sc.digest(prior_evidence)),
+                    ('PROOF_293',sha(prior_proof)),('DELIVERY_293',sc.digest(prior)),
+                    ('WITNESS_293',prior_delivery['deliveryWitnessDigest']),
+                    ('REVIEWED_293_AT',prior_delivery['reviewedAt']),('MERGED_293_AT',prior_delivery['mergedAt']),
+                    ('SYNC_293',prior_delivery['sync']['requestId']),('CURRENT_AUTHORITY',current),
+                    ('HISTORICAL_AUTHORITY',historical),('TRANSITION_287',manifest_pin),
+                    ('ORIGINAL_EVIDENCE_PINS',originals),('PREDECESSOR_POLICY',predecessor_policy),
+                    ('REGISTRY_289',rp),('GATEWAY_289',gp),('AUTHORITY_PROVENANCE',sc.digest(provenance))):
+                    fixture(bc,name,value)
+
+                # One new real local graph edge with independently validated
+                # workflow and Impact material, using only fixture CI input.
+                (self.source/'src.py').write_text('raise RuntimeError("rebind test source must not execute")\n')
+                self.git.run(['add','src.py'],cwd=self.source)
+                new_tree=self.git.text(['write-tree'],cwd=self.source)
+                new_head=commit(new_tree,[final_merge],'fixture rebind head')
+                new_merge=commit(new_tree,[final_merge,new_head],'fixture rebind merge')
+                new_observed={**final_observed,'number':294,'baseSha':final_merge,'headSha':new_head,'treeSha':new_tree}
+                new_impact=self.verifier.verify(new_observed)
+                new_ci={**deepcopy(final_ci),'number':294,'baseSha':final_merge,'headSha':new_head,
+                        'validatedImpactDigest':sc.digest(new_impact)}
+                for run in new_ci['runs']:
+                    run['runId']+=1000
+                    for job in run['jobs']:job['id']+=1000
+                for check in new_ci['checks']:
+                    check['headSha']=new_head;check['checkRunId']+=1000;check['runId']+=1000
+                new_proposal={**final_proposal,'number':294,'baseSha':final_merge,'headSha':new_head,
+                              'treeSha':new_tree,'expectedSourceRevision':6}
+                new_assoc=association(new_proposal,new_ci)
+                for run,row in zip(new_ci['runs'],new_assoc):run['association']=row
+                new_proposal['ciDigest']=sc.digest(new_ci)
+                new_post={**final_post,'number':294,'headSha':new_head,'treeSha':new_tree,
+                          'mergeSha':new_merge,'mainSha':new_merge,'parents':[final_merge,new_head],
+                          'ciDigest':new_proposal['ciDigest']}
+                task='fixture-rebind';sync_id=uid()
+                publication=append_recovery_publication(fx,new_proposal,task=task,body=new_observed['body'])
+                with fx.snapshot() as db:
+                    pre=h._recovery_review_history(db,prior=prior,publication=publication,proposal=new_proposal,
+                                                  task=task,sync_request_id=sync_id)
+                new_content={k:v for k,v in prior_review.items() if k!='ownerReviewProofDigest'}
+                new_content.update(schemaVersion=4,proposal=new_proposal,
+                    authorityWitnessDigest=pre['authorityWitnessDigest'],continuity=pre['continuity'],
+                    priorReviewDigest=bc.REVIEW_293,priorEvidenceDigest=bc.EVIDENCE_293,
+                    priorDeliveryDigest=bc.DELIVERY_293,authorityProvenanceDigest=bc.AUTHORITY_PROVENANCE)
+                at=fx.now+10;merged=at+10;fx.now=merged+10
+                new_review,new_proof=test_proof(new_content,bc.REBIND_SCHEMA,bc.REBIND_DECISION,at)
+                sync=h.receipt_pin(fx.sync(new_proposal['number'],final_merge,new_head,new_merge,sync_id))
+                new_delivery=dict(schemaVersion=2,reviewSha256=sc.digest(new_review),
+                    reviewedAt=at,mergedAt=merged,mergeSha=new_merge,prior=prior,
+                    publication=publication,sync=sync,deliveryWitnessDigest=fx.witness())
+                with fx.snapshot() as db:
+                    h.verify_rebind_delivery_history(db,review=new_review,delivery=new_delivery)
+
+                # Exact production entrypoint, fresh local clone, real
+                # retained evidence and Git/CI/Impact predicates. Mount and
+                # process confinement are the existing fixture substitutions.
+                config_root=self.root/'rebind-target-config'
+                shutil.copytree(rebind_incumbent,config_root)
+                config_path=config_root/'profile.json'
+                state_path=self.state/'rebind-integrated'/'registry.sqlite'
+                state_path.parent.mkdir(mode=0o700)
+                cfg={**test_incumbent,'registryStatePath':str(state_path)}
+                profile_file_sha=write('profile.json',cfg)
+                fixture(boot,'CONFIG_PATH',config_path)
+                fixture(boot,'STATE_PATH',state_path)
+                new_evidence={'reviewDigest':sc.digest(new_review),'observation':new_post,'ci':new_ci,
+                    'body':new_observed['body'],'bundleSha256':repair_bundle(new_merge,'bootstrap'),
+                    'mergedAt':merged,'association':new_assoc,'priorEvidence':prior_evidence,
+                    'priorOwnerProof':base64.b64encode(prior_proof).decode(),
+                    'authorityProvenance':provenance,'delivery':new_delivery}
+                def account_v4(e=new_evidence):
+                    return account(new_review,e,source=new_merge,proof=new_proof)
+                def independent_snapshot():
+                    reopened=ReleaseEventJournal(state_path,instance_id=instance,scope=scope,
+                        expected_legacy=witness,transition_digest=manifest_pin)
+                    return protected.staged_domain(reopened,config_root,pins).snapshot()
+                self.assertEqual(final_view['sourceRevision'],3)
+                # No test mocks the authority or retained-evidence predicates.
+                with patch.object(bc,'HISTORICAL_AUTHORITY',current):
+                    with self.assertRaisesRegex(Denied,bc.REBIND_ERROR):
+                        account_v4()
+                self.assertEqual(independent_snapshot(),final_view)
+                print('TEST_ONLY_V4_WRONG_HISTORICAL_AUTHORITY_DENIED_NO_ACCOUNTING')
+                # A changed retained envelope is rejected by the actual
+                # production evidence verifier. This is only the disposable
+                # target test config; the fixture incumbent is untouched.
+                retained_bytes=(config_root/'delivery-repair-evidence.json').read_bytes()
+                try:
+                    write('delivery-repair-evidence.json',b'{}')
+                    with self.assertRaisesRegex(Denied,'SOURCE_DELIVERY_REPAIR_ORIGINAL_EVIDENCE_CHANGED'):
+                        account_v4()
+                finally:
+                    write('delivery-repair-evidence.json',retained_bytes)
+                self.assertEqual(independent_snapshot(),final_view)
+                print('TEST_ONLY_V4_CHANGED_RETAINED_EVIDENCE_DENIED_NO_ACCOUNTING')
+                # The final correction's CI digest must bind its full
+                # material, not simply the earlier accepted edges.
+                wrong_ci=deepcopy(new_evidence)
+                wrong_ci['ci']['checks'][0]['appId']=1
+                with self.assertRaisesRegex(Denied,'SOURCE_TRANSITION_CI_CHANGED'):
+                    account_v4(wrong_ci)
+                self.assertEqual(independent_snapshot(),final_view)
+                print('TEST_ONLY_V4_CHANGED_FINAL_CI_DENIED_NO_ACCOUNTING')
+                with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
+                    result=account_v4()
+                    self.assertEqual(imported.call_count,1)
+                new_receipts=result['sourceRecoveryReceipts']
+                self.assertEqual([r['sourceRevision'] for r in new_receipts],[4,5,6,7])
+                self.assertEqual([r['kind'] for r in new_receipts],list(source_events.REBIND_KINDS))
+                self.assertEqual(result['checkpoint']['sourceCursor'],new_merge)
+                self.assertEqual(result['checkpoint']['sourceRevision'],7)
+                self.assertFalse(result['hostAccepted']);self.assertFalse(result['admissionAllowed'])
+                # Independently reopen a new journal/domain; never substitute
+                # the entrypoint's returned receipts for persisted rows.
+                persisted=independent_snapshot()
+                self.assertEqual(persisted['sourceRevision'],7)
+                self.assertEqual(persisted['sourceCursor'],new_merge)
+                self.assertEqual(persisted['snapshotRevision'],7)
+                self.assertEqual(len(persisted['sourceOperations']),7)
+                for original_receipt in (accepted,source_receipt,third):
+                    ident=original_receipt['operationId']
+                    self.assertEqual(persisted['sourceOperations'][ident],final_view['sourceOperations'][ident])
+                    self.assertEqual(persisted['sourceOperations'][ident][1],original_receipt)
+                expected_edges=((migration_proposal,migration_post),(correction_proposal,correction_post),
+                                (final_proposal,final_post),(new_proposal,new_post))
+                expected_pins=(bc.EVIDENCE_292,bc.EVIDENCE_292,bc.EVIDENCE_293,sc.digest(new_evidence))
+                previous=third
+                for actual,(proposal_value,observation_value),evidence_pin in zip(new_receipts,expected_edges,expected_pins):
+                    saved_request,saved_receipt,release_revision=persisted['sourceOperations'][actual['operationId']]
+                    self.assertEqual(saved_receipt,actual)
+                    self.assertEqual(saved_request['proposal'],proposal_value)
+                    self.assertEqual(saved_request['observation'],observation_value)
+                    self.assertEqual(saved_request['evidenceDigest'],evidence_pin)
+                    self.assertEqual(saved_request['transition']['predecessorOperationId'],previous['operationId'])
+                    self.assertEqual(saved_request['transition']['predecessorEventDigest'],previous['eventDigest'])
+                    self.assertEqual(release_revision,0)
+                    self.assertFalse(actual['deploymentAuthorized'])
+                    previous=actual
+                self.assertFalse(persisted['operations'])
+                self.assertEqual(incumbent_path.read_bytes(),after_second)
+                self.assertEqual({p.name:p.read_bytes() for p in rebind_incumbent.iterdir()},rebind_incumbent_files)
+                print('TEST_ONLY_V4_PRODUCTION_ACCOUNTING_FOUR_EDGES_AND_INDEPENDENT_READBACK_PASS')
 
 
 
@@ -1018,8 +1253,13 @@ class ImpactTests(unittest.TestCase):
     def test_corrective_staged_reopen_keeps_compiled_authority(self):
         self._owner_portal_merge(kernel_peer=True, corrective=True)
 
+    def test_rebind_gateway_final_and_ordinary_seals(self):
+        # Actual Gateway seal consumer with synthetic Registry v4 receipt;
+        # full Registry journal replay is covered by the linked lineage test.
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True)
+
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
-                            kernel_peer=False, corrective=False):
+                            kernel_peer=False, corrective=False, rebind_seal=False):
         """Real source components with isolated Git, virtual passkey and synthetic GitHub."""
         from time import perf_counter
         from fortis_approvals.core import Authenticator
@@ -1827,6 +2067,16 @@ class ImpactTests(unittest.TestCase):
                 'profileDigest':sc.digest(pre_r),'binding':binding,'checkpoint':checkpoint,'items':items,
                 'sourceMigrationReceipt':{},'review':{'authorityWitnessDigest':companion_witness['authorityWitnessDigest'],'ownerReviewProofDigest':'f'*64}},
                 'artifacts':{role:items[role]['source']['artifactSha256'] or 'a'*64 for role in items}}
+            if rebind_seal:
+                checkpoint.update(sourceRevision=7,snapshotRevision=7)
+                delivery={'deliveryProofDigest':'d'*64,'deliveryWitnessDigest':companion_witness['authorityWitnessDigest'],
+                          'deliverySourceSha':checkpoint['sourceCursor']}
+                checked['gateway'].update(delivery)
+                checked['registry']['review'].update(reviewSchemaVersion=4,**delivery)
+                checked['registry']['sourceMigrationReceipt'].update(kind='BOOTSTRAP_AUTHORITY_REBIND',
+                    sourceRevision=7,sourceCursor=checkpoint['sourceCursor'])
+                wrong=copy.deepcopy(checked);wrong['gateway']['deliveryProofDigest']='0'*64
+                with self.assertRaises(Denied):mc.bootstrap_compatibility_digest(wrong)
             seed=Controller(pre_g['instanceId'],pre_g['scopeDigest'],pre_g['semanticGeneration']).record
             owner_go={'schemaVersion':1,'attemptId':str(uuid.uuid4()),'checkDigest':'c'*64,
                 'sourceRecordDigest':'d'*64,'compatibilityDigest':mc.bootstrap_compatibility_digest(checked),
@@ -1840,7 +2090,7 @@ class ImpactTests(unittest.TestCase):
                 'items':items,'artifacts':checked['artifacts'],'controllerReceiptDigest':sc.digest(auth),
                 'compatibilityReadbackDigest':auth['compatibilityDigest']},repo)
             holds={'instanceId':binding['instanceId'],'scopeDigest':binding['scopeDigest'],
-                'snapshotRevision':6,'eventDigest':'a'*64,'holds':[]}
+                'snapshotRevision':checkpoint['snapshotRevision']+2,'eventDigest':'a'*64,'holds':[]}
             receipts=[]
             for role in ('registry','gateway'):
                 ident=mc.paired_operation_id(pair['attemptId'],role)

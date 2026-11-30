@@ -487,7 +487,7 @@ if($AccountBootstrap){
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
     if($Recovery){
         $Rows=@($Recovery.Value)
-        if($Rows.Count -notin @(2,3) -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
+        if($Rows.Count -notin @(2,3,4) -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
            $Rows[0].sourceRevision -ne 4 -or $Rows[0].sourceCursor -cne 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf' -or
            $Rows[0].deploymentAuthorized -isnot [bool] -or $Rows[0].deploymentAuthorized -ne $false -or
            $Rows[0].operationId -ceq $Rows[1].operationId -or
@@ -495,7 +495,7 @@ if($AccountBootstrap){
             throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
         }
         $ExpectedRevision=5;$ExpectedKind='BOOTSTRAP_RECOVERY_SUCCESSOR'
-        if($Rows.Count -eq 3){
+        if($Rows.Count -in @(3,4)){
             if($Rows[1].kind -cne 'BOOTSTRAP_RECOVERY_SUCCESSOR' -or
                $Rows[1].sourceRevision -ne 5 -or $Rows[1].sourceCursor -cne '7bbf86bc6e0517b85296aa9645940a9d33ed02c6' -or
                $Rows[1].deploymentAuthorized -isnot [bool] -or $Rows[1].deploymentAuthorized -ne $false -or
@@ -503,6 +503,15 @@ if($AccountBootstrap){
                 throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
             }
             $ExpectedRevision=6;$ExpectedKind='BOOTSTRAP_DELIVERY_CORRECTION'
+            if($Rows.Count -eq 4){
+                if($Rows[2].kind -cne 'BOOTSTRAP_DELIVERY_CORRECTION' -or
+                   $Rows[2].sourceRevision -ne 6 -or $Rows[2].sourceCursor -cne '1ce9f6bee1f3338d6e5e12de1a48d366c122b1c3' -or
+                   $Rows[2].deploymentAuthorized -isnot [bool] -or $Rows[2].deploymentAuthorized -ne $false -or
+                   $Rows[3].operationId -cin @($Rows[0].operationId,$Rows[1].operationId,$Rows[2].operationId)){
+                    throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
+                }
+                $ExpectedRevision=7;$ExpectedKind='BOOTSTRAP_AUTHORITY_REBIND'
+            }
         }
     }
     # This result accounts source edges only, on an inactive clone. It
