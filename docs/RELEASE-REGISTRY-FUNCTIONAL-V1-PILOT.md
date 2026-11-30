@@ -2935,3 +2935,35 @@ accepted source, provider/receipt inputs, new images, native history,
 host capacity, owner confirmation and subsequent Check/Apply remain gates.
 Terminal revision derives from actual admitted history, including any
 necessary correction merge, not a hardcoded revision.
+
+
+### D291 live SQLite snapshot correction after accepted #296
+
+The owner-reported exact #296 image-only build passed. Its unsigned
+Prepare preflight stopped twice with SOURCE_CORRECTIVE_FROZEN_CHANGED.
+The intervening owner metadata observation showed unchanged main DB and
+zero-byte WAL identities/timestamps and only SHM mtime/ctime changing.
+The original nonce record/volumes were absent before the bounded retry.
+The precise previous failing comparison was not captured; the same
+SHM-only rejection is reproducible with an isolated SQLite fixture.
+
+The confined copy/replay primitive now distinguishes explicit live-reader
+staging (unsigned preflight, bootstrap clone and incumbent recheck, and
+ordinary preflight) from frozen recovery. Live staging tolerates only
+SHM timestamps: SHM is not copied and its presence, inode, size, mode,
+ownership and link count remain checked. DB/WAL identity checks before,
+during and after copying/replay, RO mounts, file permissions, rollback
+journal refusal, size bounds and exact prefix/replay remain mandatory.
+Frozen admission, Return, backup and completion retain strict comparison.
+No live write, authority/policy change, new bootstrap contract, or weaker
+stopped-source proof is introduced. Existing protected owner confirmations
+and clone/frozen equality checks are unchanged.
+
+The paired bootstrap still needs both exact-source image identities.
+Only Registry runtime code changes in this candidate; the conservative
+paired release Impact explicitly includes the Gateway image because the
+final factual edge must bind both Desired records to the accepted source.
+It does not imply a Gateway code change or a controller/publisher release.
+The synthetic four-suffix fixture exercises revision 10, not a prediction
+of a real PR number/merge. Actual source/CI/merge, owner package and host
+acceptance remain separate. Keep all earlier attempts and resources.
