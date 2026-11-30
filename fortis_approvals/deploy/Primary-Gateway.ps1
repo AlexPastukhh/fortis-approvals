@@ -27,7 +27,7 @@ function Read-BootstrapPostContext {
     # permanent post-activation attempt. Require exact durable NORMAL and
     # live peer admission before leaving the one-time completion route.
     $P=$Source.runtime
-    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v2.json')
+    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v3.json')
     if($Anchor.state -ceq 'Committed' -and $Anchor.record.phase -ceq 'NORMAL' -and
        $Anchor.sourceRecordHash -ceq $Source.hash){
         $Actual=Read-SuccessorRuntimePublication $P
@@ -97,7 +97,7 @@ function Read-BootstrapPostContext {
     }else{
         Assert-CorrectiveRegistryContainer $OldR $Release.source.runtime.registryReleaseNonce $Original.targetRegistryImage $Original.targetRegistryProfile 'writer' '073d6f8701595e499eac5a1fa0cbe90accb05819' -Status exited -BootstrapRetained
     }
-    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v2.json')
+    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v3.json')
     $Owner=if($Anchor.sourceRecordHash -ieq $Source.hash){$Source}
         elseif($Anchor.sourceRecordHash -ieq $Release.source.hash){$Release.source}
         else{throw 'RELEASE_SUCCESSOR_PUBLICATION_SCOPE_INVALID'}
@@ -166,8 +166,8 @@ function Invoke-BootstrapRegistryOffline {
         '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=640m,uid=20002,gid=20002,mode=0700',
         '--mount',('type=volume,source='+$State+',target=/run/fortis-registry-state,volume-nocopy'+$StateAccess),
         '--mount',('type=volume,source='+$Config+',target=/run/fortis-registry-runtime,readonly,volume-nocopy'),
-        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     $Payload=@{profile=$Context.release.bootstrapMaterials.registryProfileDigest;pair=$Context.begin.pair
         holds=$Context.begin.holdSnapshot;record=$Context.publication.record;verify=[bool]$VerifyOnly}
     if($Operation -ceq 'Reserve'){
@@ -236,7 +236,7 @@ function Backup-Primary {
            $PriorBackup.stateVolume -cne $P.stateVolume -or $PriorBackup.backupVolume -cne $Name -or
            -not $PriorBackup.registryReserve -or
            -not (Same-Json $PriorBackup.registryReserve.holdSnapshot $Post.begin.holdSnapshot) -or
-           -not (Same-Json (Receipt $Name) $PriorBackup.receipt)){
+           -not (Same-Json (Receipt $Name) $PriorBackup.receipt -Scope receipt)){
             throw 'PRIMARY_BACKUP_RECEIPT_INVALID'
         }
         if((Read-Private $BackupPointer).record -cne $RecordPath){
@@ -283,7 +283,7 @@ function Backup-Primary {
             preserveApprovedIds=@(Approved-Ids)} @('--mount',
             ('type=volume,source='+$P.stateVolume+',target=/source,readonly'),
             '--mount',('type=volume,source='+$Name+',target=/target')) -Root}
-        if(-not (Same-Json $Clone $Before) -or -not (Same-Json (Receipt $P.stateVolume) $Before)){
+        if(-not (Same-Json $Clone $Before -Scope receipt) -or -not (Same-Json (Receipt $P.stateVolume) $Before -Scope receipt)){
             throw 'PRIMARY_BACKUP_CLONE_MISMATCH'
         }
         Write-ReleaseTiming 'BACKUP_CLONE_VERIFIED'
@@ -299,10 +299,10 @@ function Backup-Primary {
             $Record.registryReserve=$Actual
         }
         if(Test-Path -LiteralPath $RecordPath){
-            if(-not (Same-Json (Read-Private $RecordPath) $Record)){throw 'PRIMARY_BACKUP_RECEIPT_INVALID'}
+            if(-not (Same-Json (Read-Private $RecordPath) $Record -Scope backup)){throw 'PRIMARY_BACKUP_RECEIPT_INVALID'}
         }else{
             Protect-Directory $Directory
-            Write-Private $RecordPath $Record -FlushToDisk:([bool]$Post)
+            Write-Private $RecordPath $Record -JsonScope backup -FlushToDisk:([bool]$Post)
         }
         Write-Private $BackupPointer @{schema=1;record=$RecordPath} -FlushToDisk:([bool]$Post)
         $Pass=$true
@@ -462,7 +462,7 @@ function Assert-Emergency-Promote-Rescue {
            $Candidate.image -cne $Prior.runtime.image -or
            $Candidate.stateVolume -cne $Prior.runtime.stateVolume -or
            $Candidate.backupVolume -cnotmatch '^fortis-gateway-backup-[0-9a-f]{32}$' -or
-           -not (Same-Json (Receipt $Candidate.backupVolume) $Candidate.receipt)){
+           -not (Same-Json (Receipt $Candidate.backupVolume) $Candidate.receipt -Scope receipt)){
             throw 'RELEASE_EMERGENCY_PROMOTE_OLD_BACKUP_INVALID'
         }
         $HistoricalBackupVerified=$true
@@ -808,7 +808,7 @@ function Get-BackupCleanupPlan {
        $CurrentBackup.sourceRecord -cne $Source.path -or $CurrentBackup.sourceHash -cne $Source.hash -or
        $CurrentBackup.containerId -cne $C.Id -or $CurrentBackup.image -cne $P.image -or
        $CurrentBackup.stateVolume -cne $P.stateVolume -or
-       -not (Same-Json (Receipt $CurrentBackup.backupVolume) $CurrentBackup.receipt)){
+       -not (Same-Json (Receipt $CurrentBackup.backupVolume) $CurrentBackup.receipt -Scope receipt)){
         throw 'BACKUP_CLEANUP_CURRENT_BACKUP_INVALID'
     }
     # All current and predecessor backup records remain active recovery
@@ -1614,7 +1614,7 @@ print(json.dumps(r,sort_keys=True,separators=(',',':')))
         completion=$Completion;backup=$Backup;actualGateway=$ActualGateway;actualRegistry=$ActualRegistry;live=$Live
         applyDigest=$Context.source.hash.ToLowerInvariant();backupDigest=$Context.backupDigest;primaryDigest=$Context.primaryDigest
         now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()}
-    return ((Python-Code $Arguments $Code (ConvertTo-Json -Compress -Depth 25 $Payload))|ConvertFrom-Json)
+    return (ConvertFrom-BoundedPrivateJson (Python-Code $Arguments $Code (ConvertTo-BoundedReleaseJson $Payload -Scope completion-input)))
 }
 function Admit-BootstrapPromotedGateway {
     param($Context,$C,[switch]$Offline)
@@ -1624,7 +1624,7 @@ function Admit-BootstrapPromotedGateway {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_PRIMARY_CHANGED'
     }
     if($C.HostConfig.RestartPolicy.Name -ceq 'no'){
-        $Copy=$C|ConvertTo-Json -Depth 50 -Compress|ConvertFrom-Json
+        $Copy=Copy-BoundedReleaseJson $C
         $Copy.Name='/'+$Context.release.runtime.pilotName
         Admit $Copy $Context.release.runtime -AllowUnhealthy -RegistryReturnSource:$Offline
     }else{
@@ -1747,7 +1747,7 @@ function Complete-BootstrapPrimary {
             Assert-OnlyWriter $P.stateVolume
             $ActualGateway=Receipt $P.stateVolume
             $ActualRegistry=Invoke-BootstrapRegistryOffline $Context Reserve -VerifyOnly
-            if(-not (Same-Json $ActualGateway $Backup.receipt) -or -not (Same-Json $ActualRegistry $Backup.registryReserve)){
+            if(-not (Same-Json $ActualGateway $Backup.receipt -Scope receipt) -or -not (Same-Json $ActualRegistry $Backup.registryReserve)){
                 throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPLETION_CHANGED'
             }
             if(-not $Record.PSObject.Properties['proof']){
@@ -1858,7 +1858,7 @@ function Complete-BootstrapPrimary {
             if($Loaded.anchor.state -cne 'Committed' -or -not (Same-Json $Loaded.anchor $Publication)){
                 throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPLETION_CHANGED'
             }
-            $Rebound=$Publication|ConvertTo-Json -Compress -Depth 25|ConvertFrom-Json
+            $Rebound=Copy-BoundedReleaseJson $Publication
             $Rebound.sourceRecordHash=$Source.hash
             Write-Private $Loaded.path $Rebound -FlushToDisk
             if(-not (Same-Json (Read-Private $Loaded.path) $Rebound)){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPLETION_CHANGED'}
@@ -1906,7 +1906,7 @@ function Promote-BootstrapPair {
             throw 'RELEASE_SUCCESSOR_BOOTSTRAP_PRIMARY_CHANGED'
         }
         $null=Enter-BootstrapPostPhase $Context 'PROMOTE_FROZEN' $Digest
-        $Runtime=$P|ConvertTo-Json -Depth 25 -Compress|ConvertFrom-Json
+        $Runtime=Copy-BoundedReleaseJson $P
         $Runtime|Add-Member -NotePropertyName originalPilotName -NotePropertyValue $P.pilotName
         $Runtime|Add-Member -NotePropertyName restartPolicy -NotePropertyValue 'unless-stopped'
         $Runtime.pilotName='fortis-gateway'
@@ -1932,7 +1932,7 @@ function Promote-BootstrapPair {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_PRIMARY_CHANGED'
     }
     # Bind the full target runtime, not only the new name and restart flag.
-    $Projected=$Intent.primary.runtime|ConvertTo-Json -Depth 25 -Compress|ConvertFrom-Json
+    $Projected=Copy-BoundedReleaseJson $Intent.primary.runtime
     $Projected.PSObject.Properties.Remove('originalPilotName');$Projected.PSObject.Properties.Remove('restartPolicy')
     $Projected.pilotName=$P.pilotName
     if(-not (Same-Json $Projected $P)){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_PRIMARY_CHANGED'}
@@ -1957,7 +1957,7 @@ function Promote-BootstrapPair {
         if($Ordinary){Admit $Old $Intent.prior.runtime -AllowUnhealthy -RegistryReturnSource -RetainedMaintenance}
         else{Admit $Old $Intent.prior.runtime -AllowUnhealthy -RegistryReturnSource -BootstrapRetained}
     } else {
-        $OldRuntime=$Intent.prior.runtime|ConvertTo-Json -Depth 25 -Compress|ConvertFrom-Json
+        $OldRuntime=Copy-BoundedReleaseJson $Intent.prior.runtime
         $OldRuntime.pilotName=$OldName;$OldRuntime.restartPolicy=''
         Admit $Old $OldRuntime -AllowUnhealthy -RegistryReturnSource
     }
@@ -1965,7 +1965,7 @@ function Promote-BootstrapPair {
     elseif($Target.HostConfig.RestartPolicy.Name -ceq 'no'){
         # Exact already-renamed target under durable intent. Admit only an
         # in-memory name projection; no startup or peer check is skipped.
-        $Copy=$Target|ConvertTo-Json -Depth 50 -Compress|ConvertFrom-Json
+        $Copy=Copy-BoundedReleaseJson $Target
         $Copy.Name='/'+$P.pilotName;Admit $Copy $P
     } else {Admit $Target $Intent.primary.runtime}
     foreach($Row in @(@($Old,$OldName),@($Target,'fortis-gateway'))){
@@ -1987,13 +1987,13 @@ function Promote-BootstrapPair {
 }
 
 function Assert-BootstrapPostLifecycleSelfTest {
-    param([switch]$Ordinary)
+    param([switch]$Ordinary,[switch]$LargeReceipt)
     # Host orchestration fixture only. Real SQLite proof/replay is exercised
     # separately by test_registry_source_lineage.
     $ActualPostContext=(Get-Command Read-BootstrapPostContext -CommandType Function).ScriptBlock
     $Fixture=@{files=@{};containers=@{};effects=[System.Collections.Generic.List[string]]::new();closed=$false;loseNormal=$true;expire=$true;loseRecovery=$true;writes=0;reserveWrites=0;clones=0;volume=$false}
     $ReleaseBase=Join-Path ([IO.Path]::GetTempPath()) 'fortis-post-lifecycle-fixture'
-    $PrimaryPointer=Join-Path $ReleaseBase 'primary.json';$AnchorPath=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $PrimaryPointer=Join-Path $ReleaseBase 'primary.json';$AnchorPath=Join-Path $ReleaseBase 'maintenance-publication-v3.json'
     $BackupPath=Join-Path $ReleaseBase 'backup.json';$Path=Join-Path (Join-Path $ReleaseBase 'new') 'record.json'
     $CompletionPath=Join-Path (Split-Path $Path -Parent) 'bootstrap-completion.json'
     $Fixture.newPath=$Path;$Fixture.intentPath=Join-Path (Split-Path $Path -Parent) 'bootstrap-primary-intent.json'
@@ -2007,6 +2007,14 @@ function Assert-BootstrapPostLifecycleSelfTest {
     $Fixture.files[$Pointer]=@{record=$Path}
     $Generation='8'*64;$RegistryDigest='9'*64
     $GReceipt=[pscustomobject]@{sha256='f'*64}
+    if($LargeReceipt){
+        $Map=[ordered]@{}
+        for($I=0;$I -lt 813;$I++){
+            $Hash='{0:x64}' -f $I;$Map.Add(('native-git/artifacts/'+$Hash+'.bundle'),$Hash)
+        }
+        $Map.Add(('native-git/visual-media/11111111-2222-4333-8444-555555555555-0-'+('a'*64)+'.png'),('a'*64))
+        $GReceipt=ConvertFrom-BoundedPrivateJson (ConvertTo-BoundedReleaseJson ([ordered]@{sha256=$Map;summary=[ordered]@{requests=814;empty=@();one=@('x')}}) -Scope receipt)
+    }
     $Checkpoint=[pscustomobject]@{sourceRevision='s';sourceCursor=4;snapshotRevision='r';eventDigest='0'*64;profileDigest='1'*64}
     $Holds=@('hold')
     $Reserve=[pscustomobject]@{holdSnapshot=$Holds;profileDigest='2'*64;checkpoint=$Checkpoint}
@@ -2021,13 +2029,20 @@ function Assert-BootstrapPostLifecycleSelfTest {
     foreach($Item in @(@($Gid,$Runtime.pilotName,$GImage,'running','no'),@($Rid,'registry',$RImage,'running','unless-stopped'),@($OldId,'fortis-gateway',$GImage,'exited','no'),@($OldRid,'old-registry',$RImage,'exited','no'))){
         $Fixture.containers[$Item[0]]=[pscustomobject]@{Id=$Item[0];Name='/'+$Item[1];Image=$Item[2];State=[pscustomobject]@{Status=$Item[3];Health=@{Status='healthy'}};HostConfig=@{RestartPolicy=[pscustomobject]@{Name=$Item[4];MaximumRetryCount=0}}}
     }
-    function Copy-Fixture($Value){$Value|ConvertTo-Json -Depth 50 -Compress|ConvertFrom-Json}
+    function Copy-Fixture($Value,[string]$Scope='root'){
+        ConvertFrom-BoundedPrivateJson (ConvertTo-BoundedReleaseJson $Value -Scope $Scope)
+    }
     function Test-Path {param($LiteralPath) return $Fixture.files.ContainsKey($LiteralPath)}
-    function Read-Private {param($P) if(-not $Fixture.files.ContainsKey($P)){throw 'FIXTURE_MISSING_FILE'};Copy-Fixture $Fixture.files[$P]}
-    function Write-Private {param($P,$Value,[switch]$FlushToDisk)
+    function Read-Private {param($P)
+        if(-not $Fixture.files.ContainsKey($P)){throw 'FIXTURE_MISSING_FILE'}
+        $Scope=if($P -ceq $Fixture.backupPath){'backup'}else{'root'}
+        Copy-Fixture $Fixture.files[$P] $Scope
+    }
+    function Write-Private {param($P,$Value,[switch]$FlushToDisk,[string]$JsonScope='root')
         if(-not $FlushToDisk){throw 'FIXTURE_MISSING_FLUSH'}
+        if($P -ceq $Fixture.backupPath -and $JsonScope -cne 'backup'){throw 'FIXTURE_UNBOUNDED_BACKUP_SCOPE'}
         if($P -ceq $AnchorPath -and (-not $Fixture.closed -or -not $Fixture.files[$CompletionPath].close)){throw 'FIXTURE_EARLY_REBIND'}
-        $Fixture.files[$P]=Copy-Fixture $Value
+        $Fixture.files[$P]=Copy-Fixture $Value $JsonScope
     }
     function Get-FileHash {param($LiteralPath,$Algorithm)
         $H=if($LiteralPath -ceq $Fixture.backupPath){$BackupHash}elseif($LiteralPath -ceq $PrimaryPointer){if($Fixture.files[$PrimaryPointer].sourceRecord -ceq $Fixture.newPath){$PrimaryHash}else{$PriorHash}}else{$NewHash}
@@ -2175,6 +2190,38 @@ function Assert-BootstrapPostLifecycleSelfTest {
     catch {if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPLETION_CHANGED'){throw}}
     if($Ordinary){Write-Host 'FORTIS_ORDINARY_POST_LIFECYCLE_SELFTEST_PASS'}
     else{Write-Host 'FORTIS_BOOTSTRAP_POST_LIFECYCLE_SELFTEST_PASS'}
+    if($LargeReceipt){Write-Host 'FORTIS_LARGE_POST_LIFECYCLE_SELFTEST_PASS'}
+}
+
+# Exercise the real PowerShell completion payload producer (the Python
+# contract itself is separately tested by test_registry_source_lineage).
+function Assert-LargeCompletionPayloadSelfTest {
+    $Map=[ordered]@{}
+    for($I=0;$I -lt 814;$I++){
+        $Hash='{0:x64}' -f $I;$Map.Add(('native-git/artifacts/'+$Hash+'.bundle'),$Hash)
+    }
+    $Receipt=ConvertFrom-BoundedPrivateJson (ConvertTo-BoundedReleaseJson ([ordered]@{sha256=$Map;summary=[ordered]@{requests=814;empty=@();one=@('x')}}) -Scope receipt)
+    $Backup=[ordered]@{schema='fortis-primary-backup-v1';receipt=$Receipt;registryReserve=[ordered]@{proof='fixture'}}
+    $Independent=ConvertFrom-BoundedPrivateJson (ConvertTo-BoundedReleaseJson $Receipt -Scope receipt)
+    $Context=@{begin=@{pair=@{attemptId='fixture'};holdSnapshot=@{holds=@('one','two')}}
+        publication=@{record=@{phase='PROMOTE_FROZEN'}};source=@{hash=('a'*64)}
+        backupDigest=('b'*64);primaryDigest=('c'*64);intent=@{pair=@{registryImage=('sha256:'+('d'*64))}}}
+    $Fixture=@{calls=0}
+    function Python-Code {param($Arguments,$Code,$InputText)
+        $Fixture.calls++
+        $Actual=ConvertFrom-BoundedPrivateJson $InputText
+        if(-not (Same-Json $Actual.backup $Backup -Scope backup) -or
+           -not (Same-Json $Actual.actualGateway $Independent -Scope receipt) -or
+           $Actual.applyDigest -cne $Context.source.hash -or $Actual.backupDigest -cne $Context.backupDigest -or
+           $Actual.primaryDigest -cne $Context.primaryDigest){throw 'FIXTURE_COMPLETION_PAYLOAD_CHANGED'}
+        return '{"result":"fixture"}'
+    }
+    $Actual=Project-BootstrapCompletion $Context $Backup $Independent @{proof='fixture'} @{observedAt=1}
+    if($Fixture.calls -ne 1 -or $Actual.result -cne 'fixture'){throw 'FIXTURE_COMPLETION_PAYLOAD_NOT_USED'}
+    $Tail='native-git/artifacts/'+('{0:x64}' -f 813)+'.bundle'
+    $Independent.sha256.PSObject.Properties[$Tail].Value='f'*64
+    if(Same-Json $Receipt $Independent -Scope receipt){throw 'FIXTURE_RECEIPT_TAIL_DRIFT_ACCEPTED'}
+    Write-Host 'FORTIS_LARGE_COMPLETION_PAYLOAD_SELFTEST_PASS'
 }
 
 function Promote-Primary {
@@ -2191,7 +2238,7 @@ function Promote-Primary {
        $Backup.sourceRecord -cne $Source.path -or $Backup.sourceHash -cne $Source.hash -or
        $Backup.containerId -cne $C.Id -or $Backup.image -cne $P.image -or
        $Backup.stateVolume -cne $P.stateVolume -or
-       -not (Same-Json (Receipt $Backup.backupVolume) $Backup.receipt)){
+       -not (Same-Json (Receipt $Backup.backupVolume) $Backup.receipt -Scope receipt)){
         throw 'PRIMARY_BACKUP_RECEIPT_INVALID'
     }
     $Post=Read-BootstrapPostContext $Source
@@ -2263,7 +2310,7 @@ function Promote-Primary {
             Write-Host 'FORTIS_EMERGENCY_PROMOTE_PREVIOUS_ADMISSION_PASS'
         }
     } elseif($Names -ccontains 'fortis-gateway'){throw 'PRIMARY_NAME_OCCUPIED'}
-    $Runtime=$P|ConvertTo-Json -Depth 25 -Compress|ConvertFrom-Json
+    $Runtime=Copy-BoundedReleaseJson $P
     $Runtime|Add-Member -NotePropertyName originalPilotName -NotePropertyValue $P.pilotName
     $Runtime|Add-Member -NotePropertyName restartPolicy -NotePropertyValue 'unless-stopped'
     $Runtime.pilotName='fortis-gateway'

@@ -87,6 +87,26 @@ class MaintenanceIngress:
             raise
 
 
+def machine_health_probe(env, *, base, gate, handoff):
+    """Only the existing local TLS health non-route, never an API grant.
+
+    Frozen receivers must remain healthy through technical completion.
+    Verify the same independent phase/hold binding used at startup before
+    delegating this exact credential-free request to the ordinary 404.
+    Other GETs, non-local peers and malformed requests stay conservative.
+    """
+    if not (env.get('PATH_INFO')=='/no-such-machine-route'
+            and env.get('REQUEST_METHOD')=='GET'
+            and env.get('REMOTE_ADDR')=='127.0.0.1'
+            and env.get('CONTENT_LENGTH') in (None,'','0')
+            and env.get('HTTP_AUTHORIZATION') in (None,'')):
+        return False
+    if not base._environment(env):
+        raise Denied('REPO_ROUTE_DENIED')
+    gate.verify_startup(handoff)
+    return True
+
+
 def owner_passive_route(env):
     """Only existing static asset routes are preclassified here.
 

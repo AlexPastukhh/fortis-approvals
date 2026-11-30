@@ -436,7 +436,8 @@ class ReviewedRegistrySuccessor:
                 incumbent_choices, incumbent_scope, opt_in, registry_predecessor=None,
                 release_active=False):
         from .composite_authority import ContextAdmission
-        from .maintenance_ingress import MaintenanceIngress, RouteAdmission, owner_passive_route
+        from .maintenance_ingress import (MaintenanceIngress, RouteAdmission,
+                                          machine_health_probe, owner_passive_route)
         from .maintenance_transport import MaintenanceRegistryTransport
         from .merge_register import MergeRegisterAdapter, TransportMergeRegisterBinding
         from .native_merge_receipt import NativeMergeProvider
@@ -557,7 +558,11 @@ class ReviewedRegistrySuccessor:
             from ..core import ApprovalError
 
             path=env.get('PATH_INFO')
-            if path not in ('/v1/reads','/v1/actions','/v1/integrations/catalog') or env.get('REQUEST_METHOD')!='POST':
+            if machine_health_probe(env, base=machine_base, gate=self.gate,
+                                    handoff=self.frozen_handoff):
+                return RouteAdmission(True)
+            if path not in ('/v1/reads','/v1/actions','/v1/integrations/catalog',
+                            '/v1/workspace/capabilities') or env.get('REQUEST_METHOD')!='POST':
                 return RouteAdmission(False)
             # Validate the existing listener boundary before interpreting
             # any operation coordinate or disclosing maintenance state.
@@ -571,9 +576,11 @@ class ReviewedRegistrySuccessor:
                 raw=env['wsgi.input'].read(int(length))
                 env['wsgi.input']=BytesIO(raw)
                 query=machine_base._body({**env,'wsgi.input':BytesIO(raw)})
-                if path=='/v1/integrations/catalog':
-                    # The exact authenticated catalog projects current
+                if path in ('/v1/integrations/catalog','/v1/workspace/capabilities'):
+                    # The exact authenticated metadata reads project current
                     # policy/credential readiness, not Core requests.
+                    # The native release preflight constructs default_client()
+                    # during freeze; NativeIngress still checks actor/schema.
                     return RouteAdmission(query=={})
                 if (path=='/v1/reads' and type(query) is dict
                         and (query.get('service'),query.get('operation'))==('github','list_branches')):

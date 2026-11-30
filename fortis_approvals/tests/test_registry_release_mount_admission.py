@@ -120,14 +120,22 @@ class RegistryExactMountAdmissionTests(unittest.TestCase):
         self.container['Mounts'][-1]=_mount(self.expected['registrySocketVolume'],'/run/fortis-registry-read')
         self.container['Mounts'].extend((
             _mount('fortis-registry-source-evidence-'+suffix,'/run/fortis-registry-source-evidence',True),
-            _mount('fortis-r7-maintenance-interlock-v2','/run/r7-maintenance'),
-            _mount('fortis-r7-maintenance-anchor','/run/r7-maintenance-anchor')))
+            _mount('fortis-r7-maintenance-interlock-v3','/run/r7-maintenance'),
+            _mount('fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor')))
         self.assertEqual(helper.admit(self.container,self.expected,pilot=True),{'admission':'PASS'})
         for index in (-1,-2):
             original=copy.deepcopy(self.container['Mounts'][index])
             for field,value in (('RW',True),('Source','/var/lib/host/private'),('Name','fortis-r7-maintenance-interlock')):
                 self.container['Mounts'][index]={**original,field:value}
                 with self.assertRaises(RuntimeError):helper.admit(self.container,self.expected,pilot=True)
+            self.container['Mounts'][index]=original
+        # The returned #297 namespace is history only; neither old root
+        # can substitute for the new operational mount pair.
+        for index,old in ((-2,'fortis-r7-maintenance-interlock-v2'),
+                          (-1,'fortis-r7-maintenance-anchor')):
+            original=self.container['Mounts'][index]
+            self.container['Mounts'][index]=_mount(old,original['Destination'])
+            with self.assertRaises(RuntimeError):helper.admit(self.container,self.expected,pilot=True)
             self.container['Mounts'][index]=original
         self.expected['registryLatestPin']=False
         with self.assertRaisesRegex(RuntimeError,'MOUNT_CONFIGURATION_MISMATCH'):

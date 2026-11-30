@@ -27,8 +27,13 @@ class BoundedReleaseRecordSourceTests(unittest.TestCase):
         self.assertIn("if(-not $JsonText){$JsonText=ConvertTo-Json -InputObject $script:R -Depth 25}", save_record)
         private_writer = MANAGER.split("function Write-Private {", 1)[1].split("\nfunction ", 1)[0]
         bind = private_writer.index("$script:R=$Value;$script:RecordPath=$Path")
-        save = private_writer.index("if($FlushToDisk){Save-Record -FlushToDisk}else{Save-Record}")
-        self.assertLess(bind, save)
+        guard = private_writer.index("if($FlushToDisk -or $PSBoundParameters.ContainsKey('JsonScope'))")
+        save = private_writer.index("Save-Record -SerializedJson (ConvertTo-BoundedReleaseJson $Value $JsonScope) -FlushToDisk:$FlushToDisk")
+        self.assertLess(bind, guard)
+        self.assertLess(guard, save)
+        self.assertIn("[ValidateSet('root','backup')]", private_writer)
+        self.assertIn("}else{Save-Record}", private_writer)
+        self.assertIn("finally {$script:R=$SavedR;$script:RecordPath=$SavedPath}", private_writer)
 
     def test_record_context_exists_before_selftest_and_auto_private_reads(self):
         # Parent profile/interactive Windows owner sessions can enable
@@ -127,7 +132,11 @@ class BoundedReleaseRecordSourceTests(unittest.TestCase):
         self.assertIn("if ($Name.Length -le 128) { return $true }", MANAGER)
         self.assertIn("$Scope -ceq 'receipt-hashes' -and $Name.Length -eq 131", MANAGER)
         self.assertIn("-Scope $NextScope", MANAGER)
-        self.assertIn("-Scope 'root'", MANAGER)
+        self.assertIn("[string]$Scope='root'", MANAGER)
+        self.assertIn("Get-BoundedReleaseTree $Value $Scope", MANAGER)
+        self.assertIn("-Depth 0 -Scope $Scope", MANAGER)
+        self.assertIn("$Name -ceq 'sourceReceipt') { return 'receipt' }", MANAGER)
+        self.assertIn("$Scope -ceq 'receipt' -and $Name -ceq 'sha256'", MANAGER)
         self.assertIn("RELEASE_VISUAL_KEY_SCOPE_SELFTEST_FAILED", MANAGER)
         self.assertIn("RELEASE_VISUAL_KEY_PATTERN_SELFTEST_FAILED", MANAGER)
         self.assertIn("RELEASE_VISUAL_RECEIPT_PERSIST_SELFTEST_FAILED", MANAGER)
