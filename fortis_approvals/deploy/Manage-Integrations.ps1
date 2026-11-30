@@ -3539,7 +3539,11 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
     $Bytes=[Text.Encoding]::UTF8.GetBytes('{"fixture":true}')
     $SourceSha='a'*40
     $BootstrapRegistryImage='sha256:'+('b'*64)
-    $Prior=@($script:Image,$script:RegistryBoundReleaseNonce,$script:RegistryReaderVolume)
+    $PreviousImage=$script:Image
+    $NonceVariable=Get-Variable -Name RegistryBoundReleaseNonce -Scope Script -ErrorAction SilentlyContinue
+    $ReaderVariable=Get-Variable -Name RegistryReaderVolume -Scope Script -ErrorAction SilentlyContinue
+    $PreviousNonce=if($NonceVariable){$NonceVariable.Value}
+    $PreviousReader=if($ReaderVariable){$ReaderVariable.Value}
     $script:Image='sha256:'+('c'*64)
     $script:RegistryBoundReleaseNonce='11111111-1111-4111-8111-111111111111'
     $script:RegistryReaderVolume='fixture-reader'
@@ -3588,7 +3592,11 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
             }
         }
     } finally {
-        $script:Image=$Prior[0];$script:RegistryBoundReleaseNonce=$Prior[1];$script:RegistryReaderVolume=$Prior[2]
+        $script:Image=$PreviousImage
+        if($NonceVariable){$script:RegistryBoundReleaseNonce=$PreviousNonce}
+        else{Remove-Variable -Name RegistryBoundReleaseNonce -Scope Script -ErrorAction SilentlyContinue}
+        if($ReaderVariable){$script:RegistryReaderVolume=$PreviousReader}
+        else{Remove-Variable -Name RegistryReaderVolume -Scope Script -ErrorAction SilentlyContinue}
         [IO.Directory]::Delete($Dir,$true)
     }
     Write-Host 'FORTIS_SUCCESSOR_BOOTSTRAP_DELIVERY_DISPATCH_SELFTEST_PASS'
