@@ -20,7 +20,8 @@ CONTINUATION_KINDS = (*RECOVERY_KINDS, BOOTSTRAP_DELIVERY_CORRECTION)
 BOOTSTRAP_AUTHORITY_REBIND = 'BOOTSTRAP_AUTHORITY_REBIND'
 REBIND_KINDS = (*CONTINUATION_KINDS, BOOTSTRAP_AUTHORITY_REBIND)
 # Every kind in either bounded offline route; never exposed as an RPC.
-OFFLINE_KINDS = REBIND_KINDS
+BOOTSTRAP_POSTMERGE = 'BOOTSTRAP_POSTMERGE'
+OFFLINE_KINDS = (*REBIND_KINDS, BOOTSTRAP_POSTMERGE)
 
 
 def continuation_kinds(version):
@@ -47,6 +48,13 @@ SCHEMA="""CREATE TABLE source_events(revision INTEGER PRIMARY KEY CHECK(revision
     operation_id TEXT UNIQUE NOT NULL, release_revision INTEGER NOT NULL,
     release_digest TEXT NOT NULL, request TEXT NOT NULL, previous_digest TEXT NOT NULL,
     event_digest TEXT UNIQUE NOT NULL, receipt TEXT NOT NULL)"""
+
+
+def postmerge_kinds(terminal_revision):
+    """Fixed original three edges, bounded factual suffix; schema != count."""
+    sc.need(type(terminal_revision) is int and 7<=terminal_revision<=MAX_SOURCE_EVENTS,
+            'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+    return (*CONTINUATION_KINDS, *((BOOTSTRAP_POSTMERGE,)*(terminal_revision-6)))
 
 
 def _repair_base(revision):
@@ -95,6 +103,35 @@ def request(value,store):
                 and value['operationId']==bootstrap_migration_id(
                     detail['predecessorOperationId'],value['observation']['mergeSha']),
                 'SOURCE_BOOTSTRAP_SCOPE')
+    elif value['kind'] in OFFLINE_KINDS and type(value['transition']) is dict and value['transition'].get('schemaVersion') == 5:
+        detail=value['transition']
+        sc.fields(detail,('schemaVersion','predecessorOperationId','predecessorEventDigest',
+                          'reviewDigest','prepareDigest','batchEvidenceDigest','terminalRevision'))
+        sc.uuid_id(detail['predecessorOperationId'])
+        for k in ('predecessorEventDigest','prepareDigest','batchEvidenceDigest'):
+            sc.hex_id(detail[k],64)
+        terminal=detail['terminalRevision']
+        index=p['expectedSourceRevision']-3
+        kinds=postmerge_kinds(terminal)
+        sc.need(type(detail['schemaVersion']) is int and value['parentRequestId'] is None
+                and 0<=index<len(kinds) and value['kind']==kinds[index]
+                and value['operationId']==recovery_id(detail['predecessorOperationId'],value['kind'],
+                                                      value['observation']['mergeSha']),
+                'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+        if index<3:
+            sc.need((detail['reviewDigest'],value['evidenceDigest'])==continuation_prior_pins(4)[index]
+                    and p['classification']=='deployment'
+                    and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,bc.MERGE_292)[index]
+                    and (p['number'],p['headSha'],p['treeSha'],value['observation']['mergeSha'])==
+                    ((291,_RECOVERY_291_HEAD,_RECOVERY_291_TREE,_RECOVERY_291),
+                     (292,bc.HEAD_292,bc.TREE_292,bc.MERGE_292),
+                     (293,bc.HEAD_293,bc.TREE_293,bc.MERGE_293))[index]
+                    and (index!=0 or detail['predecessorEventDigest']==_BOOTSTRAP_EVENT),
+                    'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+        else:
+            sc.need(detail['reviewDigest'] is None and p['number']>293
+                    and (index!=3 or p['baseSha']==bc.MERGE_293),
+                    'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
     elif value['kind'] in OFFLINE_KINDS and type(value['transition']) is dict and value['transition'].get('schemaVersion') in (3,4):
         detail=value['transition']
         sc.fields(detail,('schemaVersion','predecessorOperationId','predecessorEventDigest','reviewDigest',
@@ -235,8 +272,12 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 and o['mergeSha'] not in merges,'SOURCE_EVENT_CHAIN')
         if pending is not None:
             expected_kind,expected_schema,expected_pins=pending
-            sc.need(req['kind']==expected_kind and req['transition']['schemaVersion']==expected_schema
-                    and tuple(req['transition'].get(k) for k in ('continuationReviewDigest','continuationEvidenceDigest'))==expected_pins,
+            fields=(('prepareDigest','batchEvidenceDigest','terminalRevision') if expected_schema==5
+                    else ('continuationReviewDigest','continuationEvidenceDigest'))
+            detail=req['transition']
+            sc.need(req['kind']==expected_kind and type(detail) is dict
+                    and detail.get('schemaVersion')==expected_schema
+                    and tuple(detail.get(k) for k in fields)==expected_pins,
                     'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
             pending=None
         if rev==1:
@@ -255,6 +296,23 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 sc.need(anchor==0 and req['transition']['predecessorOperationId']==predecessor['operationId']
                         and req['transition']['predecessorEventDigest']==predecessor['eventDigest'],
                         'SOURCE_BOOTSTRAP_PREDECESSOR')
+            elif req['kind'] in OFFLINE_KINDS and req['transition']['schemaVersion']==5:
+                detail=req['transition']
+                kinds=postmerge_kinds(detail['terminalRevision'])
+                index=rev-4
+                prior=bootstrap_predecessor(events) if index==0 else list(events.values())[-1]
+                predecessor=prior[1]
+                fields=('prepareDigest','batchEvidenceDigest','terminalRevision')
+                sc.need(anchor==0 and 0<=index<len(kinds) and req['kind']==kinds[index]
+                        and (index==0 or (
+                            prior[0]['kind']==kinds[index-1]
+                            and prior[0]['transition']['schemaVersion']==5
+                            and all(prior[0]['transition'][k]==detail[k] for k in fields)))
+                        and detail['predecessorOperationId']==predecessor['operationId']
+                        and detail['predecessorEventDigest']==predecessor['eventDigest'],
+                        'SOURCE_BOOTSTRAP_POSTMERGE_PREDECESSOR')
+                if index<len(kinds)-1:
+                    pending=(kinds[index+1],5,tuple(detail[k] for k in fields))
             elif req['kind'] in OFFLINE_KINDS and req['transition']['schemaVersion'] in (3,4):
                 version=req['transition']['schemaVersion']
                 kinds=continuation_kinds(version)
@@ -364,6 +422,35 @@ def append_bootstrap_continuation(store,db,edges,seen,*,review_digest,evidence_d
     final=replay(store,db,seen)
     sc.need(final['sourceRevision']==revision and final['cursor']==result[-1]['sourceCursor'],
             'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
+    return result
+
+
+def append_bootstrap_postmerge(store,db,edges,seen,*,prepare_digest,evidence_digest):
+    """Only the protected offline entrypoint may supply independently verified edges."""
+    sc.need(type(edges) is list and db.in_transaction and not seen,
+            'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+    terminal=3+len(edges)
+    kinds=postmerge_kinds(terminal)
+    current=replay(store,db,seen)
+    sc.need(current['sourceRevision'] in (3,terminal),'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+    predecessor=bootstrap_predecessor(current['events'])[1]
+    result=[]
+    for index,(kind,edge) in enumerate(zip(kinds,edges)):
+        sc.fields(edge,('proposal','observation','evidenceDigest'))
+        historical=continuation_prior_pins(4)
+        review,expected_evidence=historical[index] if index<3 else (None,edge['evidenceDigest'])
+        sc.need(edge['evidenceDigest']==expected_evidence,'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
+        req=request({'operationId':recovery_id(predecessor['operationId'],kind,edge['observation']['mergeSha']),
+            'kind':kind,'parentRequestId':None,'proposal':edge['proposal'],'observation':edge['observation'],
+            'evidenceDigest':expected_evidence,'transition':{'schemaVersion':5,
+            'predecessorOperationId':predecessor['operationId'],'predecessorEventDigest':predecessor['eventDigest'],
+            'reviewDigest':review,'prepareDigest':prepare_digest,
+            'batchEvidenceDigest':evidence_digest,'terminalRevision':terminal}},store)
+        predecessor=_append(store,db,req,seen,pending_recovery=True)
+        result.append(predecessor)
+    final=replay(store,db,seen)
+    sc.need(final['sourceRevision']==terminal and final['cursor']==result[-1]['sourceCursor'],
+            'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
     return result
 
 

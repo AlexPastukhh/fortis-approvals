@@ -426,8 +426,10 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
     semantic operation or a replacement for protected Check/Apply.
     """
     from . import source_event_journal as sources
-    from .protected_transition import (bootstrap_prefix, reviewed_bootstrap_migration, reviewed_bootstrap_recovery, reviewed_bootstrap_continuation, reviewed_bootstrap_rebind,
-                                       read_bootstrap_review, verify_bootstrap_owner_review, _pinned_bootstrap_material, staged_domain)
+    from .protected_transition import (bootstrap_prefix, reviewed_bootstrap_migration, reviewed_bootstrap_recovery,
+        reviewed_bootstrap_continuation, reviewed_bootstrap_rebind, reviewed_bootstrap_postmerge,
+        read_bootstrap_review, verify_bootstrap_owner_review, verify_bootstrap_postmerge_prepare,
+        _pinned_bootstrap_material, staged_domain)
     from .release_event_journal import ReleaseEventJournal
     from ..integrations.registry_contracts import semantic_contract as sc
     from ..r7_registry_reader_mount import _exact_mountinfo
@@ -438,9 +440,15 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
             'SOURCE_BOOTSTRAP_CLONE_MOUNT_REQUIRED')
     review=read_bootstrap_review(root,review_sha256)
     evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',evidence_sha256)
-    sc.need(evidence.get('reviewDigest')==review_sha256,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
-    proof=verify_bootstrap_owner_review(review,owner_review_raw,merged_at=evidence.get('mergedAt'))
     version=review['schemaVersion']
+    postmerge=version==5
+    if postmerge:
+        sc.need(review['evidenceDigest']==evidence_sha256 and review['sourceSha']==source_sha,
+                'SOURCE_BOOTSTRAP_POSTMERGE_CHANGED')
+        verify_bootstrap_postmerge_prepare(review,evidence,owner_review_raw)
+    else:
+        sc.need(evidence.get('reviewDigest')==review_sha256,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+        proof=verify_bootstrap_owner_review(review,owner_review_raw,merged_at=evidence.get('mergedAt'))
     if version in (3,4):
         from .protected_transition import continuation_material,rebind_material
         (continuation_material if version==3 else rebind_material)(review,evidence)
@@ -453,8 +461,12 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
     prefix=bootstrap_prefix(before,journal)
     continuation=version in (3,4)
     recovery=version==2
-    revision=3+version
-    if continuation:
+    revision=_bootstrap_terminal_revision(review)
+    if postmerge:
+        edges=reviewed_bootstrap_postmerge(root,config,review=review,evidence=evidence,
+            expected_review_sha256=review_sha256,expected_evidence_sha256=evidence_sha256,
+            expected_source_sha=source_sha,view=before,store=journal)
+    elif continuation:
         verifier=reviewed_bootstrap_continuation if version==3 else reviewed_bootstrap_rebind
         edges=verifier(root,config,review=review,evidence=evidence,
             expected_review_sha256=review_sha256,expected_evidence_sha256=evidence_sha256,
@@ -471,7 +483,11 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
         view=domain._project(db)
         sc.need(bootstrap_prefix(view,journal)==prefix and view['sourceRevision'] in (3,revision),
                 'SOURCE_BOOTSTRAP_STATE_CHANGED')
-        if continuation:
+        if postmerge:
+            receipts=sources.append_bootstrap_postmerge(journal,db,edges,view['operations'],
+                prepare_digest=review_sha256,evidence_digest=evidence_sha256)
+            receipt=receipts[-1]
+        elif continuation:
             receipts=sources.append_bootstrap_continuation(journal,db,edges,view['operations'],
                 review_digest=review_sha256,evidence_digest=evidence_sha256,version=version)
             receipt=receipts[-1]
@@ -500,7 +516,15 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
             'profileSha256':expected_profile_sha256,'reviewSha256':review_sha256,
             'evidenceSha256':evidence_sha256,'prefix':prefix,'sourceMigrationReceipt':receipt,
             'checkpoint':checkpoint,'hostAccepted':False,'admissionAllowed':False,
-            **({'sourceRecoveryReceipts':receipts} if recovery or continuation else {})}
+            **({'sourceRecoveryReceipts':receipts} if recovery or continuation or postmerge else {})}
+
+
+def _bootstrap_terminal_revision(review):
+    # Version 5 identifies the material format, never the number of events.
+    if review['schemaVersion']==5:
+        from ..integrations.registry_contracts import bootstrap_continuation as bc
+        return bc.postmerge_prepare_contract(review)['terminalRevision']
+    return 3+review['schemaVersion']
 
 
 def _bootstrap_pair_inputs(expected_profile_sha256, *, review_sha256, evidence_sha256, source_sha, writable, recovery=False):
@@ -538,9 +562,11 @@ def _bootstrap_pair_inputs(expected_profile_sha256, *, review_sha256, evidence_s
         domain=staged_domain(journal,root,pins)
         view=domain.snapshot()
     history=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    revision=3+review['schemaVersion']
+    revision=_bootstrap_terminal_revision(review)
+    evidence_matches=(review['evidenceDigest']==evidence_sha256 and review['sourceSha']==source_sha
+                      if review['schemaVersion']==5 else evidence['reviewDigest']==review_sha256)
     sc.need(view['sourceRevision']==revision and view['sourceCursor']==source_sha
-            and len(history)==revision and evidence['reviewDigest']==review_sha256
+            and len(history)==revision and evidence_matches
             and review['authorityDigest']==config['sourceWrite']['policyAuthorityDigest']
             and view['profileDigest']==pins['successorProfileDigest'],
             'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
@@ -568,6 +594,25 @@ def _match_bootstrap_history(history,review,evidence):
     from ..integrations.registry_contracts import bootstrap_continuation as bc
     review_pin,evidence_pin=sc.digest(review),sc.digest(evidence)
     version=review['schemaVersion']
+    if version==5:
+        from .protected_transition import postmerge_journal_edges
+        edges=postmerge_journal_edges(review,evidence)
+        terminal=_bootstrap_terminal_revision(review)
+        kinds=sources.postmerge_kinds(terminal)
+        sc.need(len(history)>=terminal and len(edges)==len(kinds),'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
+        previous=history[2][1]
+        for index,(row,kind,edge) in enumerate(zip(history[3:terminal],kinds,edges)):
+            review_digest=sources.continuation_prior_pins(4)[index][0] if index<3 else None
+            expected={'schemaVersion':5,'predecessorOperationId':previous['operationId'],
+                'predecessorEventDigest':previous['eventDigest'],'reviewDigest':review_digest,
+                'prepareDigest':review_pin,'batchEvidenceDigest':evidence_pin,'terminalRevision':terminal}
+            req,receipt,anchor=row
+            sc.need(req['kind']==kind and all(req[k]==edge[k] for k in ('proposal','observation','evidenceDigest'))
+                    and req['transition']==expected and anchor==0
+                    and receipt['sourceRevision']==index+4 and receipt['deploymentAuthorized'] is False,
+                    'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
+            previous=receipt
+        return
     if version==4:
         old,prior,review293,evidence293=rebind_material(review,evidence)
     elif version==3:
@@ -609,6 +654,14 @@ def _bootstrap_review_witness(review,evidence=None):
     # without a circular dependency on the proof file's own digest.
     from ..integrations.registry_contracts import bootstrap_continuation as bc
     projection={}
+    if review['schemaVersion']==5:
+        # Legacy transport field name 'review' is retained, but this is the
+        # exact postmerge Prepare decision, not a premerge attestation.
+        return {**bc.postmerge_delivery_projection(review,evidence['delivery']),
+            **{k:review[k] for k in ('authorityWitnessDigest','primaryRecordDigest','gatewayBackupDigest',
+                    'registryBackupDigest','ownerPrepareProofDigest','terminalRevision')},
+            'prepareContentDigest':sc.digest({k:v for k,v in review.items() if k!='ownerPrepareProofDigest'}),
+            'reviewSchemaVersion':5,'lastMergedAt':evidence['delivery']['edges'][-1]['mergedAt']}
     if review['schemaVersion'] in (3,4):
         version=review['schemaVersion']
         verifier=bc.delivery_projection if version==3 else bc.rebind_delivery_projection
@@ -628,7 +681,7 @@ def _bootstrap_candidate(domain,view,review,receipt,binding,evidence,profile):
     from ..integrations.registry_contracts import semantic_contract as sc
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
 
-    revision=3+review['schemaVersion']
+    revision=_bootstrap_terminal_revision(review)
     sc.need(bootstrap_prefix(view,domain.store)==review['prefix'] and view['sourceRevision']==revision,
             'SOURCE_BOOTSTRAP_PAIR_SOURCE_CHANGED')
     items={}
@@ -880,14 +933,20 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
                 'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
         migration=history[3][0]
         version=migration['transition']['schemaVersion']
-        if version in (3,4):
+        if version==5:
+            end=migration['transition']['terminalRevision']
+            kinds=sources.postmerge_kinds(end)
+            sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
+                    'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
+            migration=history[end-1][0]
+        elif version in (3,4):
             kinds=sources.continuation_kinds(version)
             end=3+len(kinds)
             sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
                     'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
             migration=history[end-1][0]
-        review_sha256=migration['transition']['reviewDigest']
-        evidence_sha256=migration['evidenceDigest']
+        review_sha256=migration['transition']['prepareDigest'] if version==5 else migration['transition']['reviewDigest']
+        evidence_sha256=migration['transition']['batchEvidenceDigest'] if version==5 else migration['evidenceDigest']
         sc.need(read_controller_begin(expected_digest=sc.digest(intent))['intent']==intent,
                 'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
     def phase():
@@ -915,8 +974,9 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
     evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',evidence_sha256)
     from .protected_transition import read_bootstrap_review
     retained_review=read_bootstrap_review(root,review_sha256)
-    sc.need(evidence['reviewDigest']==review_sha256,'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
-    if retained_review['schemaVersion'] in (2,3,4):
+    sc.need(retained_review['evidenceDigest']==evidence_sha256 if retained_review['schemaVersion']==5
+            else evidence['reviewDigest']==review_sha256,'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
+    if retained_review['schemaVersion'] in (2,3,4,5):
         _match_bootstrap_history(rows,retained_review,evidence)
     source_pins['bootstrap-main.bundle']=evidence['bundleSha256']
     limits={n:MAX_BUNDLE if n.endswith('.bundle') else 32 if n.endswith('.key')

@@ -7,7 +7,7 @@ from fortis_approvals.integrations.registry_contracts import semantic_contract a
 
 _ASSOC_FIELDS=('id','attempt','workflowId','workflowPath','event','headSha','repository',
                'headRepository','pullRequests','status','conclusion')
-def association(ci,rows,p):
+def association(ci,rows,p,*,allow_missing=False):
     sc.need(type(rows) is list and len(rows)==len(ci['runs']),'BOOTSTRAP_CI_ASSOCIATION')
     expected={r['runId']:r for r in ci['runs']}
     for row in rows:
@@ -17,12 +17,24 @@ def association(ci,rows,p):
             and row['workflowId']==want['workflowId'] and row['workflowPath']==want['workflowPath']
             and row['event']=='pull_request' and row['headSha']==p['headSha']
             and row['repository']==row['headRepository']==p['repository']
-            and row['pullRequests']==[{k:p[k] for k in ('number','headSha','baseSha')}]
+            and (row['pullRequests']==[{k:p[k] for k in ('number','headSha','baseSha')}]
+                 or (allow_missing and row['pullRequests']==[]))
             and row['status']=='completed' and row['conclusion']=='success','BOOTSTRAP_CI_ASSOCIATION')
     sc.need(not expected,'BOOTSTRAP_CI_ASSOCIATION')
 
 
-def observe_native_ci(c, p, policy, *, expected_main=None):
+def observe_native_ci(c,p,policy,*,expected_main=None):
+    """Original open-PR Review collector: association remains mandatory."""
+    return _observe_native_ci(c,p,policy,expected_main=expected_main,postmerge=False)
+
+
+def observe_postmerge_ci(c,p,policy,*,expected_main):
+    """Exact closed-PR facts, not historical branch rules or a Review."""
+    sc.hex_id(expected_main,40)
+    return _observe_native_ci(c,p,policy,expected_main=expected_main,postmerge=True)
+
+
+def _observe_native_ci(c, p, policy, *, expected_main, postmerge):
     """Bounded current native reads, no specialized Publisher route.
     Scan the recent ordered prefix through all selected run IDs (including
     creation-time ties); fail closed on pagination drift or missing data.
@@ -31,6 +43,16 @@ def observe_native_ci(c, p, policy, *, expected_main=None):
     from datetime import datetime
     repo='fortis-approvals';head=p['headSha']
     def pr():
+        if postmerge:
+            row=c.get_pull_request(repo,p['number'])['pullRequest']
+            main=c.get_branch(repo,'main')
+            sc.need(row['number']==p['number'] and row['state']=='closed' and row['merged'] is True
+                and row['draft'] is False and row['base']['ref']=='main'
+                and row['base']['sha']==p['baseSha'] and row['head']['sha']==head
+                and row['head']['ref']==p['headBranch']
+                and main['found'] and main['branch']['protected'] and main['branch']['sha']==expected_main,
+                'BOOTSTRAP_CLOSED_PR_CHANGED')
+            return {**row,'headBranch':row['head']['ref']}
         row=c.get_pr_release_impact_evidence(repo,p['number'],head)
         main=c.get_branch(repo,'main')
         sc.need(row['state']=='open' and not row['draft'] and not row['merged']
@@ -123,9 +145,68 @@ def observe_native_ci(c, p, policy, *, expected_main=None):
     out_checks.sort(key=lambda r:r['name'])
     ci={**{k:policy[k] for k in ('schemaVersion','policyDigest','rulesDigest','compositionDigest','validatorRevision')},
         **{k:p[k] for k in ('repository','number','headSha','baseSha')},'runs':runs,'checks':out_checks}
-    association(ci,[r['association'] for r in runs],p)
+    association(ci,[r['association'] for r in runs],p,allow_missing=postmerge)
     sc.need(all(c.list_workflow_runs(repo,page=i,per_page=5)==saved
                 for i,saved in enumerate(pages,1))
         and c.list_check_runs(repo,head)==checks and c.get_commit_status(repo,head)==statuses and pr()==row,
         'BOOTSTRAP_CI_CHANGED')
+    if postmerge:
+        return {'kind':'POSTMERGE_EXACT_HEAD_FACTS',**{k:ci[k] for k in ('repository','number','headSha','baseSha')},
+            'expectedPolicyPins':{k:ci[k] for k in ('policyDigest','rulesDigest','compositionDigest','validatorRevision')},
+            'runs':runs,'checks':out_checks,'historicalRules':'UNKNOWN','bodyAtMerge':'UNKNOWN',
+            'historicalAssociation':'UNKNOWN' if any(not r['association']['pullRequests'] for r in runs) else 'OBSERVED_AFTER_MERGE',
+            'preMergeReview':'NOT_PERFORMED'}
     return ci
+
+
+def verify_postmerge_native_basis(client,basis):
+    """Refresh only native typed READs in accepted Repo source.
+
+    This does not receive protected owner observations or approve a release.
+    Gateway's separate protected Core replay is the authoritative continuity
+    check; this verifies the exact proposed receipt and current CI bytes.
+    """
+    import hashlib
+    from ...registry_contracts import bootstrap_continuation as bc
+    from ...registry_contracts import source_lineage_contract as lc
+    sc.fields(basis,('schemaVersion','sourceSha','bundleSha256','edges'))
+    sc.hex_id(basis['sourceSha'],40);sc.hex_id(basis['bundleSha256'],64)
+    rows=basis['edges']
+    sc.need(type(basis['schemaVersion']) is int and basis['schemaVersion']==1
+            and type(rows) is list and 1<=len(rows)<=bc.POSTMERGE_MAX_SUFFIX,bc.POSTMERGE_ERROR)
+    c=client.github
+    base=bc.MERGE_293;ids=set();numbers=set()
+    for rev,row in enumerate(rows,6):
+        sc.fields(row,('proposal','observation','task','publication','sync','ci','body'))
+        p=lc.proposal(row['proposal']);o=lc.observation(row['observation'],p)
+        sc.need(p['baseSha']==base and p['expectedSourceRevision']==rev
+                and p['number']>293 and p['number'] not in numbers
+                and type(row['body']) is str and 0<len(row['body'].encode())<=20000
+                and hashlib.sha256(row['body'].encode()).hexdigest()==p['bodyDigest']
+                and bc.publication_size(row['publication']) and sc.digest(row['ci'])==p['ciDigest'],
+                bc.POSTMERGE_ERROR)
+        sc.name(row['task'])
+        ci=row['ci']
+        fresh=observe_postmerge_ci(c,{**p,'headBranch':'task/'+row['task']},
+            {**ci['expectedPolicyPins'],'schemaVersion':1,'runs':ci['runs']},
+            expected_main=basis['sourceSha'])
+        sc.need(fresh=={k:v for k,v in ci.items() if k!='validatedImpactDigest'},bc.POSTMERGE_ERROR)
+        for index,pin in enumerate((*row['publication'],row['sync'])):
+            bc.receipt_pin_contract(pin)
+            ident=pin['requestId']
+            sc.need(ident not in ids,bc.POSTMERGE_ERROR)
+            details=client.details(ident,event_limit=20)
+            sc.need(bc.receipt_pin(details)==pin,bc.POSTMERGE_ERROR)
+            if index==len(row['publication']):
+                req=details['request']['request']
+                sc.need(req['service']=='workspace' and req['operation']=='update_main_from_pr'
+                        and req['target']=='fortis-approvals'
+                        and req['params']=={'number':p['number'],'expectedHeadSha':base,
+                            'expectedPrHeadSha':p['headSha'],'expectedMergeSha':o['mergeSha']},
+                        bc.POSTMERGE_ERROR)
+            ids.add(ident)
+        numbers.add(p['number']);base=o['mergeSha']
+    main=c.get_branch('fortis-approvals','main')
+    sc.need(base==basis['sourceSha'] and main['found'] is True
+            and main['branch']=={'name':'main','sha':base,'protected':True},bc.POSTMERGE_ERROR)
+    return {'result':'BOOTSTRAP_POSTMERGE_NATIVE_READBACK','sourceSha':base,'basisDigest':sc.digest(basis)}

@@ -347,3 +347,34 @@ def verify_rebind_delivery_history(db,*,review,delivery):
         reviewed_at=delivery['reviewedAt'],merged_at=delivery['mergedAt'],merge_sha=delivery['mergeSha'],
         delivery_witness=delivery['deliveryWitnessDigest'])
     return {**actual,'deliveryProofDigest':sc.digest({'review':review,'delivery':delivery})}
+
+
+
+def verify_postmerge_delivery_history(db,*,review,delivery):
+    """Authenticate the complete factual suffix from the exact closed #293.
+
+    No new Review or effect: same original native rows, policy, owner-merge
+    sync predicates and complete Core prefix. Historical proof stays strict.
+    """
+    bc.postmerge_delivery_contract(review,delivery)
+    current=stored_authority_witness(db)
+    sc.need(current['policy']['authorityDigest']==review['authorityDigest'],ERROR)
+    boundary,policy,last_at=_closed_recovery_prefix(db,current,delivery['prior'])
+    for edge in delivery['edges']:
+        p=edge['proposal']
+        pub=[_row(db,pin,None,policy) for pin in edge['publication']]
+        _publication(pub,p,edge['task'],base=p['baseSha'])
+        end=(pub[-1][0],pub[-1][2][-1]['seq'])
+        sc.need(pub[0][1]['createdAt']>=last_at
+                and all(a[2][-1]['at']<=b[1]['createdAt'] for a,b in zip(pub,pub[1:]))
+                and pub[-1][2][-1]['at']<=edge['mergedAt'],ERROR)
+        _suffix(db,boundary,end,pub)
+        sync=_row(db,edge['sync'],('workspace','update_main_from_pr'),policy)
+        _sync(sync,number=p['number'],base=p['baseSha'],head=p['headSha'],
+              merge=edge['observation']['mergeSha'],merged_at=edge['mergedAt'])
+        boundary=(sync[0],sync[2][-1]['seq'])
+        _suffix(db,end,boundary,[sync])
+        last_at=sync[2][-1]['at']
+    sc.need(_tip(db)==boundary and _prefix(db,current,*boundary)==sc.digest(current)
+            ==delivery['deliveryWitnessDigest'],ERROR)
+    return bc.postmerge_delivery_projection(review,delivery)

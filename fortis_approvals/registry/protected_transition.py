@@ -37,7 +37,10 @@ def _reviewed_workflows(ci, proposal, validator_revision):
             and ci['validatorRevision']==validator_revision, 'SOURCE_TRANSITION_CI_CHANGED')
     for key in ('policyDigest','rulesDigest','compositionDigest','validatedImpactDigest'):
         sc.hex_id(ci[key],64)
-    runs, checks = ci['runs'], ci['checks']
+    return _workflow_check_pins(ci['runs'],ci['checks'],proposal)
+
+
+def _workflow_check_pins(runs,checks,proposal):
     sc.need(type(runs) is list and 2<=len(runs)<=4 and type(checks) is list and 3<=len(checks)<=80
             and all(type(row) is dict for row in (*runs,*checks)), 'SOURCE_TRANSITION_CI_INCOMPLETE')
     check_ids = {(row.get('name'),row.get('checkRunId'),row.get('runId'),
@@ -194,15 +197,16 @@ def _retained_source_evidence(root, name, request):
     return evidence
 
 
+def _workflow_pins(proof):
+    return sorted((run['workflowId'],run['workflowPath'],run['workflowSha256'],
+                   sorted(job['name'] for job in run['jobs'])) for run in proof['runs'])
+
+
 def _same_delivery_ci(ci, previous_ci, proposal, validator_revision, *, error):
     workflows = _reviewed_workflows(ci,proposal,validator_revision)
 
-    def workflow_pins(proof):
-        return sorted((run['workflowId'],run['workflowPath'],run['workflowSha256'],
-                       sorted(job['name'] for job in run['jobs'])) for run in proof['runs'])
-
     sc.need(all(ci[k]==previous_ci[k] for k in ('policyDigest','rulesDigest','compositionDigest'))
-            and workflow_pins(ci)==workflow_pins(previous_ci)
+            and _workflow_pins(ci)==_workflow_pins(previous_ci)
             and all(check.get('appId')==15368 and check.get('appSlug')=='github-actions'
                     for check in ci['checks']),error)
     return workflows
@@ -269,13 +273,15 @@ def reviewed_delivery_repair(root, config, *, expected_evidence_sha256, expected
 
 def _bootstrap_rows(rows):
     kinds=tuple(row[0]['kind'] for row in rows[3:])
+    if len(rows)>3 and type(rows[3][0]['transition']) is dict and rows[3][0]['transition'].get('schemaVersion')==5:
+        return kinds==sources.postmerge_kinds(rows[3][0]['transition']['terminalRevision'])
     return kinds in ((),(sources.BOOTSTRAP_MIGRATION,),sources.RECOVERY_KINDS,sources.CONTINUATION_KINDS,sources.REBIND_KINDS)
 
 
 def bootstrap_prefix(view, store):
     """The exact pre-product prefix, also checked on a readback of its one append."""
     rows = sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(view['sourceRevision'] in (3,4,5,6,7) and view['snapshotRevision']==view['sourceRevision']
+    sc.need(3<=view['sourceRevision']<=sources.MAX_SOURCE_EVENTS and view['snapshotRevision']==view['sourceRevision']
             and not view['operations'] and not view['sourceTransitionPending']
             and len(rows)==view['sourceRevision'] and all(row[2]==0 for row in rows)
             and all(state['activeAttempt'] is None and state['installed'] is None
@@ -290,7 +296,7 @@ def bootstrap_source_prefix(view,store):
     # This never relaxes bootstrap_prefix's pre-product accounting guard.
     prior=sources.bootstrap_predecessor(view['sourceOperations'])
     rows=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(len(rows) in (3,4,5,6,7) and all(row[2]==0 for row in rows)
+    sc.need(3<=len(rows)<=sources.MAX_SOURCE_EVENTS and all(row[2]==0 for row in rows)
             and _bootstrap_rows(rows),
             'SOURCE_BOOTSTRAP_STATE_CHANGED')
     return {'instanceId':store.instance_id,'scopeDigest':sc.digest(store.scope),
@@ -311,7 +317,10 @@ def _pinned_bootstrap_material(root,name,pin):
 def read_bootstrap_review(root, expected_review_sha256):
     review=_pinned_bootstrap_material(root,'bootstrap-review.json',expected_review_sha256)
     version=review.get('schemaVersion')
-    sc.need(type(version) is int and version in (1,2,3,4),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+    sc.need(type(version) is int and version in (1,2,3,4,5),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+    if version==5:
+        from ..integrations.registry_contracts import bootstrap_continuation as bc
+        return bc.postmerge_prepare_contract(review)
     if version in (3,4):
         from ..integrations.registry_contracts import bootstrap_continuation as bc
         return (bc.review_contract if version==3 else bc.rebind_review_contract)(review)
@@ -479,7 +488,7 @@ def reviewed_bootstrap_migration(root, config, *, expected_review_sha256,
                       'reviewDigest':expected_review_sha256}},store)
 
 
-def _recovery_ci_association(ci,association,proposal):
+def _recovery_ci_association(ci,association,proposal,*,allow_missing=False):
     sc.need(type(association) is list and len(association)==len(ci['runs']),
             'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
     expected={row['runId']:row for row in ci['runs']}
@@ -491,7 +500,8 @@ def _recovery_ci_association(ci,association,proposal):
                 and row['workflowId']==want['workflowId'] and row['workflowPath']==want['workflowPath']
                 and row['event']=='pull_request' and row['headSha']==proposal['headSha']
                 and row['repository']==row['headRepository']==proposal['repository']
-                and row['pullRequests']==[{k:proposal[k] for k in ('number','headSha','baseSha')}]
+                and (row['pullRequests']==[{k:proposal[k] for k in ('number','headSha','baseSha')}]
+                     or (allow_missing and row['pullRequests']==[]))
                 and row['status']=='completed' and row['conclusion']=='success',
                 'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
     sc.need(not expected,'SOURCE_BOOTSTRAP_RECOVERY_CI_ASSOCIATION')
@@ -726,6 +736,250 @@ def reviewed_bootstrap_rebind(root,config,*,review,evidence,expected_review_sha2
     edges.append(_continuation_edge(config,review293,evidence293,bc.MERGE_293,original,third))
     edges.append(_continuation_edge(config,review,evidence,expected_source_sha,original,third))
     return _verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
+
+
+def _provider_epoch(value):
+    from datetime import datetime
+    sc.need(type(value) is str and value.endswith('Z'),'SOURCE_BOOTSTRAP_PROVIDER_TIME')
+    try:
+        dt=datetime.fromisoformat(value[:-1]+'+00:00')
+        sc.need(dt.microsecond==0,'SOURCE_BOOTSTRAP_PROVIDER_TIME')
+        at=int(dt.timestamp())
+    except (ValueError,OverflowError,OSError):
+        raise Denied('SOURCE_BOOTSTRAP_PROVIDER_TIME') from None
+    sc.need(at>0,'SOURCE_BOOTSTRAP_PROVIDER_TIME')
+    return at
+
+
+def _postmerge_owner_observation(edge,record):
+    """Bound original owner-side provider bytes, never Git commit time."""
+    import base64
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    encoded=record['ownerMergeBase64']
+    sc.need(type(encoded) is str and 0<len(encoded)<=87384,bc.POSTMERGE_ERROR)
+    try:
+        raw=base64.b64decode(encoded,validate=True)
+    except ValueError:
+        raise Denied(bc.POSTMERGE_ERROR) from None
+    sc.need(0<len(raw)<=65536,bc.POSTMERGE_ERROR)
+    pr=sc.loads_strict(raw)
+    p=edge['proposal'];o=edge['observation']
+    body=record['body']
+    sc.need(type(body) is str and 0<len(body.encode())<=20000
+            and hashlib.sha256(body.encode()).hexdigest()==p['bodyDigest']
+            and type(pr['number']) is int and pr['number']==p['number']
+            and pr['state']=='closed' and pr['merged'] is True and pr['draft'] is False
+            and pr['merge_commit_sha']==o['mergeSha']
+            and pr['head']['sha']==p['headSha'] and pr['base']['sha']==p['baseSha']
+            and pr['head']['ref']=='task/'+edge['task'] and pr['base']['ref']=='main'
+            and pr['head']['repo']['full_name']==pr['base']['repo']['full_name']==p['repository']
+            and pr['merged_by']['login']==p['repository'].split('/')[0]
+            and pr['body']==body and _provider_epoch(pr['merged_at'])==edge['mergedAt'],
+            bc.POSTMERGE_ERROR)
+
+
+def _postmerge_workflows(ci,edge,original_ci):
+    """Verify exact-head facts; expected policy pins are NOT historical rules.
+
+    The native observation producer separately checks latest attempts and
+    stable provider inventory. The protected material binds its exact rows.
+    """
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    p=edge['proposal']
+    sc.fields(ci,('kind','repository','number','baseSha','headSha','expectedPolicyPins',
+                  'runs','checks','historicalRules','bodyAtMerge','historicalAssociation',
+                  'preMergeReview','validatedImpactDigest'))
+    sc.need(ci['kind']=='POSTMERGE_EXACT_HEAD_FACTS' and sc.digest(ci)==p['ciDigest']
+            and all(ci[k]==p[k] for k in ('repository','number','baseSha','headSha'))
+            and ci['expectedPolicyPins']=={k:original_ci[k] for k in
+                ('policyDigest','rulesDigest','compositionDigest','validatorRevision')}
+            and ci['historicalRules']==ci['bodyAtMerge']=='UNKNOWN'
+            and ci['preMergeReview']=='NOT_PERFORMED',bc.POSTMERGE_ERROR)
+    sc.hex_id(ci['validatedImpactDigest'],64)
+    workflows=_workflow_check_pins(ci['runs'],ci['checks'],p)
+    sc.need(_workflow_pins(ci)==_workflow_pins(original_ci),bc.POSTMERGE_ERROR)
+    assoc=[r['association'] for r in ci['runs']]
+    _recovery_ci_association(ci,assoc,p,allow_missing=True)
+    sc.need(ci['historicalAssociation']==('UNKNOWN' if any(not a['pullRequests'] for a in assoc)
+                    else 'OBSERVED_AFTER_MERGE'),bc.POSTMERGE_ERROR)
+    run_ids=set();workflow_ids=set();job_ids=set()
+    for r in ci['runs']:
+        sc.fields(r,('runId','attempt','workflowId','workflowPath','workflowSha256',
+                     'runNumber','jobs','association'))
+        sc.need(all(type(r[k]) is int and r[k]>0 for k in ('runId','attempt','workflowId','runNumber'))
+                and r['runId'] not in run_ids and r['workflowId'] not in workflow_ids,bc.POSTMERGE_ERROR)
+        run_ids.add(r['runId']);workflow_ids.add(r['workflowId'])
+        for j in r['jobs']:
+            sc.fields(j,('id','name','status','conclusion'))
+            sc.need(type(j['id']) is int and j['id']>0 and j['id'] not in job_ids,bc.POSTMERGE_ERROR)
+            job_ids.add(j['id'])
+    checks=set()
+    for c in ci['checks']:
+        sc.fields(c,('name','headSha','checkRunId','appId','appSlug','runId','attempt','workflowId',
+                     'startedAt','completedAt','conclusion'))
+        sc.need(all(type(c[k]) is int and c[k]>0 for k in ('checkRunId','runId','attempt','workflowId','appId'))
+                and c['appId']==15368 and c['appSlug']=='github-actions'
+                and c['checkRunId'] not in checks
+                and _provider_epoch(c['startedAt'])<=_provider_epoch(c['completedAt'])<=edge['mergedAt'],
+                bc.POSTMERGE_ERROR)
+        checks.add(c['checkRunId'])
+    sc.need(checks==job_ids,bc.POSTMERGE_ERROR)
+    return workflows
+
+
+def postmerge_material(prepare,evidence):
+    """Authenticate original historical bytes and bound factual material.
+
+    The new Prepare proof is a distinct postmerge decision. The evidence
+    digest is in that decision's content (no digest/approval cycle).
+    """
+    import base64
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    bc.postmerge_prepare_contract(prepare)
+    sc.fields(evidence,('bundleSha256','priorEvidence','priorOwnerProof','authorityProvenance',
+                        'delivery','edgeEvidence'))
+    sc.need(sc.digest(evidence)==prepare['evidenceDigest'],bc.POSTMERGE_ERROR)
+    sc.hex_id(evidence['bundleSha256'],64)
+    delivery=bc.postmerge_delivery_contract(prepare,evidence['delivery'])
+    review293=delivery['prior']['review'];previous=evidence['priorEvidence']
+    encoded=evidence['priorOwnerProof']
+    sc.need(type(encoded) is str and len(encoded)<=5500,bc.POSTMERGE_ERROR)
+    try:
+        raw=base64.b64decode(encoded,validate=True)
+    except ValueError:
+        raise Denied(bc.POSTMERGE_ERROR) from None
+    sc.need(sc.digest(previous)==bc.EVIDENCE_293 and hashlib.sha256(raw).hexdigest()==bc.PROOF_293
+            and sc.digest(evidence['authorityProvenance'])==bc.AUTHORITY_PROVENANCE
+            and previous['delivery']==delivery['prior']['delivery']
+            and previous['mergedAt']==bc.MERGED_293_AT,bc.POSTMERGE_ERROR)
+    old,prior=continuation_material(review293,previous)
+    proof=verify_bootstrap_owner_review(review293,raw,merged_at=previous['mergedAt'])
+    sc.need(proof['reviewedAt']==bc.REVIEWED_293_AT,bc.POSTMERGE_ERROR)
+    records=evidence['edgeEvidence']
+    sc.need(type(records) is list and len(records)==len(delivery['edges']),bc.POSTMERGE_ERROR)
+    for edge,record in zip(delivery['edges'],records):
+        sc.fields(record,('ci','body','ownerMergeBase64'))
+        _postmerge_owner_observation(edge,record)
+    return old,prior,review293,previous
+
+
+def assemble_postmerge_prepare(basis,*,prior,prior_evidence,prior_owner_proof,authority_provenance,
+                               owner_merges,prefix,authority_digest,authority_witness_digest):
+    """Pure owner material producer; original provider bytes, no authorization.
+
+    The caller must independently verify current Core history before the
+    existing protected Prepare confirmation. Only that confirmation can
+    produce an ACL-protected owner proof.
+    """
+    import base64
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    sc.fields(basis,('schemaVersion','sourceSha','bundleSha256','edges'))
+    rows=basis['edges']
+    sc.need(type(basis['schemaVersion']) is int and basis['schemaVersion']==1
+            and type(rows) is list and 1<=len(rows)<=bc.POSTMERGE_MAX_SUFFIX
+            and type(owner_merges) is list and len(owner_merges)==len(rows),bc.POSTMERGE_ERROR)
+    edges=[];records=[]
+    for row,raw in zip(rows,owner_merges):
+        sc.fields(row,('proposal','observation','task','publication','sync','ci','body'))
+        sc.need(type(raw) is bytes and 0<len(raw)<=65536,bc.POSTMERGE_ERROR)
+        owner=sc.loads_strict(raw)
+        edge={k:row[k] for k in ('proposal','observation','task','publication','sync')}
+        edge['mergedAt']=_provider_epoch(owner['merged_at'])
+        edges.append(edge)
+        records.append(dict(ci=row['ci'],body=row['body'],ownerMergeBase64=base64.b64encode(raw).decode()))
+    sc.need(type(prior_owner_proof) is bytes and 0<len(prior_owner_proof)<=4096,bc.POSTMERGE_ERROR)
+    delivery=dict(schemaVersion=3,prior=prior,edges=edges,deliveryWitnessDigest=authority_witness_digest)
+    evidence=dict(bundleSha256=basis['bundleSha256'],priorEvidence=prior_evidence,
+        priorOwnerProof=base64.b64encode(prior_owner_proof).decode(),authorityProvenance=authority_provenance,
+        delivery=delivery,edgeEvidence=records)
+    content=postmerge_prepare_content(evidence,prefix=prefix,authority_digest=authority_digest,
+                                      authority_witness_digest=authority_witness_digest)
+    sc.need(content['sourceSha']==basis['sourceSha'],bc.POSTMERGE_ERROR)
+    return {'content':content,'evidence':evidence}
+
+
+def postmerge_prepare_content(evidence,*,prefix,authority_digest,authority_witness_digest):
+    """Derive exact unsigned material for the existing owner Prepare prompt.
+
+    No owner decision is created here. The temporary zero proof pin is only
+    a shape check; it is never returned, stored or accepted as a proof.
+    """
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    delivery=evidence['delivery']
+    old=bc.closed_293_contract(delivery['prior'])['review']
+    edges=delivery['edges']
+    sc.need(type(edges) is list and 1<=len(edges)<=bc.POSTMERGE_MAX_SUFFIX,bc.POSTMERGE_ERROR)
+    content={k:old[k] for k in ('primaryRecordDigest','gatewayBackupDigest','registryBackupDigest')}
+    content.update(schemaVersion=bc.POSTMERGE_VERSION,prefix=prefix,authorityDigest=authority_digest,
+        authorityWitnessDigest=authority_witness_digest,deliveryDigest=sc.digest(delivery),
+        evidenceDigest=sc.digest(evidence),sourceSha=edges[-1]['observation']['mergeSha'],
+        terminalRevision=6+len(edges))
+    _,_,_,previous=postmerge_material({**content,'ownerPrepareProofDigest':'0'*64},evidence)
+    for edge,record in zip(edges,evidence['edgeEvidence']):
+        _postmerge_workflows(record['ci'],edge,previous['ci'])
+    sc.need(len(sc.canonical(evidence).encode())<=262144 and len(sc.canonical(content).encode())<=262144,
+            bc.POSTMERGE_ERROR)
+    return content
+
+
+def verify_bootstrap_postmerge_prepare(prepare,evidence,raw):
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    postmerge_material(prepare,evidence)
+    sc.need(type(raw) is bytes and 0<len(raw)<=4096
+            and hashlib.sha256(raw).hexdigest()==prepare['ownerPrepareProofDigest'],bc.POSTMERGE_ERROR)
+    proof=sc.loads_strict(raw)
+    sc.fields(proof,('schema','decision','prepareContentDigest','confirmedAt'))
+    sc.need(proof['schema']==bc.POSTMERGE_SCHEMA and proof['decision']==bc.POSTMERGE_DECISION
+            and proof['prepareContentDigest']==sc.digest({k:v for k,v in prepare.items()
+                                                        if k!='ownerPrepareProofDigest'})
+            and type(proof['confirmedAt']) is int
+            and evidence['delivery']['edges'][-1]['mergedAt']<=proof['confirmedAt']<=sc.MAX_REVISION,
+            bc.POSTMERGE_ERROR)
+    return proof
+
+
+def postmerge_journal_edges(prepare,evidence):
+    """Exact persisted identity, including distinct per-edge evidence pins."""
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    old,prior,review293,previous=postmerge_material(prepare,evidence)
+    result=[
+        {'proposal':old['external']['proposal'],'observation':prior['external']['observation'],
+         'evidenceDigest':bc.EVIDENCE_292},
+        {'proposal':old['proposal'],'observation':prior['observation'],'evidenceDigest':bc.EVIDENCE_292},
+        {'proposal':review293['proposal'],'observation':previous['observation'],'evidenceDigest':bc.EVIDENCE_293}]
+    for edge,record in zip(evidence['delivery']['edges'],evidence['edgeEvidence']):
+        result.append({'proposal':edge['proposal'],'observation':edge['observation'],
+                       'evidenceDigest':sc.digest({'edge':edge,'evidence':record})})
+    return result
+
+
+def reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_sha256,
+                                  expected_evidence_sha256,expected_source_sha,view,store):
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
+            and review['prefix']==bootstrap_prefix(view,store)
+            and review['sourceSha']==expected_source_sha,bc.POSTMERGE_ERROR)
+    old,prior,review293,previous=postmerge_material(review,evidence)
+    edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
+        expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
+        expected_source_sha=bc.MERGE_292,view=view,store=store,
+        authority_provenance=evidence['authorityProvenance'])
+    edges.append(_continuation_edge(config,review293,previous,bc.MERGE_293,original,third))
+    for edge,record in zip(evidence['delivery']['edges'],evidence['edgeEvidence']):
+        p=edge['proposal'];o=edge['observation']
+        sc.need(p['catalogSha256']==third['proposal']['catalogSha256']
+                and p['profileDigest']==third['proposal']['profileDigest']==config['semantic']['successorProfileDigest'],
+                bc.POSTMERGE_ERROR)
+        workflows=_postmerge_workflows(record['ci'],edge,original['ci'])
+        edges.append((p,o,record,workflows))
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    sc.need(all(any(r['subject']==subject and 'image-rebuild' in r['actions']
+                    for r in edges[-1][0]['targets']) for subject in paired_subjects(config['scope']['repository']).values()),
+            'SOURCE_BOOTSTRAP_RECOVERY_PAIR_IMPACT_REQUIRED')
+    verified=_verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
+    expected=postmerge_journal_edges(review,evidence)
+    sc.need(verified==[{k:r[k] for k in ('proposal','observation')} for r in expected],bc.POSTMERGE_ERROR)
+    return expected
 
 
 def staged_domain(journal, root, pins):

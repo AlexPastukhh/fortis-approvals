@@ -1322,6 +1322,12 @@ function Initialize-SuccessorBootstrapInterlock {
 }
 
 
+function Bootstrap-OwnerProofDigest {
+    param($Witness)
+    $Version=$Witness.PSObject.Properties['reviewSchemaVersion']
+    if($Version -and $Version.Value -eq 5){return $Witness.ownerPrepareProofDigest}
+    return $Witness.ownerReviewProofDigest
+}
 function Read-BootstrapOwnerReviewProof {
     param([string]$Path,$Pair)
     # This is the separately retained owner review of the exact proposal
@@ -1332,6 +1338,19 @@ function Read-BootstrapOwnerReviewProof {
     $Witness=$Pair.checked.registry.review
     $Proof=Read-Private $Path
     $Recovery=$Witness.PSObject.Properties['reviewSchemaVersion']
+    if($Recovery -and $Recovery.Value -eq 5){
+        if($Proof.schema -cne 'fortis-registry-bootstrap-postmerge-prepare-v1' -or
+           $Proof.decision -cne 'ACCOUNT_ACCEPTED_BOOTSTRAP_HISTORY' -or
+           $Proof.prepareContentDigest -cnotmatch '^[0-9a-f]{64}$' -or
+           $Proof.prepareContentDigest -cne $Witness.prepareContentDigest -or
+           ($Proof.confirmedAt -isnot [long] -and $Proof.confirmedAt -isnot [int]) -or
+           $Witness.lastMergedAt -le 0 -or $Proof.confirmedAt -lt $Witness.lastMergedAt -or
+           @($Proof.PSObject.Properties).Count -ne 4 -or
+           (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Witness.ownerPrepareProofDigest){
+            throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'
+        }
+        return $Proof
+    }
     $Schema='fortis-registry-bootstrap-review-v1';$Decision='APPROVE_BOOTSTRAP_MERGE'
     if($Recovery -and $Recovery.Value -eq 4){
         if($Witness.previousMergedAt -ne 1795976396 -or $Proof.reviewedAt -ne $Witness.reviewedAt -or
@@ -1374,7 +1393,7 @@ function New-BootstrapOwnerGo {
     # The independent pre-merge review reference is explicitly acknowledged,
     # not manufactured by the controller from the post-merge observation.
     $Proof=Read-BootstrapOwnerReviewProof $ReviewProofPath $Pair
-    $ReviewProof=$Pair.checked.registry.review.ownerReviewProofDigest
+    $ReviewProof=Bootstrap-OwnerProofDigest $Pair.checked.registry.review
     if($ReviewProof -cnotmatch '^[0-9a-f]{64}$' -or $Pair.compatibilityDigest -cnotmatch '^[0-9a-f]{64}$'){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'
     }
@@ -1383,7 +1402,7 @@ function New-BootstrapOwnerGo {
     Write-Host ('FORTIS_BOOTSTRAP_EVIDENCE_SHA256='+$Pair.evidenceSha256)
     Write-Host ('FORTIS_BOOTSTRAP_COMPATIBILITY_SHA256='+$Pair.compatibilityDigest)
     $Confirm='APPLY BOOTSTRAP '+$CheckHash.ToLowerInvariant()
-    if((Read-Host ('Confirm the independently reviewed merge and exact frozen-pair Check; type '+$Confirm)) -cne $Confirm){
+    if((Read-Host ('Confirm the exact accepted source history and frozen-pair Check; type '+$Confirm)) -cne $Confirm){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_GO_REQUIRED'
     }
     if((Get-FileHash -LiteralPath $CheckPath -Algorithm SHA256).Hash -ine $CheckHash -or
@@ -1440,7 +1459,7 @@ function Read-BootstrapFrozenIntent {
        $Go.checkDigest -cne $CheckHash.ToLowerInvariant() -or $Go.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
        $Go.compatibilityDigest -cne $Pair.compatibilityDigest -or $Go.reviewDigest -cne $Pair.reviewSha256 -or
        $Go.evidenceDigest -cne $Pair.evidenceSha256 -or
-       $Go.reviewProofDigest -cne $Pair.checked.registry.review.ownerReviewProofDigest -or
+       $Go.reviewProofDigest -cne (Bootstrap-OwnerProofDigest $Pair.checked.registry.review) -or
        $Go.targetGeneration -cnotmatch '^[0-9a-f]{64}$' -or
        $Go.targetGeneration -ceq $Pair.checked.registry.binding.generation -or
        $Go.attemptId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
@@ -1452,7 +1471,8 @@ function Read-BootstrapFrozenIntent {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_GO_CHANGED'
     }
     $Proof=Read-BootstrapOwnerReviewProof $Attempt.bootstrapReviewProofRecord $Pair
-    if($Proof.reviewedAt -gt $Go.recordedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
+    $ProofTime=if($Proof.schema -ceq 'fortis-registry-bootstrap-postmerge-prepare-v1'){$Proof.confirmedAt}else{$Proof.reviewedAt}
+    if($ProofTime -gt $Go.recordedAt){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_REVIEW_CHANGED'}
     return @{attempt=$Attempt;check=$Check;pair=$Pair;go=$Go}
 }
 function Read-OrdinaryFrozenIntent {
@@ -3571,11 +3591,11 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
         [IO.File]::WriteAllBytes($DeliveryPath,$Bytes)
         foreach($Recheck in @($false,$true)){
             foreach($Schema in @('fortis-registry-bootstrap-review-v1','fortis-registry-bootstrap-recovery-v2',
-                'fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
+                'fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')){
                 $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null
                 try{$null=Read-BootstrapCompatibility $Source -Recheck:$Recheck;throw 'DISPATCH_FIXTURE_NO_CONSUMER'}
                 catch{if($_.Exception.Message -cne 'DISPATCH_FIXTURE_CONSUMER'){throw}}
-                $NeedsProof=$Schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')
+                $NeedsProof=$Schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')
                 $Expected=if($NeedsProof){[Convert]::ToBase64String($Bytes)}else{''}
                 if($Fixture.calls -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
                     throw 'DISPATCH_FIXTURE_PROOF_CHANGED'
@@ -3584,7 +3604,7 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
         }
         foreach($Length in @(0,262145)){
             [IO.File]::WriteAllBytes($DeliveryPath,(New-Object byte[] $Length))
-            foreach($Schema in @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
+            foreach($Schema in @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')){
                 $Fixture.schema=$Schema;$Fixture.calls=0
                 try{$null=Read-BootstrapCompatibility $Source;throw 'DISPATCH_FIXTURE_SIZE_ACCEPTED'}
                 catch{if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'){throw}}
@@ -5251,7 +5271,7 @@ function Read-BootstrapCompatibility {
     Assert-ReleaseVolumeHolders @('fortis-registry-bootstrap-backup-'+$Id) @() 'RELEASE_SUCCESSOR_BOOTSTRAP_BACKUP_HOLDER_CHANGED'
     $Proof=Read-Private $BootstrapReviewProofRecord
     $DeliveryProofBase64=''
-    if($Proof.schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4')){
+    if($Proof.schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')){
         $DeliveryPath=Join-Path (Split-Path $BootstrapReviewProofRecord -Parent) 'bootstrap-delivery.json'
         $null=Read-Private $DeliveryPath
         $Bytes=[IO.File]::ReadAllBytes($DeliveryPath)
@@ -5294,7 +5314,14 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
     $Review=$Result.checked.registry.review
     $Recovery=$Review.PSObject.Properties['reviewSchemaVersion']
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
-    if($Recovery -and $Recovery.Value -eq 4){
+    if($Recovery -and $Recovery.Value -eq 5){
+        $ExpectedRevision=$Review.terminalRevision;$ExpectedKind='BOOTSTRAP_POSTMERGE'
+        if(($ExpectedRevision -isnot [long] -and $ExpectedRevision -isnot [int]) -or
+           $ExpectedRevision -lt 7 -or $ExpectedRevision -gt 64 -or
+           $Result.checked.registry.checkpoint.sourceRevision -ne $ExpectedRevision){
+            throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'
+        }
+    } elseif($Recovery -and $Recovery.Value -eq 4){
         $ExpectedRevision=7;$ExpectedKind='BOOTSTRAP_AUTHORITY_REBIND'
     } elseif($Recovery -and $Recovery.Value -eq 3){
         $ExpectedRevision=6;$ExpectedKind='BOOTSTRAP_DELIVERY_CORRECTION'

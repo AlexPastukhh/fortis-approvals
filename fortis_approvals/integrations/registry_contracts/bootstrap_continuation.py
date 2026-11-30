@@ -194,3 +194,70 @@ def rebind_delivery_projection(review,delivery):
     return {'deliveryWitnessDigest':delivery['deliveryWitnessDigest'],
             'deliveryProofDigest':sc.digest({'review':review,'delivery':delivery}),
             'deliverySourceSha':delivery['mergeSha']}
+
+
+# The existing transport slots called review/evidence carry a distinct
+# postmerge Prepare decision for this route, never a reconstructed Review.
+POSTMERGE_VERSION=5
+POSTMERGE_SCHEMA='fortis-registry-bootstrap-postmerge-prepare-v1'
+POSTMERGE_DECISION='ACCOUNT_ACCEPTED_BOOTSTRAP_HISTORY'
+POSTMERGE_ERROR='SOURCE_BOOTSTRAP_POSTMERGE_CHANGED'
+POSTMERGE_MAX_SUFFIX=58  # six historical source events, existing 64-event journal bound
+
+
+def postmerge_prepare_contract(prepare):
+    sc.fields(prepare,('schemaVersion','prefix','authorityDigest','authorityWitnessDigest',
+        'primaryRecordDigest','gatewayBackupDigest','registryBackupDigest',
+        'ownerPrepareProofDigest','deliveryDigest','evidenceDigest','sourceSha','terminalRevision'))
+    sc.need(type(prepare['schemaVersion']) is int and prepare['schemaVersion']==POSTMERGE_VERSION
+            and prepare['authorityDigest']==CURRENT_AUTHORITY
+            and type(prepare['terminalRevision']) is int
+            and 7<=prepare['terminalRevision']<=6+POSTMERGE_MAX_SUFFIX,POSTMERGE_ERROR)
+    for k in ('authorityWitnessDigest','primaryRecordDigest','gatewayBackupDigest',
+              'registryBackupDigest','ownerPrepareProofDigest','deliveryDigest','evidenceDigest'):
+        sc.hex_id(prepare[k],64)
+    sc.hex_id(prepare['sourceSha'],40)
+    return prepare
+
+
+def postmerge_delivery_contract(prepare,delivery):
+    postmerge_prepare_contract(prepare)
+    sc.fields(delivery,('schemaVersion','prior','edges','deliveryWitnessDigest'))
+    old=closed_293_contract(delivery['prior'])['review']
+    edges=delivery['edges']
+    sc.need(type(delivery['schemaVersion']) is int and delivery['schemaVersion']==3
+            and type(edges) is list and 1<=len(edges)<=POSTMERGE_MAX_SUFFIX
+            and prepare['terminalRevision']==6+len(edges)
+            and sc.digest(delivery)==prepare['deliveryDigest']
+            and delivery['deliveryWitnessDigest']==prepare['authorityWitnessDigest']
+            and all(prepare[k]==old[k] for k in ('prefix','authorityDigest','primaryRecordDigest',
+                                               'gatewayBackupDigest','registryBackupDigest')),
+            POSTMERGE_ERROR)
+    base=MERGE_293;previous_at=MERGED_293_AT
+    ids={ORIGINAL_SYNC_ID,*[p['requestId'] for p in (*delivery['prior']['delivery']['publication'],
+                                                        delivery['prior']['delivery']['sync'])]}
+    numbers={291,292,293}; merges={MERGE_292,MERGE_293}
+    for revision,edge in enumerate(edges,6):
+        sc.fields(edge,('proposal','observation','mergedAt','task','publication','sync'))
+        p=lc.proposal(edge['proposal']);o=lc.observation(edge['observation'],p)
+        sc.need(p['baseSha']==base and p['expectedSourceRevision']==revision
+                and p['number']>293 and p['number'] not in numbers and o['mergeSha'] not in merges
+                and all(p[k]==old['proposal'][k] for k in ('repository','catalogSha256','profileDigest'))
+                and type(edge['mergedAt']) is int and previous_at<edge['mergedAt']<=sc.MAX_REVISION
+                and publication_size(edge['publication']),POSTMERGE_ERROR)
+        sc.name(edge['task'])
+        for pin in (*edge['publication'],edge['sync']):
+            receipt_pin_contract(pin)
+            sc.need(pin['requestId'] not in ids,POSTMERGE_ERROR)
+            ids.add(pin['requestId'])
+        numbers.add(p['number']);merges.add(o['mergeSha'])
+        base=o['mergeSha'];previous_at=edge['mergedAt']
+    sc.need(base==prepare['sourceSha'],POSTMERGE_ERROR)
+    return delivery
+
+
+def postmerge_delivery_projection(prepare,delivery):
+    postmerge_delivery_contract(prepare,delivery)
+    return {'deliveryWitnessDigest':delivery['deliveryWitnessDigest'],
+            'deliveryProofDigest':sc.digest({'review':prepare,'delivery':delivery}),
+            'deliverySourceSha':prepare['sourceSha']}

@@ -211,7 +211,13 @@ class ImpactTests(unittest.TestCase):
     def test_four_edge_production_accounting(self):
         self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True)
 
-    def _prepared_transition_replays_real_bundle_and_commits_once(self, *, rebind=False):
+    def test_postmerge_production_accounting(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=1)
+
+    def test_postmerge_two_suffix_edges(self):
+        self._prepared_transition_replays_real_bundle_and_commits_once(rebind=True,postmerge=2)
+
+    def _prepared_transition_replays_real_bundle_and_commits_once(self, *, rebind=False,postmerge=0):
         from contextlib import ExitStack
         from unittest.mock import patch
         from fortis_approvals.registry import owner_functional_v1_bootstrap as boot
@@ -1165,6 +1171,104 @@ class ImpactTests(unittest.TestCase):
                     reopened=ReleaseEventJournal(state_path,instance_id=instance,scope=scope,
                         expected_legacy=witness,transition_digest=manifest_pin)
                     return protected.staged_domain(reopened,config_root,pins).snapshot()
+                if postmerge:
+                    from datetime import datetime,timezone
+                    def utc(at):
+                        return datetime.fromtimestamp(at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                    def factual(p,o,ci,task,at,body,pub,sync):
+                        c={k:deepcopy(ci[k]) for k in ('repository','number','baseSha','headSha','runs','checks','validatedImpactDigest')}
+                        c.update(kind='POSTMERGE_EXACT_HEAD_FACTS',historicalRules='UNKNOWN',
+                                 bodyAtMerge='UNKNOWN',historicalAssociation='UNKNOWN',preMergeReview='NOT_PERFORMED',
+                                 expectedPolicyPins={k:ci[k] for k in ('policyDigest','rulesDigest','compositionDigest','validatorRevision')})
+                        for r in c['runs']:
+                            r['runNumber']=1
+                            r['association']['pullRequests']=[]
+                        for check in c['checks']:
+                            check.update(startedAt=utc(at-2),completedAt=utc(at-1))
+                        p={**p,'ciDigest':sc.digest(c)}
+                        o={**o,'ciDigest':p['ciDigest']}
+                        repo=p['repository']
+                        pr=dict(number=p['number'],state='closed',merged=True,draft=False,
+                                merge_commit_sha=o['mergeSha'],head=dict(sha=p['headSha'],ref='task/'+task,repo=dict(full_name=repo)),
+                                base=dict(sha=p['baseSha'],ref='main',repo=dict(full_name=repo)),
+                                merged_by=dict(login=repo.split('/')[0]),body=body,merged_at=utc(at))
+                        return dict(proposal=p,observation=o,task=task,mergedAt=at,publication=pub,sync=sync),dict(ci=c,body=body,ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode())
+                    edge,record=factual(new_proposal,new_post,new_ci,task,merged,new_observed['body'],publication,sync)
+                    edges=[edge]; records=[record]; tip=new_merge
+                    if postmerge==2:
+                        (self.source/'src.py').write_text('raise RuntimeError("second postmerge fixture")\n')
+                        self.git.run(['add','src.py'],cwd=self.source)
+                        tree=self.git.text(['write-tree'],cwd=self.source)
+                        head=commit(tree,[tip],'second factual head')
+                        merge=commit(tree,[tip,head],'second factual merge')
+                        observed={**new_observed,'number':301,'baseSha':tip,'headSha':head,'treeSha':tree}
+                        impact=self.verifier.verify(observed)
+                        ci={**deepcopy(new_ci),'number':301,'baseSha':tip,'headSha':head,
+                            'validatedImpactDigest':sc.digest(impact)}
+                        for r in ci['runs']:
+                            r['runId']+=1000
+                            for j in r['jobs']:j['id']+=1000
+                        for c in ci['checks']:
+                            c['headSha']=head;c['checkRunId']+=1000;c['runId']+=1000
+                        p={**new_proposal,'number':301,'baseSha':tip,'headSha':head,'treeSha':tree,'expectedSourceRevision':7}
+                        for r,row in zip(ci['runs'],association(p,ci)):r['association']=row
+                        p['ciDigest']=sc.digest(ci)
+                        o={**new_post,'number':301,'headSha':head,'treeSha':tree,'mergeSha':merge,
+                           'mainSha':merge,'parents':[tip,head],'ciDigest':p['ciDigest']}
+                        task2='fixture-factual-next'; sid=uid()
+                        pub=append_recovery_publication(fx,p,task=task2,body=observed['body'])
+                        at2=fx.now+10;fx.now=at2+10
+                        sync2=h.receipt_pin(fx.sync(p['number'],tip,head,merge,sid))
+                        e,r=factual(p,o,ci,task2,at2,observed['body'],pub,sync2)
+                        edges.append(e);records.append(r);tip=merge
+                    delivery=dict(schemaVersion=3,prior=prior,edges=edges,deliveryWitnessDigest=fx.witness())
+                    evidence=dict(bundleSha256=repair_bundle(tip,'bootstrap'),priorEvidence=prior_evidence,
+                        priorOwnerProof=base64.b64encode(prior_proof).decode(),authorityProvenance=provenance,
+                        delivery=delivery,edgeEvidence=records)
+                    def material(e):
+                        d=e['delivery']
+                        content={k:prior_review[k] for k in ('prefix','authorityDigest','primaryRecordDigest','gatewayBackupDigest','registryBackupDigest')}
+                        content.update(schemaVersion=5,authorityWitnessDigest=d['deliveryWitnessDigest'],
+                            deliveryDigest=sc.digest(d),evidenceDigest=sc.digest(e),
+                            sourceSha=tip,terminalRevision=6+len(d['edges']))
+                        raw=sc.canonical(dict(schema=bc.POSTMERGE_SCHEMA,decision=bc.POSTMERGE_DECISION,
+                            prepareContentDigest=sc.digest(content),confirmedAt=fx.now+10)).encode()
+                        return {**content,'ownerPrepareProofDigest':sha(raw)},raw
+                    prepare,proof=material(evidence)
+                    basis=dict(schemaVersion=1,sourceSha=tip,bundleSha256=evidence['bundleSha256'],
+                        edges=[{**{k:v for k,v in e.items() if k!='mergedAt'},'ci':r['ci'],'body':r['body']}
+                               for e,r in zip(edges,records)])
+                    produced=protected.assemble_postmerge_prepare(basis,prior=prior,prior_evidence=prior_evidence,
+                        prior_owner_proof=prior_proof,authority_provenance=provenance,
+                        owner_merges=[base64.b64decode(r['ownerMergeBase64']) for r in records],
+                        prefix=prepare['prefix'],authority_digest=current,authority_witness_digest=fx.witness())
+                    self.assertEqual(produced['evidence'],evidence)
+                    self.assertEqual(produced['content'],{k:v for k,v in prepare.items() if k!='ownerPrepareProofDigest'})
+                    with fx.snapshot() as db:
+                        h.verify_postmerge_delivery_history(db,review=prepare,delivery=delivery)
+                    wrong=deepcopy(evidence)
+                    wrong['edgeEvidence'][-1]['ci']['checks'][0]['appId']=1
+                    wp=wrong['delivery']['edges'][-1]
+                    wp['proposal']['ciDigest']=wp['observation']['ciDigest']=sc.digest(wrong['edgeEvidence'][-1]['ci'])
+                    bad,badproof=material(wrong)
+                    with self.assertRaises(Denied):
+                        account(bad,wrong,source=tip,proof=badproof)
+                    self.assertEqual(independent_snapshot(),final_view)
+                    with patch.object(protected,'import_source_bundle',wraps=protected.import_source_bundle) as imported:
+                        result=account(prepare,evidence,source=tip,proof=proof)
+                        self.assertEqual(imported.call_count,1)
+                    persisted=independent_snapshot()
+                    self.assertEqual(persisted['sourceRevision'],6+postmerge)
+                    self.assertEqual(persisted['sourceCursor'],tip)
+                    self.assertEqual([r['sourceRevision'] for r in result['sourceRecoveryReceipts']],list(range(4,7+postmerge)))
+                    for original_receipt in (accepted,source_receipt,third):
+                        ident=original_receipt['operationId']
+                        self.assertEqual(persisted['sourceOperations'][ident],final_view['sourceOperations'][ident])
+                    self.assertFalse(persisted['operations'])
+                    self.assertFalse(result['hostAccepted']);self.assertFalse(result['admissionAllowed'])
+                    self.assertEqual(incumbent_path.read_bytes(),after_second)
+                    print('TEST_ONLY_POSTMERGE_PRODUCTION_ACCOUNTING_PASS',postmerge)
+                    return
                 self.assertEqual(final_view['sourceRevision'],3)
                 # No test mocks the authority or retained-evidence predicates.
                 with patch.object(bc,'HISTORICAL_AUTHORITY',current):

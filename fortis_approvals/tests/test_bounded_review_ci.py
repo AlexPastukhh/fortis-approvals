@@ -1,9 +1,9 @@
 """Synthetic typed READs; no provider credentials or effects."""
 from copy import deepcopy
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from fortis_approvals.core import Denied
-from fortis_approvals.integrations.github.repo_client.bounded_review_ci import observe_native_ci
+from fortis_approvals.integrations.github.repo_client.bounded_review_ci import observe_native_ci, observe_postmerge_ci, verify_postmerge_native_basis
 
 
 class BoundedReviewCITests(TestCase):
@@ -90,3 +90,78 @@ class BoundedReviewCITests(TestCase):
         self.c.list_workflow_runs.side_effect=self.page
         self.check_details[200]['appId']=42
         with self.assertRaises(Denied): self.read()
+
+    def test_closed_factual_ci_no_open_endpoint(self):
+        self.p['headBranch']='task/recovery'
+        self.c.get_pull_request.return_value={'pullRequest':dict(number=self.p['number'],state='closed',
+            merged=True,draft=False,head=dict(ref=self.p['headBranch'],sha=self.p['headSha']),
+            base=dict(ref='main',sha=self.p['baseSha']))}
+        self.details[100]['pullRequests']=[]
+        result=observe_postmerge_ci(self.c,self.p,self.policy,expected_main=self.p['baseSha'])
+        self.assertEqual(result['historicalAssociation'],'UNKNOWN')
+        self.assertEqual(result['preMergeReview'],'NOT_PERFORMED')
+        self.c.get_pr_release_impact_evidence.assert_not_called()
+        self.details[100]['pullRequests']=[dict(number=999,headSha=self.p['headSha'],baseSha=self.p['baseSha'])]
+        with self.assertRaises(Denied):
+            observe_postmerge_ci(self.c,self.p,self.policy,expected_main=self.p['baseSha'])
+
+    def test_prepare_native_basis_rechecks_receipts_ci_and_terminal(self):
+        import hashlib
+        import uuid
+        from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        self.p['number']=294
+        self.p['headBranch']='task/recovery'
+        body='TEST ONLY factual body'
+        self.p['bodyDigest']=hashlib.sha256(body.encode()).hexdigest()
+        for d in self.details.values():
+            d['pullRequests']=[]
+        tip='9'*40
+        self.c.get_pull_request.return_value={'pullRequest':dict(number=294,state='closed',
+            merged=True,draft=False,head=dict(ref=self.p['headBranch'],sha=self.p['headSha']),
+            base=dict(ref='main',sha=self.p['baseSha']))}
+        self.c.get_branch.return_value={'found':True,'branch':{'name':'main','protected':True,'sha':tip}}
+        ci=observe_postmerge_ci(self.c,self.p,self.policy,expected_main=tip)
+        ci['validatedImpactDigest']='1'*64
+        p={k:self.p[k] for k in ('repository','number','baseSha','headSha','bodyDigest')}
+        p.update(treeSha='3'*40,catalogSha256='4'*64,impactDigest='5'*64,pathsDigest='6'*64,
+                 profileDigest='7'*64,ciDigest=sc.digest(ci),expectedSourceRevision=6,
+                 classification='no-deployment',targets=[],dependencies=[],dependencyDigest=sc.digest([]))
+        o={k:p[k] for k in ('repository','number','headSha','treeSha','catalogSha256',
+                              'bodyDigest','impactDigest','pathsDigest','ciDigest')}
+        o.update(mergeSha=tip,mainSha=tip,parents=[p['baseSha'],p['headSha']])
+        details={}
+        def receipt(op,params):
+            ident=str(uuid.uuid4())
+            result={'requestId':ident}
+            row=dict(requestId=ident,state='EXECUTED',failure=None,actor='fixture',
+                     request=dict(service='workspace',operation=op,target='fortis-approvals',params=params),
+                     result=result)
+            details[ident]=dict(schemaVersion=1,eventOffset=0,eventsTruncated=False,eventTotal=0,
+                incidentClosure=None,request=row,events=[],receipt=dict(source='native-worker-job',result=result),
+                worker=dict(state='DONE',actor='fixture',error=None,hasClaim=True,result=result))
+            return bc.receipt_pin(details[ident])
+        pub=[receipt('inspect',{'fixture':i}) for i in range(6)]
+        sync=receipt('update_main_from_pr',dict(number=294,expectedHeadSha=p['baseSha'],
+                  expectedPrHeadSha=p['headSha'],expectedMergeSha=tip))
+        basis=dict(schemaVersion=1,sourceSha=tip,bundleSha256='8'*64,
+                   edges=[dict(proposal=p,observation=o,task='recovery',publication=pub,sync=sync,ci=ci,body=body)])
+        client=Mock();client.github=self.c
+        client.details.side_effect=lambda ident,**kwargs:deepcopy(details[ident])
+        with patch.object(bc,'MERGE_293',p['baseSha']):
+            self.assertEqual(verify_postmerge_native_basis(client,basis),
+                dict(result='BOOTSTRAP_POSTMERGE_NATIVE_READBACK',sourceSha=tip,basisDigest=sc.digest(basis)))
+            self.assertEqual(client.details.call_count,7)
+            client.command.assert_not_called()
+            self.c.get_pr_release_impact_evidence.assert_not_called()
+            for mutate in ('receipt','body','terminal','sync-params'):
+                bad=deepcopy(basis)
+                if mutate=='receipt':bad['edges'][0]['publication'][0]['receiptDigest']='0'*64
+                if mutate=='body':bad['edges'][0]['body']='changed'
+                if mutate=='terminal':bad['sourceSha']='0'*40
+                if mutate=='sync-params':
+                    ident=sync['requestId']
+                    details[ident]['request']['request']['params']['number']=295
+                    bad['edges'][0]['sync']=bc.receipt_pin(details[ident])
+                with self.assertRaises(Denied,msg=mutate):
+                    verify_postmerge_native_basis(client,bad)
