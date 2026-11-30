@@ -281,6 +281,8 @@ if($AccountBootstrap){
         throw 'REGISTRY_BOOTSTRAP_OWNER_REVIEW_SIZE_INVALID'
     }
     $ProofLine=[Convert]::ToBase64String($ProofBytes)
+    $ProofDocument=[Text.UTF8Encoding]::new($false,$true).GetString($ProofBytes)|ConvertFrom-Json
+    $PostmergePrepare=$ProofDocument.schema -ceq 'fortis-registry-bootstrap-postmerge-prepare-v1'
     # The source mounts are read-only even when the approved incumbent is
     # still running. This only prepares a candidate; the controller must
     # prove physical exclusion and the same prefix before cutover.
@@ -485,7 +487,29 @@ if($RepairDelivery){
 if($AccountBootstrap){
     $Recovery=$Receipt.PSObject.Properties['sourceRecoveryReceipts']
     $ExpectedRevision=4;$ExpectedKind='BOOTSTRAP_MIGRATION'
-    if($Recovery){
+    if($PostmergePrepare){
+        if(-not $Recovery){throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'}
+        $Rows=@($Recovery.Value)
+        $ExpectedRevision=3+$Rows.Count;$ExpectedKind='BOOTSTRAP_POSTMERGE'
+        if($Rows.Count -lt 4 -or $ExpectedRevision -gt 64 -or
+           $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
+           $Rows[0].sourceCursor -cne 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf' -or
+           $Rows[1].kind -cne 'BOOTSTRAP_RECOVERY_SUCCESSOR' -or
+           $Rows[1].sourceCursor -cne '7bbf86bc6e0517b85296aa9645940a9d33ed02c6' -or
+           $Rows[2].kind -cne 'BOOTSTRAP_DELIVERY_CORRECTION' -or
+           $Rows[2].sourceCursor -cne '1ce9f6bee1f3338d6e5e12de1a48d366c122b1c3' -or
+           @($Rows|ForEach-Object{$_.operationId}|Sort-Object -Unique).Count -ne $Rows.Count -or
+           (ConvertTo-Json -InputObject $Rows[-1] -Depth 20 -Compress) -cne (ConvertTo-Json -InputObject $Receipt.sourceMigrationReceipt -Depth 20 -Compress)){
+            throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
+        }
+        for($i=0;$i -lt $Rows.Count;$i++){
+            if($Rows[$i].sourceRevision -ne (4+$i) -or
+               $Rows[$i].deploymentAuthorized -isnot [bool] -or $Rows[$i].deploymentAuthorized -ne $false -or
+               ($i -ge 3 -and $Rows[$i].kind -cne 'BOOTSTRAP_POSTMERGE')){
+                throw 'REGISTRY_BOOTSTRAP_MIGRATION_RESULT_INVARIANT_FAILED_STOP'
+            }
+        }
+    } elseif($Recovery){
         $Rows=@($Recovery.Value)
         if($Rows.Count -notin @(2,3,4) -or $Rows[0].kind -cne 'BOOTSTRAP_EXTERNAL_291' -or
            $Rows[0].sourceRevision -ne 4 -or $Rows[0].sourceCursor -cne 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf' -or

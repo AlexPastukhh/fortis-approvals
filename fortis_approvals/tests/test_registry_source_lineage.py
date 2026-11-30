@@ -315,7 +315,11 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
         # and mounts exercise the real journal, paired lifecycle and reseal.
         self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True)
 
-    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False):
+    def test_postmerge_pair_and_subsequent_ordinary_lifecycle(self):
+        # Linked synthetic host fixture; real Core/journal/paired consumers.
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True,postmerge=True)
+
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -486,10 +490,39 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                     pt.rebind_material(review,evidence)
                     pt.verify_bootstrap_owner_review(review,sc.canonical(new_proof).encode(),merged_at=merged_at)
                     edges.append({k:req[k] for k in ('proposal','observation')})
+                if postmerge:
+                    from datetime import datetime,timezone
+                    p=req['proposal'];o=req['observation'];repo=p['repository']
+                    pr=dict(number=p['number'],state='closed',merged=True,draft=False,
+                            merge_commit_sha=o['mergeSha'],head=dict(sha=p['headSha'],ref='task/'+task,repo=dict(full_name=repo)),
+                            base=dict(sha=p['baseSha'],ref='main',repo=dict(full_name=repo)),
+                            merged_by=dict(login=repo.split('/')[0]),body=body,
+                            merged_at=datetime.fromtimestamp(merged_at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+                    edge=dict(proposal=p,observation=o,task=task,mergedAt=merged_at,publication=pub,sync=sync)
+                    delivery=dict(schemaVersion=3,prior=prior,edges=[edge],deliveryWitnessDigest=fx.witness())
+                    evidence=dict(bundleSha256=evidence['bundleSha256'],priorEvidence=prior_evidence,
+                        priorOwnerProof=base64.b64encode(prior_proof).decode(),authorityProvenance=provenance,
+                        delivery=delivery,edgeEvidence=[dict(ci={},body=body,ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode())])
+                    review={k:prior['review'][k] for k in ('prefix','authorityDigest','primaryRecordDigest','gatewayBackupDigest','registryBackupDigest')}
+                    review.update(schemaVersion=5,authorityWitnessDigest=fx.witness(),deliveryDigest=sc.digest(delivery),
+                                  evidenceDigest=sc.digest(evidence),sourceSha=merge,terminalRevision=7)
+                    new_proof=dict(schema=bc.POSTMERGE_SCHEMA,decision=bc.POSTMERGE_DECISION,
+                        prepareContentDigest=sc.digest(review),confirmedAt=fx.now+10)
+                    review['ownerPrepareProofDigest']=sc.digest(new_proof)
+                    with fx.snapshot() as db:
+                        delivery_projection=h.verify_postmerge_delivery_history(db,review=review,delivery=delivery)
+                    review_pin=write('bootstrap-review.json',sc.canonical(review).encode())
+                    evidence_pin=write('bootstrap-evidence.json',sc.canonical(evidence).encode())
+                    pt.verify_bootstrap_postmerge_prepare(review,evidence,sc.canonical(new_proof).encode())
+                    edges=pt.postmerge_journal_edges(review,evidence)
                 version=4 if rebind else 3
                 def account(rows=edges):
                     with self.store._db() as db:
-                        result=src.append_bootstrap_continuation(self.store,db,rows,{},review_digest=review_pin,
+                        if postmerge:
+                            result=src.append_bootstrap_postmerge(self.store,db,rows,{},prepare_digest=review_pin,
+                                                                  evidence_digest=evidence_pin)
+                        else:
+                            result=src.append_bootstrap_continuation(self.store,db,rows,{},review_digest=review_pin,
                                                                   evidence_digest=evidence_pin,version=version)
                         self.domain._project(db)
                         return result
@@ -498,7 +531,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 with self.assertRaises(Denied):account(invalid)
                 self.assertEqual(self.domain.snapshot(),before_account)
                 original_append=src._append
-                for fail_kind in (src.REBIND_KINDS if rebind else (src.BOOTSTRAP_DELIVERY_CORRECTION,)):
+                for fail_kind in (src.postmerge_kinds(7) if postmerge else src.REBIND_KINDS if rebind else (src.BOOTSTRAP_DELIVERY_CORRECTION,)):
                     def fail_edge(*args,**kw):
                         if args[2]['kind']==fail_kind:raise OSError('fixture abort')
                         return original_append(*args,**kw)
@@ -514,7 +547,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                     with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED'):
                         self.domain.register_source(saved[0])
                 self.assertEqual(self.component()['desired']['provenance'],
-                    'REVIEWED_BOOTSTRAP_AUTHORITY_REBIND' if rebind else 'REVIEWED_BOOTSTRAP_DELIVERY_CORRECTION')
+                    'OWNER_ACCOUNTED_POSTMERGE_BOOTSTRAP' if postmerge else 'REVIEWED_BOOTSTRAP_AUTHORITY_REBIND' if rebind else 'REVIEWED_BOOTSTRAP_DELIVERY_CORRECTION')
                 with self.store._db() as db:self.domain._project(db)
             elif exceptional:
                 edges=[{k:row[k] for k in ('proposal','observation')} for row in (external,req)]
@@ -575,15 +608,16 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             with patch.object(boot.os,'statvfs',return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
                 registry=boot.inspect_bootstrap_pair(**args)
             self.assertEqual(registry['sourceMigrationReceipt'],receipt)
-            self.assertEqual(registry['review']['reviewContentDigest'],
-                sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'}))
+            proof_key='ownerPrepareProofDigest' if postmerge else 'ownerReviewProofDigest'
+            self.assertEqual(registry['review']['prepareContentDigest' if postmerge else 'reviewContentDigest'],
+                sc.digest({k:v for k,v in review.items() if k!=proof_key}))
             gateway={'result':'BOOTSTRAP_GATEWAY_MATERIAL_ONLY','profileDigest':'4'*64,'sourceDigest':'5'*64,
                      'releaseNonce':uid(),'incumbentProfileDigest':'6'*64,
                      'companion':{'authorityWitnessDigest':'b'*64},'binding':registry['binding']}
             if continuation:
                 gateway=fx.gateway_check(registry['binding'],review,delivery)
                 self.assertEqual({k:gateway[k] for k in delivery_projection},delivery_projection)
-                wrong=copy.deepcopy(delivery);wrong['sync']['receiptDigest']='0'*64
+                wrong=copy.deepcopy(delivery);(wrong['edges'][-1] if postmerge else wrong)['sync']['receiptDigest']='0'*64
                 with self.assertRaises(Denied):fx.gateway_check(registry['binding'],review,wrong)
                 bad=copy.deepcopy(gateway);bad['deliveryProofDigest']='0'*64
                 with self.assertRaises(Denied):
@@ -592,7 +626,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             go={'schemaVersion':1,'attemptId':uid(),'checkDigest':'9'*64,
                 'compatibilityDigest':boot.bootstrap_compatibility_digest(checked),'sourceRecordDigest':'a'*64,
                 'reviewDigest':review_pin,'evidenceDigest':evidence_pin,
-                'reviewProofDigest':review['ownerReviewProofDigest'],'targetGeneration':'2'*64,'recordedAt':100}
+                'reviewProofDigest':review[proof_key],'targetGeneration':'2'*64,'recordedAt':100}
             frozen={'sha256':{'fixture':'b'*64},'summary':{}}
             def bind(owner_go=go,source_receipt=frozen):
                 return boot.bootstrap_pair_authorization(checked,owner_go,source_receipt,

@@ -466,9 +466,12 @@ def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest
     def verify_history(db):
         existing=target[0]._policy_history.verify_successor_storage(db,composition['successorDigest'])
         if delivery_proof is not None:
-            from .extensions.bootstrap_delivery_history import verify_delivery_history,verify_rebind_delivery_history
+            from .extensions.bootstrap_delivery_history import (verify_delivery_history,
+                verify_rebind_delivery_history,verify_postmerge_delivery_history)
             sc.fields(delivery_proof,('review','delivery'))
-            verifier=verify_rebind_delivery_history if delivery_proof['review']['schemaVersion']==4 else verify_delivery_history
+            version=delivery_proof['review']['schemaVersion']
+            verifier=(verify_postmerge_delivery_history if version==5 else
+                      verify_rebind_delivery_history if version==4 else verify_delivery_history)
             projection.update(verifier(db,**delivery_proof))
         return existing
     witness=inspect_staged_successor(incumbent_core,expected_digest=composition['companionDigest'],

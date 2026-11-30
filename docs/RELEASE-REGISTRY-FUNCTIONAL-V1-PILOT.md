@@ -2812,7 +2812,7 @@ and Promote retain their distinct gates. No source revision is asserted
 before actual journal readback. The first useful #290 E2 remains blocked
 until the accepted paired delivery and scoped owner admission.
 
-### Finite authority-rebind continuation (local work in progress)
+### Historical finite authority-rebind continuation (#294 source; superseded bootstrap route)
 
 The owner readback of the retained original #287 transition manifest,
 #288 and #289 paired profiles, protected Reviews and closed #293 delivery
@@ -2847,3 +2847,62 @@ admission remains required. These local checks do not establish actual
 host root state, genuine new owner Review or Windows delivery acceptance.
 Local production-accounting proof is available for independent review.
 Source-ready acceptance and publication remain separately gated.
+
+### Postmerge Functional V1 bootstrap (current source candidate)
+
+The owner ended the separate pre-merge Bootstrap Review ceremony. This
+changes the transitional accounting route, not ordinary Merge & Register,
+owner merge authority, native publication policy, or release authorization.
+The strict v1–v4 contracts remain readable; historical requirements in the
+preceding checkpoints describe those contracts, not the current development
+route. The last proven installed source prefix remains rev3/#289. #291–294
+are merged and source-synchronized; they have not been accounted/installed
+as this successor. #293 Prepare failed before accounting; retain its records,
+roots and rollback anchors. #294 had no genuine pre-merge Review.
+
+The bounded v5 Prepare contract binds the unchanged #291–293 provenance,
+original protected #292/#293 proofs and closed Core history to an ordered
+factual suffix from #293 to the exact accepted main. Each later edge has its
+own original publication/sync receipt pins, provider merge observation,
+exact two-parent/tree and independently verified Impact/workflow material.
+The schema identifies the contract, not the event count: terminal revision
+is 6 plus the verified suffix length (max 64 source events, with the
+existing tighter 262144-byte protected material and 24 MiB bundle limits).
+No new service, policy epoch, live-writer import, synthetic Review or generic
+history exception is introduced. Ordinary publication may use the existing
+one-task/one-PR grammar, bounded same-path repair pushes and original
+positive-receipt reconciliation; no unrelated Core rows, body edits,
+failed persisted attempts or unknown extra history are silently admitted.
+
+Use the accepted Repo typed closed-PR collector, not open-only Impact READ:
+exact current run/attempt/jobs/checks and app identity, stable inventory,
+pinned workflow bytes and expected policy pins. Missing historical PR
+association, historical effective rules and body-at-merge remain UNKNOWN;
+contradictory association is denied. Original owner-side closed PR bytes
+must independently bind the actual owner, merge SHA, provider merged_at and
+selected body; check completion must precede or equal that timestamp.
+Git timestamps do not substitute for provider time. Independently validate
+the exact accepted Git tree, catalog, paths, body and Impact. The existing
+protected Prepare confirmation authorizes accounting only and binds the
+whole material; no separate pre-merge owner decision for new edges. An
+inactive transaction writes the complete suffix atomically, rejects partial
+replay and returns original receipts on exact retry. Gateway/Registry
+paired Check and ordinary reseal bind the actual terminal revision and
+retained material. Installation still requires its own Check/Apply and
+Backup/Promote/NORMAL gates.
+
+The connected local source candidate uses actual accounting and paired
+journal consumers on isolated fixtures (one and two new edges, rev7/rev8),
+including historical/current authority continuity, atomic rollback and
+ordinary reseal. The owner launcher package and its protected material
+remain separate from the source PR; actual Windows PS5.1, owner confirmation,
+host quiescence, source/image identity, capacity, original records and roots
+must be checked in their own execution window. Nine fresh roots and two
+unchanged retained fixed roots are required; never relabel/init the latter.
+Local fixtures and a source merge are not host acceptance. The next source
+merge can itself be collected by this postmerge contract without another
+Review or corrective source iteration. Independent source review precedes
+publication; exact-head Source CI precedes merge. Accepted final source and actual provider
+observations precede the owner delivery package. E2 (#290) stays blocked
+until accepted paired delivery/NORMAL and separately scoped owner admission;
+E3–E5 and FUNCTIONAL_V1_GO remain open.
