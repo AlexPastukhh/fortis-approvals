@@ -111,7 +111,7 @@ def _sync(row,*,number,base,head,merge,merged_at):
     for k in ('treeSha256','indexSha256'):sc.hex_id(data[k],64)
 
 
-def _publication(rows,proposal,task):
+def _publication(rows,proposal,task,*,base=None):
     """One task/PR, up to two successful same-scope pre-Review CI repairs.
 
     Inspects may occur between steps but cannot change the expected HEAD.
@@ -121,7 +121,9 @@ def _publication(rows,proposal,task):
     import hashlib
     sc.need(type(task) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,99}',task)
             and bc.publication_size(rows),ERROR)
-    base=bc.MERGE_292; head=base; remote=None; branch='task/'+task
+    base=bc.MERGE_292 if base is None else base
+    sc.need(proposal['baseSha']==base,ERROR)
+    head=base; remote=None; branch='task/'+task
     phase='create'; latest=None; staged=None; allowed_paths=None; pr_seen=False; pushes=0
     for _,r,_ in rows:
         req=r['request'];p=req['params'];result=r['result'];preview=r['preview']
@@ -203,7 +205,7 @@ def _review_history(db, current, *, original_sync, publication, proposal, author
     _suffix(db,old,after_original,[original])
     sc.need(bc.publication_size(publication),ERROR)
     pub=[_row(db,pin,None,policy) for pin in publication]
-    _publication(pub,proposal,task)
+    _publication(pub,proposal,task,base=bc.MERGE_292)
     boundary=(pub[-1][0],pub[-1][2][-1]['seq'])
     sc.need(pub[0][1]['createdAt']>=original[2][-1]['at']
             and all(a[2][-1]['at']<=b[1]['createdAt'] for a,b in zip(pub,pub[1:])),ERROR)
@@ -229,14 +231,9 @@ def review_history(db, *, original_sync, publication, proposal, authority_digest
                           'requestRowid':boundary[0],'eventSeq':boundary[1],'syncRequestId':sync_request_id}}
 
 
-def verify_delivery_history(db, *, review, delivery):
-    """Verify exact original history, new Review, and one admitted post-merge sync.
-
-    Inputs come from authenticated owner records and typed native readback.
-    This is not authorization or proof of host freeze.
-    """
+def _verified_delivery_boundary(db,current,*,review,delivery):
+    """Prove original Review and sync through its exact closed boundary."""
     bc.delivery_contract(review,delivery)
-    current=stored_authority_witness(db)
     c=review['continuity']
     boundary,policy,last_at=_review_history(db,current,original_sync=delivery['originalSync'],
         publication=delivery['publication'],proposal=review['proposal'],
@@ -244,18 +241,109 @@ def verify_delivery_history(db, *, review, delivery):
     sc.need(boundary==(c['requestRowid'],c['eventSeq'])
             and last_at<=delivery['reviewedAt']
             and _prefix(db,current,*boundary)==review['authorityWitnessDigest'],ERROR)
+    return _verified_sync_boundary(db,current,boundary,policy,proposal=review['proposal'],
+        continuity=c,base=bc.MERGE_292,sync=delivery['sync'],merge_sha=delivery['mergeSha'],
+        merged_at=delivery['mergedAt'],delivery_witness=delivery['deliveryWitnessDigest'])
+
+
+def _verified_sync_boundary(db,current,boundary,policy,*,proposal,continuity,base,sync,
+                            merge_sha,merged_at,delivery_witness):
+    """One positive receipt, exact suffix, same original retry rules."""
     # The native coordinator may retry a PRE-CORE transport failure with
     # a new UUID. Permit only a single exact successful row, and require
     # the reviewed first UUID to be absent if it differs. The exact suffix
     # below rejects every persisted failed/extra attempt; exact same-row
     # positive-receipt reconciliation is independently validated by _row.
-    if delivery['sync']['requestId']!=c['syncRequestId']:
-        sc.need(db.execute('SELECT 1 FROM requests WHERE id=?',(c['syncRequestId'],)).fetchone() is None,ERROR)
-    new=_row(db,delivery['sync'],('workspace','update_main_from_pr'),policy)
-    _sync(new,number=review['proposal']['number'],base=bc.MERGE_292,
-          head=review['proposal']['headSha'],merge=delivery['mergeSha'],merged_at=delivery['mergedAt'])
-    tip=_tip(db)
-    sc.need(tip==(new[0],new[2][-1]['seq'])
-            and _prefix(db,current,*tip)==sc.digest(current)==delivery['deliveryWitnessDigest'],ERROR)
-    _suffix(db,boundary,tip,[new])
+    if sync['requestId']!=continuity['syncRequestId']:
+        sc.need(db.execute('SELECT 1 FROM requests WHERE id=?',(continuity['syncRequestId'],)).fetchone() is None,ERROR)
+    new=_row(db,sync,('workspace','update_main_from_pr'),policy)
+    _sync(new,number=proposal['number'],base=base,
+          head=proposal['headSha'],merge=merge_sha,merged_at=merged_at)
+    boundary_after_sync=(new[0],new[2][-1]['seq'])
+    sc.need(_prefix(db,current,*boundary_after_sync)==delivery_witness,ERROR)
+    _suffix(db,boundary,boundary_after_sync,[new])
+    return boundary_after_sync,policy,new[2][-1]['at']
+
+
+def verify_delivery_history(db, *, review, delivery):
+    """Existing strict terminal C292 route. No additional history allowed."""
+    current=stored_authority_witness(db)
+    boundary,_,_=_verified_delivery_boundary(db,current,review=review,delivery=delivery)
+    sc.need(_tip(db)==boundary and sc.digest(current)==delivery['deliveryWitnessDigest'],ERROR)
     return bc.delivery_projection(review,delivery)
+
+
+def _closed_recovery_prefix(db,current,prior):
+    """Internal proof of the exact accepted #293 prefix, not live admission."""
+    bc.closed_293_contract(prior)
+    return _verified_delivery_boundary(db,current,**prior)
+
+
+def _recovery_publication(db,current,*,prior,publication,proposal,task):
+    """One exact additional publication segment. No terminal/owner GO implied."""
+    from ..integrations.registry_contracts import source_lineage_contract as lc
+    p=lc.proposal(proposal)
+    previous=prior['review']['proposal']
+    sc.need(p['baseSha']==bc.MERGE_293 and p['expectedSourceRevision']==6
+            and p['number']>293 and p['classification']=='deployment'
+            and all(p[k]==previous[k] for k in ('repository','catalogSha256','profileDigest')),ERROR)
+    old,policy,last_at=_closed_recovery_prefix(db,current,prior)
+    sc.need(bc.publication_size(publication),ERROR)
+    pub=[_row(db,pin,None,policy) for pin in publication]
+    _publication(pub,p,task,base=bc.MERGE_293)
+    boundary=(pub[-1][0],pub[-1][2][-1]['seq'])
+    sc.need(pub[0][1]['createdAt']>=last_at
+            and all(a[2][-1]['at']<=b[1]['createdAt'] for a,b in zip(pub,pub[1:])),ERROR)
+    _suffix(db,old,boundary,pub)
+    return boundary,policy,pub[-1][2][-1]['at']
+
+
+def _recovery_review_history(db,*,prior,publication,proposal,task,sync_request_id):
+    """Internal pre-Review observation for the finite extra segment."""
+    current=stored_authority_witness(db)
+    boundary,_,last_at=_recovery_publication(db,current,prior=prior,
+        publication=publication,proposal=proposal,task=task)
+    sc.uuid_id(sync_request_id)
+    sc.need(_tip(db)==boundary and _prefix(db,current,*boundary)==sc.digest(current)
+            and db.execute('SELECT 1 FROM requests WHERE id=?',(sync_request_id,)).fetchone() is None,ERROR)
+    return {'authorityWitnessDigest':sc.digest(current),'lastPublicationAt':last_at,
+            'continuity':{'publicationDigest':sc.digest(publication),'task':task,
+                          'requestRowid':boundary[0],'eventSeq':boundary[1],'syncRequestId':sync_request_id}}
+
+
+def _recovery_sync_history(db,*,prior,proposal,authority_digest,reviewed_witness,continuity,
+                           publication,sync,reviewed_at,merged_at,merge_sha,delivery_witness):
+    """Internal history component only; caller must authenticate new Review,
+    exact provider merge and protected delivery record. No host entrypoint.
+    """
+    current=stored_authority_witness(db)
+    sc.fields(continuity,('publicationDigest','task','requestRowid','eventSeq','syncRequestId'))
+    sc.uuid_id(continuity['syncRequestId'])
+    for k in ('requestRowid','eventSeq'):
+        sc.revision(continuity[k]);sc.need(continuity[k]>0,ERROR)
+    for pin in (authority_digest,reviewed_witness,delivery_witness):sc.hex_id(pin,64)
+    sc.hex_id(merge_sha,40)
+    sc.need(type(reviewed_at) is int and type(merged_at) is int
+            and prior['delivery']['mergedAt']<reviewed_at<merged_at
+            and authority_digest==prior['review']['authorityDigest']==current['policy']['authorityDigest']
+            and sc.digest(publication)==continuity['publicationDigest'],ERROR)
+    boundary,policy,last_at=_recovery_publication(db,current,prior=prior,
+        publication=publication,proposal=proposal,task=continuity['task'])
+    sc.need(boundary==(continuity['requestRowid'],continuity['eventSeq'])
+            and last_at<=reviewed_at and _prefix(db,current,*boundary)==reviewed_witness,ERROR)
+    tip,_,_=_verified_sync_boundary(db,current,boundary,policy,proposal=proposal,
+        continuity=continuity,base=bc.MERGE_293,sync=sync,merge_sha=merge_sha,
+        merged_at=merged_at,delivery_witness=delivery_witness)
+    sc.need(_tip(db)==tip and sc.digest(current)==delivery_witness,ERROR)
+    return {'deliveryWitnessDigest':delivery_witness,'deliverySourceSha':merge_sha}
+
+
+def verify_rebind_delivery_history(db,*,review,delivery):
+    """New finite version; original terminal verifier remains strict."""
+    bc.rebind_delivery_contract(review,delivery)
+    actual=_recovery_sync_history(db,prior=delivery['prior'],proposal=review['proposal'],
+        authority_digest=review['authorityDigest'],reviewed_witness=review['authorityWitnessDigest'],
+        continuity=review['continuity'],publication=delivery['publication'],sync=delivery['sync'],
+        reviewed_at=delivery['reviewedAt'],merged_at=delivery['mergedAt'],merge_sha=delivery['mergeSha'],
+        delivery_witness=delivery['deliveryWitnessDigest'])
+    return {**actual,'deliveryProofDigest':sc.digest({'review':review,'delivery':delivery})}

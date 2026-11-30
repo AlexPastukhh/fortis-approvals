@@ -269,13 +269,13 @@ def reviewed_delivery_repair(root, config, *, expected_evidence_sha256, expected
 
 def _bootstrap_rows(rows):
     kinds=tuple(row[0]['kind'] for row in rows[3:])
-    return kinds in ((),(sources.BOOTSTRAP_MIGRATION,),sources.RECOVERY_KINDS,sources.CONTINUATION_KINDS)
+    return kinds in ((),(sources.BOOTSTRAP_MIGRATION,),sources.RECOVERY_KINDS,sources.CONTINUATION_KINDS,sources.REBIND_KINDS)
 
 
 def bootstrap_prefix(view, store):
     """The exact pre-product prefix, also checked on a readback of its one append."""
     rows = sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(view['sourceRevision'] in (3,4,5,6) and view['snapshotRevision']==view['sourceRevision']
+    sc.need(view['sourceRevision'] in (3,4,5,6,7) and view['snapshotRevision']==view['sourceRevision']
             and not view['operations'] and not view['sourceTransitionPending']
             and len(rows)==view['sourceRevision'] and all(row[2]==0 for row in rows)
             and all(state['activeAttempt'] is None and state['installed'] is None
@@ -290,7 +290,7 @@ def bootstrap_source_prefix(view,store):
     # This never relaxes bootstrap_prefix's pre-product accounting guard.
     prior=sources.bootstrap_predecessor(view['sourceOperations'])
     rows=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    sc.need(len(rows) in (3,4,5,6) and all(row[2]==0 for row in rows)
+    sc.need(len(rows) in (3,4,5,6,7) and all(row[2]==0 for row in rows)
             and _bootstrap_rows(rows),
             'SOURCE_BOOTSTRAP_STATE_CHANGED')
     return {'instanceId':store.instance_id,'scopeDigest':sc.digest(store.scope),
@@ -311,10 +311,10 @@ def _pinned_bootstrap_material(root,name,pin):
 def read_bootstrap_review(root, expected_review_sha256):
     review=_pinned_bootstrap_material(root,'bootstrap-review.json',expected_review_sha256)
     version=review.get('schemaVersion')
-    sc.need(type(version) is int and version in (1,2,3),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
-    if version==3:
+    sc.need(type(version) is int and version in (1,2,3,4),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
+    if version in (3,4):
         from ..integrations.registry_contracts import bootstrap_continuation as bc
-        return bc.review_contract(review)
+        return (bc.review_contract if version==3 else bc.rebind_review_contract)(review)
     fields=('schemaVersion','prefix','proposal','authorityDigest','authorityWitnessDigest',
             'primaryRecordDigest','gatewayBackupDigest','registryBackupDigest','ownerReviewProofDigest')
     sc.fields(review,fields+('external','reviewInputDigest') if version==2 else fields)
@@ -336,7 +336,7 @@ def read_bootstrap_review(root, expected_review_sha256):
     return review
 
 
-def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, action_revision, recovery_successor=False, continuation_successor=False):
+def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, action_revision, recovery_successor=False, continuation_successor=False, rebind_successor=False):
     """Offline candidate projection, before owner review. No source event or merge.
 
     The caller obtains fresh native typed PR/body/CI evidence and the exact
@@ -346,7 +346,10 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
     sc.need(type(verifier) is SuccessorImpact,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
     old=predecessor['proposal']
     from ..integrations.registry_contracts import bootstrap_continuation as bc
-    sc.need(not (recovery_successor and continuation_successor),'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+    sc.need(sum((recovery_successor,continuation_successor,rebind_successor))<=1,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
+    if rebind_successor:
+        sc.need((old['number'],old['headSha'],old['treeSha'],old['baseSha'])==
+                (293,bc.HEAD_293,bc.TREE_293,bc.MERGE_292),bc.REBIND_ERROR)
     if continuation_successor:
         sc.need((old['number'],old['headSha'],old['treeSha'],old['baseSha'])==
                 (292,bc.HEAD_292,bc.TREE_292,bc.BASE_292),'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
@@ -354,9 +357,9 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
         sc.need(old['number']==291 and old['headSha']==sources._RECOVERY_291_HEAD
                 and old['treeSha']==sources._RECOVERY_291_TREE
                 and old['baseSha']==sources._BOOTSTRAP_BASE,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
-    base=bc.MERGE_292 if continuation_successor else sources._RECOVERY_291 if recovery_successor else sources._BOOTSTRAP_BASE
+    base=bc.MERGE_293 if rebind_successor else bc.MERGE_292 if continuation_successor else sources._RECOVERY_291 if recovery_successor else sources._BOOTSTRAP_BASE
     sc.need(observed['baseSha']==predecessor['observation']['mergeSha']==base
-            and observed['number']>(292 if continuation_successor else 291 if recovery_successor else 289)
+            and observed['number']>(293 if rebind_successor else 292 if continuation_successor else 291 if recovery_successor else 289)
             and observed['catalogSha256']==old['catalogSha256']
             and verifier.profile_digest==old['profileDigest']
             and verifier.repository==old['repository'],
@@ -371,7 +374,7 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
     p={k:observed[k] for k in ('repository','number','baseSha','headSha','treeSha',
                               'catalogSha256','bodyDigest','impactDigest','pathsDigest')}
     p.update({k:impact[k] for k in ('profileDigest','classification','targets','dependencies')})
-    p= lineage.proposal({**p,'expectedSourceRevision':5 if continuation_successor else 4 if recovery_successor else 3,'ciDigest':sc.digest(ci),
+    p= lineage.proposal({**p,'expectedSourceRevision':6 if rebind_successor else 5 if continuation_successor else 4 if recovery_successor else 3,'ciDigest':sc.digest(ci),
                          'dependencyDigest':sc.digest(impact['dependencies'])})
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
     required=list(paired_subjects(p['repository']).values())
@@ -401,10 +404,11 @@ def verify_bootstrap_owner_review(review, raw, *, merged_at):
     from ..integrations.registry_contracts import bootstrap_continuation as bc
     recovery=review.get('schemaVersion')==2
     continuation=review.get('schemaVersion')==3
-    sc.need(proof['schema']==('fortis-registry-bootstrap-continuation-v3' if continuation else
+    rebind=review.get('schemaVersion')==4
+    sc.need(proof['schema']==(bc.REBIND_SCHEMA if rebind else 'fortis-registry-bootstrap-continuation-v3' if continuation else
                               'fortis-registry-bootstrap-recovery-v2' if recovery else
                               'fortis-registry-bootstrap-review-v1')
-            and proof['decision']==('APPROVE_BOOTSTRAP_DELIVERY_CORRECTION' if continuation else
+            and proof['decision']==(bc.REBIND_DECISION if rebind else 'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION' if continuation else
                                     'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR' if recovery else
                                     'APPROVE_BOOTSTRAP_MERGE')
             and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items()
@@ -412,7 +416,8 @@ def verify_bootstrap_owner_review(review, raw, *, merged_at):
             and type(proof['reviewedAt']) is int and type(merged_at) is int
             and 0<proof['reviewedAt']<merged_at
             and (not recovery or 0<review['external']['mergedAt']<proof['reviewedAt'])
-            and (not continuation or bc.ORIGINAL_MERGED_AT<proof['reviewedAt']),
+            and (not continuation or bc.ORIGINAL_MERGED_AT<proof['reviewedAt'])
+            and (not rebind or bc.MERGED_293_AT<proof['reviewedAt']),
             'SOURCE_BOOTSTRAP_OWNER_REVIEW_ORDER_UNPROVEN')
     return proof
 
@@ -493,7 +498,7 @@ def _recovery_ci_association(ci,association,proposal):
 
 
 def _reviewed_bootstrap_recovery_edges(root,config,*,review,evidence,expected_review_sha256,
-                               expected_evidence_sha256,expected_source_sha,view,store):
+                               expected_evidence_sha256,expected_source_sha,view,store,authority_provenance=None):
     """Two concrete accepted edges, one pinned Git import, no synthetic parent.
 
     Caller checks the original protected owner decision before clone staging.
@@ -521,8 +526,13 @@ def _reviewed_bootstrap_recovery_edges(root,config,*,review,evidence,expected_re
     writer=config['sourceWrite']
     sc.need(prior['predecessorReceipt']==first_receipt and last['predecessorReceipt']==second_receipt
             and writer['validatorRevision']==manifest['successor']['validatorRevision']
-            and review['authorityDigest']==writer['policyAuthorityDigest']==manifest['successor']['authorityDigest'],
+            and review['authorityDigest']==writer['policyAuthorityDigest'],
             'SOURCE_BOOTSTRAP_RUNTIME_PINS_CHANGED')
+    if authority_provenance is None:
+        sc.need(writer['policyAuthorityDigest']==manifest['successor']['authorityDigest'],
+                'SOURCE_BOOTSTRAP_RUNTIME_PINS_CHANGED')
+    else:
+        _verify_authority_rebind(authority_provenance,config,manifest,(first,second,third),(original,prior,last))
     edges=[]
     for proposal,record,base,revision in ((ext['proposal'],material,third_receipt['sourceCursor'],3),
             (review['proposal'],evidence,sources._RECOVERY_291,4)):
@@ -622,6 +632,11 @@ def reviewed_bootstrap_continuation(root,config,*,review,evidence,expected_revie
     edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
         expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
         expected_source_sha=bc.MERGE_292,view=view,store=store)
+    edge=_continuation_edge(config,review,evidence,expected_source_sha,original,third)
+    return _verify_recovery_bundle(root,config,evidence,expected_source_sha,[*edges,edge],manifest)
+
+
+def _continuation_edge(config,review,evidence,expected_source_sha,original,third):
     p=lineage.proposal(review['proposal'])
     o=lineage.observation(evidence['observation'],p)
     sc.need(o['mergeSha']==expected_source_sha and p['catalogSha256']==third['proposal']['catalogSha256']
@@ -639,8 +654,78 @@ def reviewed_bootstrap_continuation(root,config,*,review,evidence,expected_revie
     sc.need(all(any(r['subject']==subject and 'image-rebuild' in r['actions']
                     for r in p['targets']) for subject in paired_subjects(config['scope']['repository']).values()),
             'SOURCE_BOOTSTRAP_RECOVERY_PAIR_IMPACT_REQUIRED')
-    return _verify_recovery_bundle(root,config,evidence,expected_source_sha,
-                                  [*edges,(p,o,evidence,workflows)],manifest)
+    return (p,o,evidence,workflows)
+
+
+def _verify_authority_rebind(provenance,config,manifest,rows,retained):
+    """Exact reviewed #287-289 provenance; no general historic equality bypass.
+
+    Source pins anchor the independently read original protected profiles;
+    original retained envelope bytes and journal identity are checked again.
+    The owner entrypoint also verifies the exact incumbent profile and writer
+    before cloning. A supplied hash alone cannot select another authority.
+    """
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    sc.need(sc.digest(provenance)==bc.AUTHORITY_PROVENANCE,bc.REBIND_ERROR)
+    r,g=provenance['registry'],provenance['gateway']
+    sc.need(provenance['pairedBindingsMatch'] is True and provenance['protectedReviewsMatch'] is True
+            and r['registryWriterPreserved'] is True and g['gatewayCompositionPreserved'] is True
+            and g['policyHistoryPreserved'] is True
+            and r['binding288']==g['binding288'] and r['binding289']==g['binding289']
+            and r['profile289Sha256']==bc.REGISTRY_289 and g['profile289Sha256']==bc.GATEWAY_289
+            and sc.digest(manifest)==config['semantic']['transitionDigest']==r['transitionManifestDigest']==bc.TRANSITION_287
+            and manifest['successor']['authorityDigest']==r['historicalAuthorityDigest']==bc.HISTORICAL_AUTHORITY
+            and sc.digest(manifest['old']['policy'])==r['historicalPredecessorPolicyDigest']
+                ==g['historicalPredecessorPolicyDigest']==bc.PREDECESSOR_POLICY
+            and config['sourceWrite']['policyAuthorityDigest']==r['authority288']==r['authority289']
+                ==g['authority288']==g['authority289']==bc.CURRENT_AUTHORITY
+            and bc.HISTORICAL_AUTHORITY!=bc.CURRENT_AUTHORITY
+            and config['sourceWrite']['validatorRevision']==r['validatorRevision']==manifest['successor']['validatorRevision']
+            and tuple(row['evidenceDigest'] for row in rows)==bc.ORIGINAL_EVIDENCE_PINS
+            and tuple(sc.digest(record) for record in retained)==bc.ORIGINAL_EVIDENCE_PINS
+            and provenance['closedPrefix']['deliveryProofSha256']==bc.DELIVERY_293
+            and provenance['closedPrefix']['deliveryWitnessDigest']==bc.WITNESS_293,bc.REBIND_ERROR)
+
+
+def rebind_material(review,evidence):
+    """Verify unchanged #292/#293 originals and genuine new chronology."""
+    import base64
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    bc.rebind_review_contract(review)
+    sc.fields(evidence,('reviewDigest','observation','ci','body','bundleSha256','mergedAt','association',
+                        'priorEvidence','priorOwnerProof','authorityProvenance','delivery'))
+    prior=evidence['delivery']['prior']['review'];previous=evidence['priorEvidence']
+    encoded=evidence['priorOwnerProof']
+    sc.need(type(encoded) is str and len(encoded)<=5500,bc.REBIND_ERROR)
+    raw=base64.b64decode(encoded,validate=True)
+    sc.need(sc.digest(prior)==bc.REVIEW_293 and sc.digest(previous)==bc.EVIDENCE_293
+            and hashlib.sha256(raw).hexdigest()==bc.PROOF_293
+            and sc.digest(evidence['authorityProvenance'])==review['authorityProvenanceDigest']==bc.AUTHORITY_PROVENANCE
+            and previous['delivery']==evidence['delivery']['prior']['delivery']
+            and previous['mergedAt']==bc.MERGED_293_AT,bc.REBIND_ERROR)
+    old,original=continuation_material(prior,previous)
+    proof=verify_bootstrap_owner_review(prior,raw,merged_at=previous['mergedAt'])
+    sc.need(proof['reviewedAt']==bc.REVIEWED_293_AT,bc.REBIND_ERROR)
+    bc.rebind_delivery_contract(review,evidence['delivery'])
+    sc.need(evidence['reviewDigest']==sc.digest(review)
+            and evidence['mergedAt']==evidence['delivery']['mergedAt']
+            and evidence['observation']['mergeSha']==evidence['delivery']['mergeSha'],bc.REBIND_ERROR)
+    return old,original,prior,previous
+
+
+def reviewed_bootstrap_rebind(root,config,*,review,evidence,expected_review_sha256,
+                             expected_evidence_sha256,expected_source_sha,view,store):
+    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
+            and review['prefix']==bootstrap_prefix(view,store),bc.REBIND_ERROR)
+    old,prior,review293,evidence293=rebind_material(review,evidence)
+    edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
+        expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
+        expected_source_sha=bc.MERGE_292,view=view,store=store,
+        authority_provenance=evidence['authorityProvenance'])
+    edges.append(_continuation_edge(config,review293,evidence293,bc.MERGE_293,original,third))
+    edges.append(_continuation_edge(config,review,evidence,expected_source_sha,original,third))
+    return _verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
 
 
 def staged_domain(journal, root, pins):

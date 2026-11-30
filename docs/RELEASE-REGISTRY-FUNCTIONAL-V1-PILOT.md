@@ -2811,3 +2811,39 @@ sync/Mirror, image builds, fresh capacity, Prepare, Check, Apply, Backup
 and Promote retain their distinct gates. No source revision is asserted
 before actual journal readback. The first useful #290 E2 remains blocked
 until the accepted paired delivery and scoped owner admission.
+
+### Finite authority-rebind continuation (local work in progress)
+
+The owner readback of the retained original #287 transition manifest,
+#288 and #289 paired profiles, protected Reviews and closed #293 delivery
+established the historical/current authority distinction. The proposed
+version-4 route retains the original strict version-3 terminal contract,
+pins the verified provenance and closed #293 prefix, and requires one
+additional exact publication, genuine pre-merge Review and successful sync.
+Four source edges would be accounted in one inactive transaction, with
+original evidence retained and a conditional final revision 7.
+No live authority or policy change is intended. The local v4 checkpoint
+exercises four-edge journal commit, rollback at every append, exact replay,
+paired Registry sealing, Gateway final sealing, ordinary reseal, and the
+actual PowerShell Check/recheck delivery-proof dispatch with isolated
+fixtures. A separate standard integration regression now exercises the
+actual version-4 accounting entry point with distinct historical/current
+fixture authorities, original fixture evidence, both paired subjects and
+real Git/CI/Impact binding for all four edges. Wrong authority, changed
+retained evidence and changed final CI are denied before accounting;
+independent SQLite reopen confirms unchanged original rows and all four
+new receipts at revision 7. Fixture identities and external observations
+are test-only; mount/process boundaries are simulated. No actual owner
+approval, protected host material or installation is asserted.
+
+Separate owner material is still local WIP: the accepted Repo uses its
+exact installed contract and provider client for typed READ; new material
+validation is isolated from it and uses the pinned incumbent API.
+Prepare requires nine absent nonce-specific roots and two retained fixed
+maintenance roots with exact prior labels, no holders/publication, empty
+read-only inspection and unchanged identity/metadata. Never relabel or
+initialize the retained roots during Prepare. Ordinary protected seed
+admission remains required. These local checks do not establish actual
+host root state, genuine new owner Review or Windows delivery acceptance.
+Local production-accounting proof is available for independent review.
+Source-ready acceptance and publication remain separately gated.
