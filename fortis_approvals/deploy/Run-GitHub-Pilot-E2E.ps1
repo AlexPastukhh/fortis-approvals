@@ -357,8 +357,190 @@ function Sync-RecordFile {
     try {$Stream.Flush($true)}
     finally {$Stream.Dispose()}
 }
+# Bounded raw protected-record read. FileShare.Read excludes writers during
+# the byte snapshot; callers still own path/ACL/reparse checks and release lock.
+function Read-BoundedRecordBytes {
+    param([string]$Path)
+    $Stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        $Length=$Stream.Length
+        if($Length -lt 1 -or $Length -gt 1048576){throw 'RELEASE_RECORD_JSON_INPUT_TOO_LARGE'}
+        $Bytes=[byte[]]::new([int]$Length)
+        $Offset=0
+        while($Offset -lt $Length){
+            $Count=$Stream.Read($Bytes,$Offset,[int]($Length-$Offset))
+            if($Count -le 0){throw 'RELEASE_RECORD_JSON_INPUT_CHANGED'}
+            $Offset+=$Count
+        }
+        if($Stream.Length -ne $Length){throw 'RELEASE_RECORD_JSON_INPUT_CHANGED'}
+        return ,$Bytes
+    } finally {$Stream.Dispose()}
+}
+function Read-BoundedRecordText {
+    param([string]$Path)
+    $Bytes=Read-BoundedRecordBytes $Path
+    $Text=[Text.UTF8Encoding]::new($false,$true).GetString($Bytes)
+    if($Text.Length -and $Text[0] -eq [char]0xfeff){$Text=$Text.Substring(1)}
+    return $Text
+}
+function ConvertFrom-BoundedPrivateJson {
+    param([string]$Text)
+    if(-not $Text -or [Text.Encoding]::UTF8.GetByteCount($Text) -gt 1048576){
+        throw 'RELEASE_RECORD_JSON_INPUT_TOO_LARGE'
+    }
+    # Windows PowerShell 5.1 ConvertFrom-Json uses JavaScriptSerializer,
+    # not Json.NET. Validate the JSON grammar and bounded, decoded key
+    # identity with framework Regex before the existing native materializer.
+    # No new assembly, module, arbitrary-object serializer or type resolver.
+    $Timeout=[TimeSpan]::FromSeconds(2)
+    $Options=[Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $Lexer=[regex]::new('\G[ \t\r\n]*(?:(?<str>"(?:(?>[^"\\\x00-\x1f]+)|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*")|(?<num>-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)|(?<lit>true|false|null)|(?<punct>[{}\[\]:,])|(?<end>\z))',$Options,$Timeout)
+    $Escapes=[regex]::new('\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])',$Options,$Timeout)
+    $Watch=[Diagnostics.Stopwatch]::StartNew()
+    $Decode=[Text.RegularExpressions.MatchEvaluator]{
+        param($Match)
+        if($Watch.Elapsed.TotalSeconds -gt 15){throw 'RELEASE_RECORD_JSON_WORK_BUDGET_EXCEEDED'}
+        switch -CaseSensitive ($Match.Value[1]){
+            'u' {return [string][char][Convert]::ToInt32($Match.Value.Substring(2),16)}
+            'b' {return [string][char]8}
+            'f' {return [string][char]12}
+            'n' {return [string][char]10}
+            'r' {return [string][char]13}
+            't' {return [string][char]9}
+            default {return [string]$Match.Value[1]}
+        }
+    }
+    $Stack=[Collections.Generic.Stack[object]]::new()
+    $Stack.Push(@{kind='root';state='value'})
+    $Tokens=0;$Offset=0
+    try {
+        while($true){
+            if($Watch.Elapsed.TotalSeconds -gt 15){throw 'RELEASE_RECORD_JSON_WORK_BUDGET_EXCEEDED'}
+            $Match=$Lexer.Match($Text,$Offset)
+            if(-not $Match.Success){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+            $Offset+=$Match.Length
+            $Frame=$Stack.Peek()
+            if($Match.Groups['end'].Success){
+                if($Stack.Count -ne 1 -or $Frame.state -cne 'done'){
+                    throw 'RELEASE_RECORD_JSON_INPUT_INVALID'
+                }
+                break
+            }
+            $Punct=$Match.Groups['punct'].Value
+            if($Punct -cnotin @(':',',')){
+                $Tokens++
+                if($Tokens -gt 65536){throw 'RELEASE_RECORD_JSON_WORK_BUDGET_EXCEEDED'}
+            }
+            $IsString=$Match.Groups['str'].Success
+            if($Frame.kind -ceq 'root' -and ($Frame.state -cne 'value' -or $Punct -cne '{')){
+                throw 'RELEASE_RECORD_JSON_ROOT_INVALID'
+            }
+            if($Frame.state -cin @('key','keyOrEnd')){
+                if($Frame.state -ceq 'keyOrEnd' -and $Punct -ceq '}'){$null=$Stack.Pop();continue}
+                if(-not $IsString){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+                $Raw=$Match.Groups['str'].Value
+                $Name=$Raw.Substring(1,$Raw.Length-2)
+                if($Name.Contains('\')){$Name=$Escapes.Replace($Name,$Decode)}
+                if(-not $Frame['keys'].Add($Name)){throw 'RELEASE_RECORD_JSON_DUPLICATE_KEY'}
+                if($Frame['keys'].Count -gt 8192){throw 'RELEASE_RECORD_JSON_OBJECT_TOO_LARGE'}
+                $Frame.state='colon'
+                continue
+            }
+            if($Frame.state -ceq 'colon'){
+                if($Punct -cne ':'){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+                $Frame.state='value'
+                continue
+            }
+            if($Frame.state -ceq 'commaOrEnd'){
+                if(($Frame.kind -ceq 'object' -and $Punct -ceq '}') -or
+                   ($Frame.kind -ceq 'array' -and $Punct -ceq ']')){$null=$Stack.Pop();continue}
+                if($Punct -cne ','){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+                $Frame.state=if($Frame.kind -ceq 'object'){'key'}else{'value'}
+                continue
+            }
+            if($Frame.state -ceq 'valueOrEnd' -and $Punct -ceq ']'){$null=$Stack.Pop();continue}
+            if($Frame.state -cnotin @('value','valueOrEnd')){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+            $Frame.state=if($Frame.kind -ceq 'root'){'done'}else{'commaOrEnd'}
+            if($Punct -cin @('{','[')){
+                if($Stack.Count -gt 32){throw 'RELEASE_RECORD_JSON_DEPTH_EXCEEDED'}
+                if($Punct -ceq '{'){
+                    $Stack.Push(@{kind='object';state='keyOrEnd';keys=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)})
+                }else{$Stack.Push(@{kind='array';state='valueOrEnd'})}
+            }elseif($IsString){
+                $Raw=$Match.Groups['str'].Value
+                $Length=$Raw.Length-2
+                if($Length -gt 262144){
+                    # Count decoded UTF-16 code units, not escaped wire bytes.
+                    foreach($Escape in $Escapes.Matches($Raw)){
+                        $Length-=$Escape.Length-1
+                        if($Watch.Elapsed.TotalSeconds -gt 15){throw 'RELEASE_RECORD_JSON_WORK_BUDGET_EXCEEDED'}
+                    }
+                    if($Length -gt 262144){throw 'RELEASE_RECORD_JSON_STRING_TOO_LONG'}
+                }
+            }elseif($Match.Groups['num'].Success){
+                $Number=$Match.Groups['num'].Value
+                if($Number.IndexOfAny([char[]]'.eE') -ge 0){
+                    $Value=0.0
+                    if(-not [double]::TryParse($Number,[Globalization.NumberStyles]::Float,[Globalization.CultureInfo]::InvariantCulture,[ref]$Value) -or
+                       [double]::IsNaN($Value) -or [double]::IsInfinity($Value)){
+                        throw 'RELEASE_RECORD_JSON_UNSUPPORTED_TYPE'
+                    }
+                }
+            }elseif(-not $Match.Groups['lit'].Success){throw 'RELEASE_RECORD_JSON_TOKEN_INVALID'}
+        }
+    } catch [Text.RegularExpressions.RegexMatchTimeoutException]{
+        throw 'RELEASE_RECORD_JSON_WORK_BUDGET_EXCEEDED'
+    }
+    return (ConvertFrom-Json -InputObject $Text -ErrorAction Stop)
+}
+function Assert-SerializedRecordBytes {
+    param([string]$Path,[string]$JsonText)
+    $Expected=[Text.UTF8Encoding]::new($false,$true).GetBytes($JsonText)
+    $Actual=Read-BoundedRecordBytes $Path
+    if($Actual.Length -ne $Expected.Length){throw 'RELEASE_RECORD_PERSISTED_BYTES_CHANGED'}
+    $Hasher=[Security.Cryptography.SHA256]::Create()
+    try {
+        $Want=[Convert]::ToBase64String($Hasher.ComputeHash($Expected))
+        $Got=[Convert]::ToBase64String($Hasher.ComputeHash($Actual))
+        if($Want -cne $Got){throw 'RELEASE_RECORD_PERSISTED_BYTES_CHANGED'}
+    } finally {$Hasher.Dispose()}
+}
+# A bounded write is not permitted to replace an unexpected existing
+# object or cross a directory junction. Preserve the existing legacy writer
+# contract for callers which do not pass SerializedJson.
+function Assert-SerializedRecordTarget {
+    $Parent=Split-Path $script:RecordPath -Parent
+    $Item=Get-Item -LiteralPath $Parent -Force
+    if(-not $Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        throw 'RELEASE_REPARSE_POINT_DENIED'
+    }
+    $Owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $Allowed=@($Owner,'S-1-5-18','S-1-5-32-544')
+    $Acl=Get-Acl -LiteralPath $Parent
+    if(-not $Acl.AreAccessRulesProtected -or $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $Owner){
+        throw 'PILOT_RECORD_OWNER_INVALID'
+    }
+    foreach($Rule in $Acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($Rule.AccessControlType -eq 'Allow' -and $Allowed -cnotcontains $Rule.IdentityReference.Value){
+            throw 'PILOT_RECORD_ACL_INVALID'
+        }
+    }
+    if(Test-Path -LiteralPath $script:RecordPath){
+        $Target=Get-Item -LiteralPath $script:RecordPath -Force
+        if($Target.PSIsContainer -or ($Target.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+            throw 'RELEASE_REPARSE_POINT_DENIED'
+        }
+        Assert-RecordAcl
+    }
+}
 function Save-Record {
     param([string]$SerializedJson='',[switch]$FlushToDisk)
+    if($SerializedJson){
+        if([Text.UTF8Encoding]::new($false,$true).GetByteCount($SerializedJson) -gt 1048576){
+            throw 'RELEASE_RECORD_JSON_OUTPUT_TOO_LARGE'
+        }
+        Assert-SerializedRecordTarget
+    }
     $JsonText=$SerializedJson
     if(-not $JsonText){$JsonText=ConvertTo-Json -InputObject $script:R -Depth 25}
     $Temporary=$script:RecordPath + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
@@ -368,10 +550,17 @@ function Save-Record {
     $Acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User)
     Set-Acl -LiteralPath $Temporary -AclObject $Acl
     if($FlushToDisk){Sync-RecordFile $Temporary}
+    if($SerializedJson){Assert-SerializedRecordTarget}
     if (Test-Path -LiteralPath $script:RecordPath) { [IO.File]::Replace($Temporary,$script:RecordPath,[System.Management.Automation.Language.NullString]::Value) }
     else { [IO.File]::Move($Temporary,$script:RecordPath) }
     Assert-RecordAcl
     if($FlushToDisk){Sync-RecordFile $script:RecordPath}
+    if($SerializedJson){
+        if((Get-Item -LiteralPath $script:RecordPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){
+            throw 'RELEASE_REPARSE_POINT_DENIED'
+        }
+        Assert-SerializedRecordBytes $script:RecordPath $SerializedJson
+    }
 }
 function Assert-PreparedResume {
     # Only a failed build before credential/state/container creation can resume setup.

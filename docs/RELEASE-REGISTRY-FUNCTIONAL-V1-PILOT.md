@@ -2181,8 +2181,9 @@ are checked against current state. Already-running draining source
 inspection is distinct from startup: DRAINING through APPLY_STOP can be
 inspected read-only, but cannot admit a restart or new effect.
 
-Use one protected host publication file
-`maintenance-publication-v2.json` for the operational interlock chain,
+Use one protected host publication file for the operational interlock chain
+(`maintenance-publication-v2.json` in the failed #297 branch; the D291
+replacement below binds the new fixed `maintenance-publication-v3.json`),
 outside both rollback and mounted projection volumes. No historical v1
 file is fallback authority. The owner controller reads it against the exact
 retained release record/source lineage and rechecks after the actual
@@ -2967,3 +2968,45 @@ It does not imply a Gateway code change or a controller/publisher release.
 The synthetic four-suffix fixture exercises revision 10, not a prediction
 of a real PR number/merge. Actual source/CI/merge, owner package and host
 acceptance remain separate. Keep all earlier attempts and resources.
+
+### D291 replacement release — local corrective source (2026-11-30)
+
+The #297 candidate reached the staged Gateway but its Docker probe received
+403 RELEASE_MAINTENANCE rather than the expected 404. Guarded Return
+restored the original #289 pair; #297 is not an installed release.
+Preserve the failed records, volumes, holds and anchor without claiming
+a successful technical close. The replacement needs fresh protected
+accounting/Check and an explicitly bound disjoint operational root set;
+the returned branch is not a Prepared retry or resettable seed.
+
+Local correction classifies only the existing exact loopback TLS health
+non-route as passive after independent startup phase/hold verification.
+The existing authenticated empty native capabilities request is also a
+passive metadata read, required by staged Assert-NativeRepoRead. No
+general GET or 403 acceptance, new policy grant or Core submission.
+Carry forward the tested bounded JSON reader/comparison and large
+receipt Backup/Promote/completion handling, not the one-off #297 orphan
+adoption package. Current source-only checkpoint: focused ingress tests
+and 12 isolated PS7 lifecycle fixtures passed. Actual Windows PS5.1,
+exact-head CI, pair builds and live acceptance are not proved for this
+replacement. The broader integrated fixture reached a later IMPACT_INVALID
+failure also present on unchanged #297 with the same local validator;
+do not report that suite as passing. The replacement source now uses the fixed disjoint volumes
+`fortis-r7-maintenance-interlock-v3` and `fortis-r7-maintenance-anchor-v3`
+and host file `maintenance-publication-v3.json`. This is a namespace change,
+not a new interlock schema or a second active authority. Ordinary successor
+Check/Apply/Backup/Promote uses these same roots after NORMAL; the #297
+v2 roots are never fallback authority. The original #289 rev3 remains the
+only source for a new v5 accounting batch. The Check controller admits the
+exact returned #297 branch only: old Check and owner GO, stopped exact
+containers without restart, no activation marker, old anchor plus independent
+RO journal replay of the exact paired holds and mounted committed phase.
+Bind the old record and anchor hashes to the new Check and recheck at
+physical freeze. No old branch record, hold, volume or anchor is changed.
+The owner Prepare must provision the new eleven roots (including both
+operational roots) from fresh empty roots, with exact mount identities and
+the accepted UID/mode contract; do not adopt the earlier #293 root labels.
+No live retirement, root provision, new accounting or new Check is implied
+by these source changes. The targeted source-only Registry/ingress/mount
+suite and isolated PowerShell returned-branch guard passed; owner package
+generation, exact-head CI and actual Windows proof remain required.

@@ -2062,6 +2062,12 @@ class ImpactTests(unittest.TestCase):
                     self.assertIn('configurationDigest',catalog)
                     self.assertEqual(SemanticAccessTests.http(self,
                         '/v1/integrations/catalog',{'unexpected':True})[0],403)
+                    status,caps=SemanticAccessTests.http(self,'/v1/workspace/capabilities',{})
+                    self.assertEqual(status,200,caps)
+                    self.assertEqual(caps['repository'],'fortis-approvals')
+                    self.assertIn('inspect',caps['workspaceOperations'])
+                    self.assertEqual(SemanticAccessTests.http(self,
+                        '/v1/workspace/capabilities',{'unexpected':True})[0],403)
                 if not reopening:
                     blocked = {'service':'registry','operation':'list_components'}
                     self.assertEqual(SemanticAccessTests.http(self, '/v1/reads', blocked),

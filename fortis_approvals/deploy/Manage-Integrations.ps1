@@ -38,7 +38,13 @@ function Test-Release-Json-Key {
 }
 function Get-Release-Json-ChildScope {
     param([string]$Scope,[string]$Name)
-    if ($Scope -ceq 'root' -and $Name -ceq 'sourceReceipt') { return 'receipt' }
+    if ($Scope -cin @('root','paired-input','ordinary-input') -and $Name -ceq 'sourceReceipt') { return 'receipt' }
+    if ($Scope -ceq 'paired-input' -and $Name -ceq 'ordinary') { return 'ordinary-input' }
+    if ($Scope -ceq 'backup' -and $Name -ceq 'receipt') { return 'receipt' }
+    if ($Scope -ceq 'completion-input') {
+        if ($Name -ceq 'backup') { return 'backup' }
+        if ($Name -ceq 'actualGateway') { return 'receipt' }
+    }
     if ($Scope -ceq 'receipt' -and $Name -ceq 'sha256') { return 'receipt-hashes' }
     return ''
 }
@@ -62,6 +68,10 @@ function ConvertTo-BoundedReleaseValue {
         $Value -is [int32] -or $Value -is [uint32] -or
         $Value -is [int64] -or $Value -is [uint64] -or
         $Value -is [decimal] -or $Value -is [double] -or $Value -is [single]) {
+        if (($Value -is [double] -or $Value -is [single]) -and
+            ([double]::IsNaN([double]$Value) -or [double]::IsInfinity([double]$Value))) {
+            throw 'RELEASE_RECORD_JSON_UNSUPPORTED_TYPE'
+        }
         return $Value
     }
     if ($Value -is [datetime]) {
@@ -80,17 +90,17 @@ function ConvertTo-BoundedReleaseValue {
         $ObjectLimit=256
         if($Scope -ceq 'receipt-hashes'){
             $ObjectLimit=8192
-            Write-Host ('FORTIS_RELEASE_RECEIPT_HASH_MAP_COUNT='+$Value.Count)
+            Write-Host ('FORTIS_RELEASE_RECEIPT_HASH_MAP_COUNT='+$Value.psbase.Count)
         }
-        if ($Value.Count -gt $ObjectLimit) {
-            Write-Host ('FORTIS_RELEASE_JSON_OBJECT_LIMIT scope='+$Scope+' count='+$Value.Count+' limit='+$ObjectLimit)
+        if ($Value.psbase.Count -gt $ObjectLimit) {
+            Write-Host ('FORTIS_RELEASE_JSON_OBJECT_LIMIT scope='+$Scope+' count='+$Value.psbase.Count+' limit='+$ObjectLimit)
             throw 'RELEASE_RECORD_JSON_OBJECT_TOO_LARGE'
         }
-        $Map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
-        foreach ($Key in $Value.Keys) {
+        $Map = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        foreach ($Key in $Value.psbase.Keys) {
             if ($Key -isnot [string] -or
                 -not (Test-Release-Json-Key -Name $Key -Scope $Scope) -or
-                $Map.ContainsKey($Key)) {
+                $Map.Contains($Key)) {
                 throw 'RELEASE_RECORD_JSON_INVALID_KEY'
             }
             $Budget.chars = [int]$Budget.chars + $Key.Length
@@ -113,11 +123,11 @@ function ConvertTo-BoundedReleaseValue {
             Write-Host ('FORTIS_RELEASE_JSON_OBJECT_LIMIT scope='+$Scope+' count='+$Props.Count+' limit='+$ObjectLimit)
             throw 'RELEASE_RECORD_JSON_OBJECT_TOO_LARGE'
         }
-        $Map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+        $Map = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
         foreach ($Prop in $Props) {
             if ($Prop.MemberType -ne [Management.Automation.PSMemberTypes]::NoteProperty -or
                 -not (Test-Release-Json-Key -Name $Prop.Name -Scope $Scope) -or
-                $Map.ContainsKey($Prop.Name)) {
+                $Map.Contains($Prop.Name)) {
                 throw 'RELEASE_RECORD_JSON_INVALID_PROPERTY'
             }
             $Budget.chars = [int]$Budget.chars + $Prop.Name.Length
@@ -154,11 +164,16 @@ function Assert-Release-Receipt-Serializable {
     }
 }
 
-function ConvertTo-BoundedReleaseJson {
-    param($Value)
-
+function Get-BoundedReleaseTree {
+    param($Value,[ValidateSet('root','receipt','backup','completion-input','paired-input')][string]$Scope='root')
     $Budget = @{ nodes=0; chars=0; watch=[Diagnostics.Stopwatch]::StartNew() }
-    $Tree = ConvertTo-BoundedReleaseValue -Value $Value -Budget $Budget -Depth 0 -Scope 'root'
+    $Tree = ConvertTo-BoundedReleaseValue -Value $Value -Budget $Budget -Depth 0 -Scope $Scope
+    return ,$Tree
+}
+function ConvertTo-BoundedReleaseJson {
+    param($Value,[ValidateSet('root','receipt','backup','completion-input','paired-input')][string]$Scope='root')
+
+    $Tree = Get-BoundedReleaseTree $Value $Scope
     if ($Tree -isnot [Collections.IDictionary]) { throw 'RELEASE_RECORD_JSON_ROOT_INVALID' }
 
     # JavaScriptSerializer receives *only* a newly built, depth/size-bounded
@@ -791,15 +806,20 @@ function Read-Private {
     Assert-DirectoryAcl (Split-Path $Full -Parent)
     if ((Get-Item -LiteralPath $Full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'RELEASE_REPARSE_POINT_DENIED'}
     $Saved=$script:RecordPath
-    try {$script:RecordPath=$Full;Assert-RecordAcl;return (Get-Content -LiteralPath $Full -Raw | ConvertFrom-Json)}
-    finally {$script:RecordPath=$Saved}
+    try {
+        $script:RecordPath=$Full;Assert-RecordAcl
+        return (ConvertFrom-BoundedPrivateJson (Read-BoundedRecordText $Full))
+    } finally {$script:RecordPath=$Saved}
 }
 function Write-Private {
-    param([string]$Path,$Value,[switch]$FlushToDisk)
+    param([string]$Path,$Value,[switch]$FlushToDisk,
+          [ValidateSet('root','backup')][string]$JsonScope='root')
     $SavedR=$script:R;$SavedPath=$script:RecordPath
     try {
         $script:R=$Value;$script:RecordPath=$Path
-        if($FlushToDisk){Save-Record -FlushToDisk}else{Save-Record}
+        if($FlushToDisk -or $PSBoundParameters.ContainsKey('JsonScope')){
+            Save-Record -SerializedJson (ConvertTo-BoundedReleaseJson $Value $JsonScope) -FlushToDisk:$FlushToDisk
+        }else{Save-Record}
     } finally {$script:R=$SavedR;$script:RecordPath=$SavedPath}
 }
 function Save {
@@ -955,31 +975,31 @@ function State-Helper {
     if($SeedInterlock){
         if(-not $Root -or $Mounts.Count -ne 6 -or
            $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock,target=/run/r7-maintenance-source,readonly,volume-nocopy' -or
-           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,volume-nocopy' -or
-           $Mounts[5] -cne 'type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy'){
+           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy' -or
+           $Mounts[5] -cne 'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy'){
             throw 'RELEASE_SUCCESSOR_SEED_MOUNT_INVALID'
         }
-        foreach($Volume in @('fortis-r7-maintenance-interlock','fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+        foreach($Volume in @('fortis-r7-maintenance-interlock','fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
             Assert-Volume $Volume
         }
         Assert-OnlyWriter 'fortis-r7-maintenance-interlock'
-        Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
+        Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
     } elseif($BeginIntent){
         if(-not $Root -or $Mounts.Count -ne 4 -or
-           $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy' -or
-           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy'){
+           $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy' -or
+           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy'){
             throw 'RELEASE_SUCCESSOR_BEGIN_INTENT_MOUNT_INVALID'
         }
-        foreach($Volume in @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+        foreach($Volume in @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
             Assert-Volume $Volume;Assert-OnlyWriter $Volume
         }
     } elseif($LatestPublication){
         if(-not $Root -or $Mounts.Count -ne 4 -or
-           $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,volume-nocopy' -or
-           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy'){
+           $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy' -or
+           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy'){
             throw 'RELEASE_SUCCESSOR_PUBLICATION_MOUNT_INVALID'
         }
-        foreach($Volume in @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+        foreach($Volume in @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
             Assert-Volume $Volume
             Assert-OnlyWriter $Volume
         }
@@ -1012,7 +1032,9 @@ function State-Helper {
     $TimedAction=$Payload.action -cin @('inspect','clone','uncertain_growth_snapshot','uncertain_growth_review','successor_freeze_inspect','successor_freeze_apply_verify')
     if($TimedAction){Write-ReleaseTiming ('HELPER_'+$Payload.action.ToUpperInvariant()+'_BEGIN')}
     try {
-        (Private-Process ($Arguments+$Mounts+@('--entrypoint','python',$script:Image,'-I','-B','-c',$Wrapper)) (ConvertTo-Json -InputObject $Payload -Depth 25 -Compress) @Native) | ConvertFrom-Json
+        $Output=Private-Process ($Arguments+$Mounts+@('--entrypoint','python',$script:Image,'-I','-B','-c',$Wrapper)) (ConvertTo-Json -InputObject $Payload -Depth 25 -Compress) @Native
+        if($TimedAction){ConvertFrom-BoundedPrivateJson $Output}
+        else{ConvertFrom-Json -InputObject $Output}
     } finally {
         if($TimedAction){Write-ReleaseTiming ('HELPER_'+$Payload.action.ToUpperInvariant()+'_END')}
     }
@@ -1032,14 +1054,14 @@ function Read-SuccessorFreezeSeal {
     if($null -ne $Latest -and ($Latest -isnot [bool] -or -not $Latest)){
         throw 'RELEASE_SUCCESSOR_FREEZE_BINDING_INVALID'
     }
-    if($Latest){$InterlockVolume='fortis-r7-maintenance-interlock-v2'}
+    if($Latest){$InterlockVolume='fortis-r7-maintenance-interlock-v3'}
     Assert-Volume $StateVolume
     Assert-Volume $InterlockVolume
     $Mounts=@('--mount',('type=volume,source='+$StateVolume+',target=/source,readonly,volume-nocopy'),
         '--mount',('type=volume,source='+$InterlockVolume+',target=/run/r7-maintenance,readonly,volume-nocopy'))
     if($Latest){
-        Assert-Volume 'fortis-r7-maintenance-anchor'
-        $Mounts+=@('--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+        Assert-Volume 'fortis-r7-maintenance-anchor-v3'
+        $Mounts+=@('--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     }
     $Frozen=State-Helper $Payload $Mounts
     if($Payload -is [Collections.IDictionary] -and $Payload.Contains('prepare')){
@@ -1132,7 +1154,7 @@ function Read-BootstrapSeedSource {
     Assert-CorrectiveRegistryContainer (Container $Pair.targetPreviewId) $Nonce $Pair.targetRegistryImage $Pair.targetRegistryProfile 'preview' $Commit -Status 'exited'
     Assert-CorrectiveTargetHolders $Nonce @($Old.Id,$Pair.targetRegistryId,$Pair.targetPreviewId)
     if($Live){
-        if(Test-Path -LiteralPath (Join-Path $ReleaseBase 'maintenance-publication-v2.json')){
+        if(Test-Path -LiteralPath (Join-Path $ReleaseBase 'maintenance-publication-v3.json')){
             throw 'RELEASE_SUCCESSOR_BOOTSTRAP_ALREADY_SEEDED'
         }
         $Actual=Read-CorrectiveCheckpoint $Pair.targetRegistryId $Nonce $Pair.targetRegistryProfile $Pair.targetRegistryImage 3 $Commit
@@ -1181,8 +1203,17 @@ function Assert-BootstrapFrozenCheck {
        $Binding.image -cne $Attempt.runtime.image -or $Binding.registryReleaseNonce -cne $Attempt.runtime.registryReleaseNonce -or
        $Binding.confirmWorkerQuiescent -ne $true -or $Binding.allowUncertainGrowth -ne $false -or
        $Binding.acceptUnverifiedRestore -ne $false -or $Binding.preserveApprovedRequest -or
-       $null -eq $Check.sourceReceipt -or -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt)){
+       $null -eq $Check.sourceReceipt -or -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_CHECK_CHANGED'
+    }
+    # The new Check carries the immutable retirement evidence. A changed
+    # historical branch is a STOP, not permission to repair or reseed it.
+    if($Binding.PSObject.Properties['bootstrapPair'] -and $Binding.bootstrapPair.PSObject.Properties['returnedBranch']){
+        $Retained=$Binding.bootstrapPair.returnedBranch
+        if((Get-FileHash -LiteralPath (Join-Path $ReleaseBase 'bf17c4af65744df5a1042e81a498a7ab\record.json') -Algorithm SHA256).Hash -cne $Retained.recordHash -or
+           (Get-FileHash -LiteralPath (Join-Path $ReleaseBase 'maintenance-publication-v2.json') -Algorithm SHA256).Hash -cne $Retained.anchorHash){
+            throw 'D291_RETURNED_BRANCH_CHANGED'
+        }
     }
     foreach($Pin in @(@($Pointer,$Binding.currentPointerHash),@($PrimaryPointer,$Binding.primaryPointerHash),
         @((Join-Path $ReleaseBase 'primary-backup.json'),$Binding.backupPointerHash))){
@@ -1191,7 +1222,7 @@ function Assert-BootstrapFrozenCheck {
         }
     }
     Assert-OnlyWriter $Source.runtime.stateVolume
-    if(-not (Same-Json (Receipt $Source.runtime.stateVolume -Exact:$Binding.requireExactUncertain -ExactClaimed:$Binding.requireExactClaimed -ExactApproved:$Binding.requireExactApproved) $Check.sourceReceipt)){
+    if(-not (Same-Json (Receipt $Source.runtime.stateVolume -Exact:$Binding.requireExactUncertain -ExactClaimed:$Binding.requireExactClaimed -ExactApproved:$Binding.requireExactApproved) $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_FROZEN_GATEWAY_CHANGED'
     }
     $Pair=(Read-Private $Source.path).correctivePair
@@ -1265,14 +1296,14 @@ function Initialize-SuccessorBootstrapInterlock {
     $Old=Read-BootstrapSeedSource $Source
     Assert-BootstrapFrozenCheck $Source $CheckPath $CheckHash
     if(-not (Same-Json (Read-BootstrapSeedSource $Source) $Old)){throw 'RELEASE_SUCCESSOR_SEED_SOURCE_CHANGED'}
-    $Path=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $Path=Join-Path $ReleaseBase 'maintenance-publication-v3.json'
     $Intent=[ordered]@{schema='fortis-successor-maintenance-publication-v2';state='Pending'
         sourceRecordHash=$Source.hash;record=$Old.record;digest=$Old.digest;registryDigest=$null}
     $Committed=[ordered]@{schema=$Intent.schema;state='Committed';sourceRecordHash=$Source.hash
         record=$Old.record;digest=$Old.digest;registryDigest=$null}
     $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock,target=/run/r7-maintenance-source,readonly,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy')
+        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
     $Payload=@{action='successor_interlock_seed';mode='readback';record=$Old.record;digest=$Old.digest}
     $Existing=if(Test-Path -LiteralPath $Path){Read-Private $Path}
     $Actual=State-Helper $Payload $Mounts -Root
@@ -1467,7 +1498,7 @@ function Read-BootstrapFrozenIntent {
        $Pair.registryImage -cne ('sha256:'+$Pair.checked.artifacts.registry) -or
        $Attempt.runtime.registryReleaseNonce -cne $Pair.checked.gateway.releaseNonce -or
        (-not $RuntimeBound -and $Attempt.runtime.registryProfileDigest -cne $Pair.checked.gateway.profileDigest) -or
-       -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt)){
+       -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_OWNER_GO_CHANGED'
     }
     $Proof=Read-BootstrapOwnerReviewProof $Attempt.bootstrapReviewProofRecord $Pair
@@ -1515,7 +1546,7 @@ function Read-OrdinaryFrozenIntent {
        $Go.schemaVersion -ne 1 -or $Go.intentDigest -cne $Context.intentDigest -or
        $Go.checkDigest -cne $CheckHash.ToLowerInvariant() -or $Go.attemptId -cne $Auth.attemptId -or
        $Go.targetGeneration -cne $Auth.targetGeneration -or $Go.sourceRecordDigest -cne $Auth.sourceRecordDigest -or
-       -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt)){
+       -not (Same-Json $Attempt.sourceReceipt $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
     }
     if($Attempt.runtime.PSObject.Properties['registryDelivery']){
@@ -1584,7 +1615,7 @@ function Invoke-BootstrapFrozenPair {
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
     $State='fortis-registry-state-e13b-'+$Id
     $ConfigVolume='fortis-registry-config-e13b-'+$Id+'-prepared'
-    foreach($Volume in @($State,$ConfigVolume,'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+    foreach($Volume in @($State,$ConfigVolume,'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
         Assert-Volume $Volume
     }
     $RegistryInfo=@(Docker-Json @('image','inspect',$Pair.registryImage))[0]
@@ -1602,7 +1633,7 @@ function Invoke-BootstrapFrozenPair {
         if($Published.digest -cne $Seed.digest){throw 'RELEASE_SUCCESSOR_SEED_UNCONFIRMED'}
     }
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
-    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
+    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
     $Code=@'
 import json,sys
 sys.path.insert(0,'/opt/fortis')
@@ -1628,25 +1659,25 @@ print(json.dumps(result,sort_keys=True,separators=(',',':')))
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','512m',
         '--mount',('type=volume,source='+$State+',target=/run/fortis-registry-state,volume-nocopy'),
         '--mount',('type=volume,source='+$ConfigVolume+',target=/run/fortis-registry-runtime,readonly,volume-nocopy'),
-        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
         $Pair.registryImage)
     $Payload=@{profile=$Pair.registryProfileSha256
         review=$Pair.reviewSha256;evidence=$Pair.evidenceSha256;source=$Intent.check.binding.sourceSha
         checked=$Pair.checked;go=$Intent.go;sourceReceipt=$Intent.check.sourceReceipt
         seed=$Seed.digest;seedRecord=$Seed.record;readback=[bool]$Readback}
     if($Readback){
-        $Result=(Python-Code $ReadArgs $Code (ConvertTo-Json -Compress -Depth 25 $Payload))|ConvertFrom-Json
+        $Result=ConvertFrom-BoundedPrivateJson (Python-Code $ReadArgs $Code (ConvertTo-BoundedReleaseJson $Payload))
     } else {
         try {
-            $Result=(Python-Code $WriteArgs $Code (ConvertTo-Json -Compress -Depth 25 $Payload))|ConvertFrom-Json
+            $Result=ConvertFrom-BoundedPrivateJson (Python-Code $WriteArgs $Code (ConvertTo-BoundedReleaseJson $Payload))
         } catch {
             # Never repeat a writer blindly. Prove original receipts on a
             # stable RO copy, including surviving WAL after process failure.
             Write-Warning 'RELEASE_SUCCESSOR_BOOTSTRAP_PAIR_READBACK'
             Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
             $Payload.readback=$true
-            $Result=(Python-Code $ReadArgs $Code (ConvertTo-Json -Compress -Depth 25 $Payload))|ConvertFrom-Json
+            $Result=ConvertFrom-BoundedPrivateJson (Python-Code $ReadArgs $Code (ConvertTo-BoundedReleaseJson $Payload))
         }
     }
     $Plan=$Result.phasePlan
@@ -1704,7 +1735,7 @@ function Save-BootstrapPreparedAttempt {
     if(-not (Same-Json $Fresh $script:BootstrapPair)){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPATIBILITY_CHANGED'}
     $Receipt=Verify-Checked-Image $Source $Report -ReturnReceipt
     if((Get-FileHash -LiteralPath $CheckPath -Algorithm SHA256).Hash -ine $CheckHash -or
-       -not (Same-Json $Receipt $Check.sourceReceipt)){
+       -not (Same-Json $Receipt $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_CHECK_CHANGED'
     }
     $script:R['bootstrapCheckRecord']=$CheckPath
@@ -1829,7 +1860,7 @@ function Invoke-BootstrapFinalMaterialHelper {
             targetRoot=$(if($Role -ceq 'State'){$Pair.checked.roots.state}else{$Pair.finalRoots.$Role})}
     }else{
         if($Role -ceq 'State'){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_FINAL_MATERIAL_CHANGED'}
-        Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
+        Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
         $InputValue=@{checked=$Pair.checked;go=$Intent.go;sourceReceipt=$Intent.check.sourceReceipt
             review=$Pair.reviewSha256;evidence=$Pair.evidenceSha256;seed=$Seed.record;seedDigest=$Seed.digest
             begin=$Intent.attempt.bootstrapBegin;publication=$Publication;verifyOnly=[bool]$VerifyOnly
@@ -1840,8 +1871,8 @@ function Invoke-BootstrapFinalMaterialHelper {
     $Common=@('run','--rm','-i','--pull=never','--network','none','--read-only',
         '--name',('fortis-registry-seal-'+$Role.ToLowerInvariant()+'-'+$Id),
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32',
-        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     if($Role -ceq 'State'){
         $OldState='fortis-registry-state-e13b-'+$Source.runtime.registryReleaseNonce.Replace('-','')
         $State='fortis-registry-state-e13b-'+$Id;$Config='fortis-registry-config-e13b-'+$Id+'-prepared'
@@ -1910,7 +1941,7 @@ result=seal_bootstrap_gateway_material(checked=p['checked'],authorization=auth,s
 print(json.dumps(result,sort_keys=True,separators=(',',':')))
 '@
     }
-    $Actual=(Python-Code $Arguments $Code (ConvertTo-Json -Compress -Depth 25 $InputValue))|ConvertFrom-Json
+    $Actual=ConvertFrom-BoundedPrivateJson (Python-Code $Arguments $Code (ConvertTo-BoundedReleaseJson $InputValue -Scope paired-input))
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
     return $Actual
 }
@@ -2052,7 +2083,7 @@ function Read-BootstrapReceiver {
             $Allowed+=@($Intent.attempt.source.runtime.pilotId,$Original.bootstrapReceiver.id)
         }
         Assert-OperationalMaintenanceHolders $Intent.attempt.source $Allowed 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'
-    }else{Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') $Allowed 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'}
+    }else{Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') $Allowed 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'}
     return $C
 }
 function Start-BootstrapReceiver {
@@ -2107,8 +2138,8 @@ function Start-BootstrapReceiver {
             @(('fortis-registry-read-'+$Id),'/run/fortis-registry-read',''),
             @(('fortis-registry-source-evidence-'+$Id),'/run/fortis-registry-source-evidence',',readonly'),
             @(('fortis-registry-source-'+$Id),'/run/fortis-registry-source',',readonly'),
-            @('fortis-r7-maintenance-interlock-v2','/run/r7-maintenance',',readonly'),
-            @('fortis-r7-maintenance-anchor','/run/r7-maintenance-anchor',',readonly'))
+            @('fortis-r7-maintenance-interlock-v3','/run/r7-maintenance',',readonly'),
+            @('fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',',readonly'))
         $Arguments=@('create','--pull=never','--name',$Saved.name,'--label',('io.fortis.bootstrap-attempt='+$Saved.attemptId),
             '--restart=no','--init','--network=none','--read-only','--user','20002:20002',
             '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','64','--memory','512m',
@@ -2195,7 +2226,7 @@ function Assert-BootstrapNoReceiver {
         Assert-ReleaseVolumeHolders @($P.stateVolume) @() 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
         Assert-OperationalMaintenanceHolders $Source @($Source.runtime.pilotId,$Original.bootstrapReceiver.id) 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
     }else{
-        Assert-ReleaseVolumeHolders @($P.stateVolume,'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') @() 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
+        Assert-ReleaseVolumeHolders @($P.stateVolume,'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
     }
     $Names=@((Docker-Text @('ps','-a','--format','{{.Names}}')) -split '\r?\n')
     if($Names -ccontains $P.pilotName -or $Names -ccontains ('fortis-registry-successor-'+$P.registryReleaseNonce.Replace('-',''))){
@@ -2254,7 +2285,7 @@ function Stop-BootstrapSourcePair {
             $Verify=New-SuccessorApplyVerifyPayload $Intent.context.payload $O.check $Check.maintenanceTransitions $Publication.digest
             $Verify.prepareStop=@{sourceRecordDigest=$O.stop.sourceRecordDigest;checkedRecordDigest=$O.stop.checkedRecordDigest;targetImageId=$O.stop.targetImageId}
             $Fresh=Read-SuccessorFreezeSeal $Verify $Source.runtime.stateVolume 'fortis-r7-maintenance-interlock'
-            if(-not (Same-Json $Fresh.stopIntent $O.stop) -or -not (Same-Json $Fresh.sourceReceipt $Check.sourceReceipt)){
+            if(-not (Same-Json $Fresh.stopIntent $O.stop) -or -not (Same-Json $Fresh.sourceReceipt $Check.sourceReceipt -Scope receipt)){
                 throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
             }
         }elseif(-not (Same-Json $Publication.record $O.stop.next) -and
@@ -2271,7 +2302,7 @@ function Stop-BootstrapSourcePair {
         $Verify=New-SuccessorApplyVerifyPayload $Intent.context.payload $O.check $Check.maintenanceTransitions $Digest
         $Verify.stoppedIntent=$O.stop
         $Fresh=Read-SuccessorFreezeSeal $Verify $Source.runtime.stateVolume 'fortis-r7-maintenance-interlock'
-        if(-not (Same-Json $Fresh.sourceReceipt $Check.sourceReceipt)){throw 'RELEASE_SUCCESSOR_ORDINARY_STATE_CHANGED'}
+        if(-not (Same-Json $Fresh.sourceReceipt $Check.sourceReceipt -Scope receipt)){throw 'RELEASE_SUCCESSOR_ORDINARY_STATE_CHANGED'}
         Assert-Release-Production
         return
     }
@@ -2373,18 +2404,18 @@ function Restore-OrdinarySourcePair {
         Assert-CorrectiveGateAbsent $Intent.attempt.runtime
         $B=$Intent.check.binding
         $Receipt=Receipt $P.stateVolume -Exact:$B.requireExactUncertain -ExactClaimed:$B.requireExactClaimed -ExactApproved:$B.requireExactApproved
-        if(-not (Same-Json $Receipt $O.sourceReceipt)){throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_STATE_CHANGED'}
+        if(-not (Same-Json $Receipt $O.sourceReceipt -Scope receipt)){throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_STATE_CHANGED'}
         $Id=$P.registryReleaseNonce.Replace('-','')
         $State='fortis-registry-state-e13b-'+$Id;$Config='fortis-registry-config-e13b-'+$Id
-        foreach($V in @($State,$Config,'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){Assert-Volume $V}
+        foreach($V in @($State,$Config,'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){Assert-Volume $V}
         $Arguments=@('run','--rm','-i','--pull=never','--network','none','--read-only',
             '--name',('fortis-registry-return-'+$Id),'--user','20002:20002',
             '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','1024m',
             '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=640m,uid=20002,gid=20002,mode=0700',
             '--mount',('type=volume,source='+$State+',target=/run/fortis-registry-state,readonly,volume-nocopy'),
             '--mount',('type=volume,source='+$Config+',target=/run/fortis-registry-runtime,readonly,volume-nocopy'),
-            '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-            '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
             $Intent.pair.registryImage)
         $Code=@'
 import json,sys
@@ -2397,7 +2428,7 @@ print(json.dumps(r,sort_keys=True,separators=(',',':')))
 '@
         $Payload=@{profile=$Rows.receiver.profileDigest;intent=$O.intent;begin=$O.begin
             check=$O.check;sourceReceipt=$Receipt;stop=$O.stop;publication=$Published}
-        $Proof=(Python-Code $Arguments $Code (ConvertTo-Json -Compress -Depth 25 $Payload))|ConvertFrom-Json
+        $Proof=ConvertFrom-BoundedPrivateJson (Python-Code $Arguments $Code (ConvertTo-BoundedReleaseJson $Payload))
         if($Proof.record.phase -cne 'RECOVERY_HOLD' -or $Proof.record.generation -cne $P.maintenanceGeneration -or
            $Proof.record.previousDigest -cne $Published.digest -or $Proof.registryDigest -cne $O.begin.registryDigest -or
            -not (Same-Json $Proof.checkpoint $O.begin.checkpoint) -or
@@ -3087,7 +3118,7 @@ function Assert-BootstrapPreparedAttemptSelfTest {
         function Assert-BootstrapNoReceiver {}
         function Assert-Release-Production {}
         function Save {param([switch]$FlushToDisk)
-            if(-not $FlushToDisk -or -not (Same-Json $script:R.sourceReceipt $Receipt) -or
+            if(-not $FlushToDisk -or -not (Same-Json $script:R.sourceReceipt $Receipt -Scope receipt) -or
                -not (Same-Json $script:R.bootstrapOwnerGo $Go)){throw 'FIXTURE_ATTEMPT_NOT_DURABLE'}
             $Fixture.events.Add('SAVE');$Fixture.records[$script:RecordPath]=$script:R}
         function Write-Private {param($Path,$Value,[switch]$FlushToDisk)
@@ -3153,7 +3184,7 @@ function Assert-BootstrapPreparedAttemptSelfTest {
             if(-not (Same-Json $Stop $Intent)){throw 'FIXTURE_STOP_DRIFT'}
             $Fixture.events.Add('STOP_INTENT');$Fixture.records[$StopPath]=$Intent;return $StopPath}
         function Save {param([switch]$FlushToDisk)
-            if(-not $FlushToDisk -or -not (Same-Json $script:R.sourceReceipt $Receipt) -or
+            if(-not $FlushToDisk -or -not (Same-Json $script:R.sourceReceipt $Receipt -Scope receipt) -or
                $script:R.bootstrapOwnerGo.intentDigest -cne $Context.intentDigest){throw 'FIXTURE_ATTEMPT_NOT_DURABLE'}
             $Fixture.events.Add('SAVE')
             $Fixture.records[$script:RecordPath]=$script:R|ConvertTo-Json -Depth 30|ConvertFrom-Json}
@@ -3485,7 +3516,7 @@ function Assert-BootstrapFrozenPairSelfTest {
                $P.profile -cne $Pair.registryProfileSha256 -or $P.review -cne $Pair.reviewSha256 -or
                $P.evidence -cne $Pair.evidenceSha256 -or $P.seed -cne ('8'*64) -or
                -not (Same-Json $P.go $Fixture.records[$script:RecordPath].bootstrapOwnerGo) -or
-               -not (Same-Json $P.sourceReceipt $Check.sourceReceipt)){
+               -not (Same-Json $P.sourceReceipt $Check.sourceReceipt -Scope receipt)){
                 throw 'BOOTSTRAP_BRIDGE_SELFTEST_BINDING'
             }
             $StateArg=@($Arguments|Where-Object{$_ -match 'target=/run/fortis-registry-state'})
@@ -3568,8 +3599,16 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
     $script:RegistryBoundReleaseNonce='11111111-1111-4111-8111-111111111111'
     $script:RegistryReaderVolume='fixture-reader'
     $Source=@{runtime=@{registryReaderVolume='fixture-old';stateVolume='fixture-state'}}
-    $Fixture=@{schema='';sent=$null;calls=0;reads=0}
+    $Fixture=@{schema='';sent=$null;calls=0;reads=0;returnedReads=0;denyReturned=$false}
     function Read-BootstrapSeedSource {param($Source,[switch]$Live) if(-not $Live){throw 'DISPATCH_FIXTURE_MODE'}}
+    # The dispatcher fixture has no host release records. Replace only
+    # this external proof boundary; its real checks have their own SelfTest.
+    function Read-D291ReturnedBranch {
+        param($Source,$Seed)
+        $Fixture.returnedReads++
+        if($Fixture.denyReturned){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        return @{recordHash=('d'*64);anchorHash=('e'*64)}
+    }
     function Assert-CorrectiveTargetHolders {}
     function Assert-Volume {}
     function Assert-OnlyWriter {}
@@ -3589,15 +3628,20 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
     }
     try {
         [IO.File]::WriteAllBytes($DeliveryPath,$Bytes)
+        $Fixture.denyReturned=$true
+        try{$null=Read-BootstrapCompatibility $Source;throw 'DISPATCH_FIXTURE_RETURNED_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'D291_RETURNED_BRANCH_CHANGED'){throw}}
+        if($Fixture.returnedReads -ne 1 -or $Fixture.calls -ne 0){throw 'DISPATCH_FIXTURE_EFFECT_AFTER_DENIAL'}
+        $Fixture.denyReturned=$false
         foreach($Recheck in @($false,$true)){
             foreach($Schema in @('fortis-registry-bootstrap-review-v1','fortis-registry-bootstrap-recovery-v2',
                 'fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')){
-                $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null
+                $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null;$Fixture.returnedReads=0
                 try{$null=Read-BootstrapCompatibility $Source -Recheck:$Recheck;throw 'DISPATCH_FIXTURE_NO_CONSUMER'}
                 catch{if($_.Exception.Message -cne 'DISPATCH_FIXTURE_CONSUMER'){throw}}
                 $NeedsProof=$Schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')
                 $Expected=if($NeedsProof){[Convert]::ToBase64String($Bytes)}else{''}
-                if($Fixture.calls -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
+                if($Fixture.calls -ne 1 -or $Fixture.returnedReads -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
                     throw 'DISPATCH_FIXTURE_PROOF_CHANGED'
                 }
             }
@@ -3705,7 +3749,7 @@ function Read-SuccessorPublication {
     $Delivery=if($Source.runtime -is [Collections.IDictionary]){$Source.runtime['registryDelivery']}
         else{$Field=$Source.runtime.PSObject.Properties['registryDelivery'];if($Field){$Field.Value}}
     $Latest=Test-SuccessorLatestDelivery $Delivery
-    $Operational=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $Operational=Join-Path $ReleaseBase 'maintenance-publication-v3.json'
     if($Source.runtime.runId -ceq 'cd6d3d97350e4f5590d9c3e9ece69580'){$Latest=$true}
     $Path=if($Latest){$Operational}else{Join-Path $ReleaseBase ('maintenance-publication-'+$Source.runtime.runId+'.json')}
     $Anchor=Read-Private $Path
@@ -3753,7 +3797,7 @@ function Read-SuccessorRuntimePublication {
         if($Release.runtime.$Field -cne $Runtime.$Field){throw 'RELEASE_SUCCESSOR_PUBLICATION_SCOPE_INVALID'}
     }
     $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v2.json')
+    $Anchor=Read-Private (Join-Path $ReleaseBase 'maintenance-publication-v3.json')
     # During handover the original protected source owns the same anchor.
     # After rebinding it must name the exact current release. No other
     # release, older anchor, or mounted projection can substitute.
@@ -3797,7 +3841,7 @@ function Assert-SuccessorRuntimePublicationSelfTest {
         registryReleaseNonce='fixture';registryProfileDigest=('f'*64);maintenanceGeneration=('1'*64)
         registryDelivery=@{latestPin=$true}}
     $Path=Join-Path $ReleaseBase ($Runtime.runId+'\record.json')
-    $Latest=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $Latest=Join-Path $ReleaseBase 'maintenance-publication-v3.json'
     $Release=@{schema='fortis-extension-release-v1';phase='Complete';runtime=$Runtime;source=$Old}
     $Anchor=@{schema='fortis-successor-maintenance-publication-v2';state='Committed';sourceRecordHash=$Old.hash
         digest=('2'*64);registryDigest=('3'*64);record=@{generation=$Runtime.maintenanceGeneration
@@ -3888,8 +3932,8 @@ function Publish-SuccessorLatestInterlock {
                 nextRegistryDigest=$RegistryDigest}) -FlushToDisk
         }
     }
-    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy')
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
     $Payload=@{action='successor_interlock_publish';mode='readback';previous=$Previous;next=$Next
         latest=@{previousRegistryDigest=$PriorRegistryDigest;nextRegistryDigest=$RegistryDigest}}
     $Actual=State-Helper $Payload $Mounts -Root
@@ -4279,7 +4323,7 @@ function Complete-SuccessorMaintenanceCheck {
     # CHECK_SEALED and state against what this Check stored.
     $Verify=New-SuccessorApplyVerifyPayload $Payload $Seal $Transitions $Digest
     $Final=Read-SuccessorFreezeSeal $Verify $Source.runtime.stateVolume 'fortis-r7-maintenance-interlock'
-    if(-not (Same-Json $Final.sourceReceipt $Stored.sourceReceipt)){
+    if(-not (Same-Json $Final.sourceReceipt $Stored.sourceReceipt -Scope receipt)){
         throw 'RELEASE_SUCCESSOR_CHECK_RECORD_CHANGED'
     }
     return $Digest
@@ -5142,9 +5186,9 @@ function Image-RegistrySuccessor-Preflight {
     $Reader='fortis-r7-registry-reader-'+$Id
     $Socket='fortis-registry-read-'+$Id
     $Evidence='fortis-registry-source-evidence-'+$Id
-    $Interlock=if($LatestPin){'fortis-r7-maintenance-interlock-v2'}else{'fortis-r7-maintenance-interlock'}
+    $Interlock=if($LatestPin){'fortis-r7-maintenance-interlock-v3'}else{'fortis-r7-maintenance-interlock'}
     foreach($Volume in @($Reader,$Socket,$Evidence,$Interlock)){Assert-Volume $Volume}
-    if($LatestPin){Assert-Volume 'fortis-r7-maintenance-anchor'}
+    if($LatestPin){Assert-Volume 'fortis-r7-maintenance-anchor-v3'}
     Assert-OnlyWriter $Reader
     if($IncumbentVolume){Assert-OnlyWriter $Evidence}
     $Code=@'
@@ -5177,7 +5221,7 @@ print(json.dumps(result,separators=(',',':'),sort_keys=True))
         '--mount',('type=volume,source='+$Evidence+',target=/run/fortis-registry-source-evidence,readonly,volume-nocopy'),
         '--mount',('type=volume,source='+$Interlock+',target=/run/r7-maintenance,readonly,volume-nocopy'))
     if($LatestPin){
-        $Args+=@('--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+        $Args+=@('--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     }
     if($IncumbentVolume){
         Assert-Volume $IncumbentVolume
@@ -5241,6 +5285,199 @@ print(json.dumps({'material':result,'finalRoot':inspect_bootstrap_empty_profile_
     return $GatewayRead
 }
 
+function Read-D291ReturnedBranch {
+    param($Source,$Seed)
+    # Finite replacement of the actual failed #297 branch, not an ordinary
+    # reseed or permission to retire arbitrary failed generations.
+    $Path=Join-Path $ReleaseBase 'bf17c4af65744df5a1042e81a498a7ab\record.json'
+    $CheckPath=Join-Path $ReleaseBase 'image-check-b2b54ca1c6114d079c7ab8b87c5fb3f7\record.json'
+    $CheckHash='bb784fc3280be24081017cc74b0805e7118585886b5589a4808a97c1b2d9d4f3'
+    $AnchorPath=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $RecordHash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $AnchorHash=(Get-FileHash -LiteralPath $AnchorPath -Algorithm SHA256).Hash
+    $PriorPath=$script:RecordPath;$PriorRecord=$script:R
+    try {
+        $script:RecordPath=$Path
+        $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash -Returning
+        $R=$Intent.attempt;$P=$R.runtime;$Receiver=$R.bootstrapReceiver
+        $Go=$Intent.go;$Pair=$Intent.pair
+        if($R.phase -cne 'Returned' -or $R.activated -ne $false -or $R.probesPassed -ne $false -or
+           $P.runId -cne 'bf17c4af65744df5a1042e81a498a7ab' -or
+           $P.pilotName -cne ('fortis-github-pilot-'+$P.runId) -or
+           $P.stateVolume -cne ('fortis-github-pilot-state-'+$P.runId) -or
+           $Receiver.name -cne ('fortis-registry-successor-'+$P.registryReleaseNonce.Replace('-','')) -or
+           $P.registryReleaseNonce -cne 'f3c12b33-5948-4502-b732-06fc9aef937e' -or
+           $Go.attemptId -cne '194b35c9-a5bd-496d-bdd5-5e939a7d3fdf' -or
+           $Go.targetGeneration -cne '9eab6f7a9ba4f25c8ef8546c8bde7be2c5e4cf387688edb3cdf29a030860bf36' -or
+           $Intent.check.binding.sourceSha -cne '117dc50af85729d9634206b82900b3281e7a07a3' -or
+           $P.image -cne 'sha256:c2e080c9a521dae25082630e41ad2452252499807502a669b79fdcdec53eca14' -or
+           $Receiver.image -cne 'sha256:ddfb54b797723bcf17dc5c29e58eb4a331c806bb23af64add9b21cebb7306f45' -or
+           $P.pilotId -cnotmatch '^[0-9a-f]{64}$' -or $Receiver.id -cnotmatch '^[0-9a-f]{64}$' -or
+           $P.pilotId -ceq $Receiver.id){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        $G=Container $P.pilotId;$Reg=Container $Receiver.id
+        if($G.Id -cne $P.pilotId -or $G.Image -cne $P.image -or $G.Name -cne ('/'+$P.pilotName) -or
+           $Reg.Id -cne $Receiver.id -or $Reg.Image -cne $Receiver.image -or $Reg.Name -cne ('/'+$Receiver.name) -or
+           $Reg.Config.Labels.'io.fortis.bootstrap-attempt' -cne $Go.attemptId){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        foreach($C in @($G,$Reg)){
+            if($C.State.Status -cne 'exited' -or $C.HostConfig.RestartPolicy.Name -cne 'no' -or
+               $C.HostConfig.RestartPolicy.MaximumRetryCount -ne 0){throw 'D291_RETURNED_BRANCH_CHANGED'}
+            foreach($Mount in @(@('fortis-r7-maintenance-interlock-v2','/run/r7-maintenance'),
+                                  @('fortis-r7-maintenance-anchor','/run/r7-maintenance-anchor'))){
+                $M=@($C.Mounts|Where-Object{$_.Destination -ceq $Mount[1]})
+                if($M.Count -ne 1 -or $M[0].Type -cne 'volume' -or $M[0].Name -cne $Mount[0] -or
+                   $M[0].Source -cne ('/var/lib/docker/volumes/'+$Mount[0]+'/_data') -or
+                   $M[0].RW -isnot [bool] -or $M[0].RW){throw 'D291_RETURNED_BRANCH_CHANGED'}
+            }
+        }
+        $Ids=@($G.Id,$Reg.Id);$OldNonce=$P.registryReleaseNonce;$Id=$OldNonce.Replace('-','')
+        $State='fortis-registry-state-e13b-'+$Id
+        $Prepared='fortis-registry-config-e13b-'+$Id+'-prepared'
+        # The marker probe and retained journal must inspect the exact
+        # state volumes mounted by the failed pair, not a decoy volume.
+        foreach($Entry in @(@($G,$P.stateVolume,'/state',$true),
+                             @($Reg,$State,'/run/fortis-registry-state',$true),
+                             @($Reg,('fortis-registry-config-e13b-'+$Id),'/run/fortis-registry-runtime',$false))){
+            $C=$Entry[0];$Volume=$Entry[1];$Destination=$Entry[2]
+            $M=@($C.Mounts|Where-Object{$_.Destination -ceq $Destination})
+            if($M.Count -ne 1 -or $M[0].Type -cne 'volume' -or $M[0].Name -cne $Volume -or
+               $M[0].Source -cne ('/var/lib/docker/volumes/'+$Volume+'/_data') -or
+               $M[0].RW -isnot [bool] -or $M[0].RW -ne $Entry[3]){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        }
+        foreach($V in @($State,$Prepared,$P.stateVolume,'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+            Assert-Volume $V
+        }
+        Assert-CorrectiveTargetHolders $OldNonce $Ids -PreparedProfiles
+        Assert-ReleaseVolumeHolders @($P.stateVolume) @($G.Id) 'D291_RETURNED_BRANCH_CHANGED'
+        Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') $Ids 'D291_RETURNED_BRANCH_CHANGED'
+        $script:R=$R
+        Assert-CorrectiveGateAbsent $P
+        $Publication=Read-Private $AnchorPath
+        $Code=@'
+import json,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.registry.owner_functional_v1_bootstrap import bootstrap_pair_authorization,read_returned_bootstrap_branch
+p=json.load(sys.stdin)
+auth=bootstrap_pair_authorization(p['checked'],p['go'],p['sourceReceipt'],
+    review_sha256=p['review'],evidence_sha256=p['evidence'],seed_digest=p['seedDigest'])
+result=read_returned_bootstrap_branch(p['profile'],review_sha256=p['review'],
+    evidence_sha256=p['evidence'],source_sha=p['source'],checked=p['checked'],
+    authorization=auth,seed=p['seed'],begin=p['begin'],publication=p['publication'])
+print(json.dumps(result,sort_keys=True,separators=(',',':')))
+'@
+        $Arguments=@('run','--rm','-i','--pull=never','--network','none','--read-only',
+            '--user','20002:20002','--cap-drop','ALL','--security-opt','no-new-privileges:true',
+            '--pids-limit','32','--memory','1024m',
+            '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=640m,uid=20002,gid=20002,mode=0700',
+            '--mount',('type=volume,source='+$State+',target=/run/fortis-registry-state,readonly,volume-nocopy'),
+            '--mount',('type=volume,source='+$Prepared+',target=/run/fortis-registry-runtime,readonly,volume-nocopy'),
+            '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
+            $BootstrapRegistryImage)
+        $Payload=@{profile=$Pair.registryProfileSha256;review=$Pair.reviewSha256;evidence=$Pair.evidenceSha256
+            source=$Intent.check.binding.sourceSha;checked=$Pair.checked;go=$Go;sourceReceipt=$Intent.check.sourceReceipt
+            seed=$Seed.record;seedDigest=$Seed.digest;begin=$R.bootstrapBegin;publication=$Publication}
+        $Proof=ConvertFrom-BoundedPrivateJson (Python-Code $Arguments $Code (ConvertTo-BoundedReleaseJson $Payload))
+        if($Proof.result -cne 'RETURNED_BOOTSTRAP_BRANCH_RETAINED_ONLY' -or $Proof.attemptId -cne $Go.attemptId -or
+           (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -cne $RecordHash -or
+           (Get-FileHash -LiteralPath $AnchorPath -Algorithm SHA256).Hash -cne $AnchorHash -or
+           (Read-Private $AttemptPointer).record -cne $Path){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        return [ordered]@{recordHash=$RecordHash;anchorHash=$AnchorHash;proof=$Proof}
+    } finally {$script:RecordPath=$PriorPath;$script:R=$PriorRecord}
+}
+
+function Assert-D291ReturnedBranchSelfTest {
+    $ReleaseBase=Join-Path ([IO.Path]::GetTempPath()) 'fortis-d291-retained-fixture'
+    $AttemptPointer=Join-Path $ReleaseBase 'attempt.json'
+    $Path=Join-Path $ReleaseBase 'bf17c4af65744df5a1042e81a498a7ab\record.json'
+    $AnchorPath=Join-Path $ReleaseBase 'maintenance-publication-v2.json'
+    $Gateway='a'*64;$Registry='b'*64
+    $GImage='sha256:c2e080c9a521dae25082630e41ad2452252499807502a669b79fdcdec53eca14'
+    $RImage='sha256:ddfb54b797723bcf17dc5c29e58eb4a331c806bb23af64add9b21cebb7306f45'
+    $Go=@{attemptId='194b35c9-a5bd-496d-bdd5-5e939a7d3fdf'
+        targetGeneration='9eab6f7a9ba4f25c8ef8546c8bde7be2c5e4cf387688edb3cdf29a030860bf36'}
+    $Fixture=@{pointer=$Path;mode='valid';reads=0;rows=@{};record=@{
+        phase='Returned';activated=$false;probesPassed=$false
+        runtime=@{runId='bf17c4af65744df5a1042e81a498a7ab';registryReleaseNonce='f3c12b33-5948-4502-b732-06fc9aef937e'
+            pilotId=$Gateway;pilotName='fortis-github-pilot-bf17c4af65744df5a1042e81a498a7ab'
+            stateVolume='fortis-github-pilot-state-bf17c4af65744df5a1042e81a498a7ab';image=$GImage}
+        bootstrapReceiver=@{id=$Registry;name='fortis-registry-successor-f3c12b3359484502b73206fc9aef937e';image=$RImage}
+        bootstrapBegin=@{fixture='begin'}}}
+    foreach($Id in @($Gateway,$Registry)){
+        $Fixture.rows[$Id]=@{Id=$Id;Image=$(if($Id -ceq $Gateway){$GImage}else{$RImage})
+            Name=$(if($Id -ceq $Gateway){'/'+$Fixture.record.runtime.pilotName}else{'/'+$Fixture.record.bootstrapReceiver.name})
+            State=@{Status='exited'};HostConfig=@{RestartPolicy=@{Name='no';MaximumRetryCount=0}}
+            Config=@{Labels=@{'io.fortis.bootstrap-attempt'=$Go.attemptId}}
+            Mounts=@(@{Type='volume';Name='fortis-r7-maintenance-interlock-v2';Destination='/run/r7-maintenance'
+                Source='/var/lib/docker/volumes/fortis-r7-maintenance-interlock-v2/_data';RW=$false},
+                @{Type='volume';Name='fortis-r7-maintenance-anchor';Destination='/run/r7-maintenance-anchor'
+                Source='/var/lib/docker/volumes/fortis-r7-maintenance-anchor/_data';RW=$false})}
+    }
+    foreach($Entry in @(@($Gateway,$Fixture.record.runtime.stateVolume,'/state',$true),
+                         @($Registry,'fortis-registry-state-e13b-f3c12b3359484502b73206fc9aef937e','/run/fortis-registry-state',$true),
+                         @($Registry,'fortis-registry-config-e13b-f3c12b3359484502b73206fc9aef937e','/run/fortis-registry-runtime',$false))){
+        $Fixture.rows[$Entry[0]].Mounts+=@{Type='volume';Name=$Entry[1];Destination=$Entry[2]
+            Source=('/var/lib/docker/volumes/'+$Entry[1]+'/_data');RW=$Entry[3]}
+    }
+    function Read-BootstrapFrozenIntent {param($Source,$CheckPath,$CheckHash,[switch]$Returning)
+        if(-not $Returning -or $script:RecordPath -cne $Path -or
+           $CheckHash -cne 'bb784fc3280be24081017cc74b0805e7118585886b5589a4808a97c1b2d9d4f3'){
+            throw 'D291_FIXTURE_INTENT'
+        }
+        return @{attempt=$Fixture.record;go=$Go;pair=@{registryProfileSha256='profile';reviewSha256='review'
+            evidenceSha256='evidence';checked=@{fixture='checked'}}
+            check=@{binding=@{sourceSha='117dc50af85729d9634206b82900b3281e7a07a3'};sourceReceipt=@{sha256=@{fixture='hash'}}}}
+    }
+    function Read-Private {param($Path)
+        if($Path -ceq $AttemptPointer){return @{record=$Fixture.pointer}}
+        if($Path -ceq $AnchorPath){return @{fixture='anchor'}}
+        throw 'D291_FIXTURE_UNEXPECTED_READ'
+    }
+    function Get-FileHash {param($LiteralPath,$Algorithm)
+        return @{Hash=$(if($Fixture.mode -ceq 'drift' -and $Fixture.reads){'c'*64}else{'d'*64})}
+    }
+    function Container {param($Id) return $Fixture.rows[$Id]}
+    function Assert-Volume {}
+    function Assert-CorrectiveTargetHolders {}
+    function Assert-ReleaseVolumeHolders {if($Fixture.mode -ceq 'holder'){throw 'D291_RETURNED_BRANCH_CHANGED'}}
+    function Assert-CorrectiveGateAbsent {if($Fixture.mode -ceq 'active'){throw 'D291_RETURNED_BRANCH_CHANGED'}}
+    function ConvertTo-BoundedReleaseJson {param($Value)
+        if(-not $Value.ContainsKey('sourceReceipt') -or $Value.ContainsKey('receipt')){
+            throw 'D291_FIXTURE_RECEIPT_SCOPE'
+        }
+        return 'fixture'
+    }
+    function Python-Code {param($Arguments,$Code,$InputText)
+        if($Arguments -cnotcontains 'type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy' -or
+           $Arguments -cnotcontains 'type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy'){
+            throw 'D291_FIXTURE_MOUNT'
+        }
+        $Fixture.reads++
+        return ('{"result":"RETURNED_BOOTSTRAP_BRANCH_RETAINED_ONLY","attemptId":"'+$Go.attemptId+'"}')
+    }
+    $Seed=@{record=@{fixture='seed'};digest='seed'}
+    $PriorPath=$script:RecordPath;$PriorRecord=$script:R
+    $Proof=Read-D291ReturnedBranch @{} $Seed
+    if($Proof.recordHash -cne ('d'*64) -or $Fixture.reads -ne 1 -or $script:RecordPath -cne $PriorPath -or
+       -not [object]::ReferenceEquals($script:R,$PriorRecord)){throw 'D291_FIXTURE_READBACK'}
+    foreach($Mode in @('phase','running','mount','state-mount','holder','active','drift','pointer')){
+        $Fixture.mode=$Mode;$Fixture.reads=0
+        if($Mode -ceq 'phase'){$Fixture.record.phase='Complete'}
+        if($Mode -ceq 'running'){$Fixture.rows[$Registry].State.Status='running'}
+        if($Mode -ceq 'mount'){$Fixture.rows[$Gateway].Mounts[0].RW=$true}
+        if($Mode -ceq 'state-mount'){$Fixture.rows[$Gateway].Mounts[2].RW=$false}
+        if($Mode -ceq 'pointer'){$Fixture.pointer='other'}
+        try{Read-D291ReturnedBranch @{} $Seed;throw 'D291_FIXTURE_UNSAFE_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'D291_RETURNED_BRANCH_CHANGED'){throw}}
+        $Fixture.record.phase='Returned';$Fixture.rows[$Registry].State.Status='exited'
+        $Fixture.rows[$Gateway].Mounts[0].RW=$false;$Fixture.pointer=$Path
+        $Fixture.rows[$Gateway].Mounts[2].RW=$true
+        if($script:RecordPath -cne $PriorPath -or -not [object]::ReferenceEquals($script:R,$PriorRecord)){
+            throw 'D291_FIXTURE_CONTEXT_CHANGED'
+        }
+    }
+    Write-Host 'FORTIS_D291_RETURNED_BRANCH_SELFTEST_PASS'
+}
+
 function Read-BootstrapCompatibility {
     param($Source,[switch]$Recheck)
     $Anchor=Read-BootstrapSeedSource $Source -Live
@@ -5257,6 +5494,8 @@ function Read-BootstrapCompatibility {
        $RegistryInfo.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_IMAGE_CHANGED'
     }
+    $Retained=Read-D291ReturnedBranch $Source $Anchor
+    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'D291_REPLACEMENT_ROOT_HOLDER_CHANGED'
     $OldReader=$Source.runtime.registryReaderVolume
     $Reader=$script:RegistryReaderVolume+'-prepared'
     $State='fortis-registry-state-e13b-'+$Id
@@ -5264,7 +5503,7 @@ function Read-BootstrapCompatibility {
     $BackupVolume='fortis-registry-backup-68f27953baaa4f18a4695d4762d3480b'
     foreach($Volume in @($OldReader,$Reader,$Source.runtime.stateVolume,$State,$RegistryConfig,$BackupVolume,$script:RegistryReaderVolume,
         ('fortis-registry-config-e13b-'+$Id),('fortis-registry-read-'+$Id),('fortis-registry-source-evidence-'+$Id),
-        ('fortis-registry-source-'+$Id),('fortis-registry-bootstrap-backup-'+$Id),'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+        ('fortis-registry-source-'+$Id),('fortis-registry-bootstrap-backup-'+$Id),'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
         Assert-Volume $Volume
     }
     foreach($Volume in @($OldReader,$Reader,$State,$RegistryConfig,$BackupVolume)){Assert-OnlyWriter $Volume}
@@ -5341,7 +5580,7 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
        (Get-FileHash -LiteralPath $BackupPath -Algorithm SHA256).Hash -ine $Review.gatewayBackupDigest -or
        $BackupRecord.schema -cne 'fortis-primary-backup-v1' -or $BackupRecord.phase -cne 'Complete' -or
        $BackupRecord.sourceRecord -cne $Source.path -or $BackupRecord.sourceHash -ine $Source.hash -or
-       (-not $Recheck -and -not (Same-Json (Receipt $BackupRecord.backupVolume) $BackupRecord.receipt)) -or
+       (-not $Recheck -and -not (Same-Json (Receipt $BackupRecord.backupVolume) $BackupRecord.receipt -Scope receipt)) -or
        $Review.registryBackupDigest -cne $Backup -or
        $Result.compatibilityDigest -cnotmatch '^[0-9a-f]{64}$' -or
        $Result.checked.gateway.profileDigest -cne $Gateway.profileDigest -or
@@ -5361,7 +5600,7 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
         reviewSha256=$BootstrapReviewSha256;evidenceSha256=$BootstrapEvidenceSha256
         checked=$Result.checked;compatibilityDigest=$Result.compatibilityDigest
         finalRoots=[ordered]@{Gateway=$GatewayRead.finalRoot;Registry=$Result.finalRoot}
-        backupRoot=$Result.backupRoot}
+        backupRoot=$Result.backupRoot;returnedBranch=$Retained}
     $null=Read-BootstrapOwnerReviewProof $BootstrapReviewProofRecord $Pair
     return $Pair
 }
@@ -5468,11 +5707,11 @@ print(json.dumps({'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':
         ('type=volume,source=fortis-registry-config-e13b-'+$Id+',target=/target,readonly,volume-nocopy'),
         ('type=volume,source=fortis-registry-state-e13b-'+$Id+',target=/state-target,readonly,volume-nocopy'),
         ('type=volume,source=fortis-registry-bootstrap-backup-'+$Id+',target=/reserve,readonly,volume-nocopy'),
-        'type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-        'type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+        'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     foreach($V in @(('fortis-registry-state-e13b-'+$OldId),('fortis-registry-config-e13b-'+$OldId),
         ('fortis-registry-config-e13b-'+$Id+'-prepared'),('fortis-registry-config-e13b-'+$Id),
-        ('fortis-registry-state-e13b-'+$Id),('fortis-registry-bootstrap-backup-'+$Id),'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){Assert-Volume $V}
+        ('fortis-registry-state-e13b-'+$Id),('fortis-registry-bootstrap-backup-'+$Id),'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){Assert-Volume $V}
     Assert-OnlyWriter ('fortis-registry-config-e13b-'+$Id+'-prepared')
     Assert-ReleaseVolumeHolders @('fortis-registry-bootstrap-backup-'+$Id) @() 'RELEASE_SUCCESSOR_ORDINARY_RESERVE_CHANGED'
     $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','20002:20002',
@@ -5531,8 +5770,8 @@ print(json.dumps(result,sort_keys=True,separators=(',',':')))
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','256m',
         '--mount',('type=volume,source='+$P.registryReaderVolume+',target=/run/r7-registry-reader,readonly,volume-nocopy'),
         '--mount',('type=volume,source='+$P.registrySocketVolume+',target=/run/fortis-registry-read,readonly,volume-nocopy'),
-        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
         $P.image)
     return ((Python-Code $Args $Code (ConvertTo-Json -Compress @{nonce=$P.registryReleaseNonce;profile=$P.registryProfileDigest
         intentDigest=$IntentDigest;readback=[bool]$Readback;drain=[bool]$Drain}))|ConvertFrom-Json)
@@ -5619,8 +5858,8 @@ function Prepare-SuccessorMaintenanceContext {
             }
         }else{
             $null=Read-OrdinarySuccessorSource $Source
-            $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-                '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,volume-nocopy')
+            $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+                '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
             $ProjectionInput=@{action='successor_begin_intent';intent=$Context.intent}
             if($Context.replacement){
                 $ProjectionInput.mode='replace';$ProjectionInput.absence=$Context.replacement
@@ -6163,8 +6402,8 @@ function Assert-CorrectiveRegistryContainer {
         @(('fortis-registry-read-'+$Id),'/run/fortis-registry-read',$true),
         @(('fortis-registry-source-evidence-'+$Id),'/run/fortis-registry-source-evidence',$false),
         @(('fortis-registry-source-'+$Id),'/run/fortis-registry-source',$false),
-        @($(if($LatestPin){'fortis-r7-maintenance-interlock-v2'}else{'fortis-r7-maintenance-interlock'}),'/run/r7-maintenance',$false))
-    if($LatestPin){$Mounts+=,@('fortis-r7-maintenance-anchor','/run/r7-maintenance-anchor',$false)}
+        @($(if($LatestPin){'fortis-r7-maintenance-interlock-v3'}else{'fortis-r7-maintenance-interlock'}),'/run/r7-maintenance',$false))
+    if($LatestPin){$Mounts+=,@('fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',$false)}
     foreach($Mount in $Mounts){
         Assert-Volume $Mount[0]
         $Found=@($C.Mounts|Where-Object{$_.Type -ceq 'volume' -and $_.Name -ceq $Mount[0] -and
@@ -6209,7 +6448,7 @@ function Assert-OperationalMaintenanceHolders {
         $Retained[$Receiver.id]=$Receiver.image
         $Cursor=$Record.source
     }
-    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor') $Allowed $ErrorCode -RetainedReadOnly $Retained
+    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') $Allowed $ErrorCode -RetainedReadOnly $Retained
 }
 function Assert-ReleaseVolumeHolders {
     param([string[]]$Volumes,[string[]]$Allowed,[string]$ErrorCode,$RetainedReadOnly=$null)
@@ -6227,8 +6466,8 @@ function Assert-ReleaseVolumeHolders {
                 if($MountName -ceq $V -or ($MountSource -and ($MountSource -ceq $Root -or
                    $MountSource.StartsWith($Root+'/',[StringComparison]::Ordinal) -or
                    $Root.StartsWith($MountSource.TrimEnd('/')+'/',[StringComparison]::Ordinal)))){
-                    $Destination=if($V -ceq 'fortis-r7-maintenance-interlock-v2'){'/run/r7-maintenance'}
-                        elseif($V -ceq 'fortis-r7-maintenance-anchor'){'/run/r7-maintenance-anchor'}else{''}
+                    $Destination=if($V -ceq 'fortis-r7-maintenance-interlock-v3'){'/run/r7-maintenance'}
+                        elseif($V -ceq 'fortis-r7-maintenance-anchor-v3'){'/run/r7-maintenance-anchor'}else{''}
                     if($Destination -and $RetainedReadOnly -and $RetainedReadOnly.ContainsKey($C.Id) -and
                        $C.Image -ceq $RetainedReadOnly[$C.Id] -and $C.State.Status -ceq 'exited' -and
                        $C.HostConfig.RestartPolicy.Name -ceq 'no' -and $C.HostConfig.RestartPolicy.MaximumRetryCount -eq 0 -and
@@ -6413,7 +6652,7 @@ function Read-CorrectiveAttemptPair {
        $Checked.binding.registryProfileDigest -cne $script:R.runtime.registryProfileDigest -or
        $Checked.binding.configurationDigest -cne $script:R.configurationDigest -or
        -not (Same-Json $Checked.binding.registryDelivery $script:R.runtime.registryDelivery) -or
-       -not (Same-Json $Checked.sourceReceipt $script:R.sourceReceipt) -or
+       -not (Same-Json $Checked.sourceReceipt $script:R.sourceReceipt -Scope receipt) -or
        $PairField.anchorDigest -cne $Anchor.digest){
         throw 'RELEASE_CORRECTIVE_ATTEMPT_CHANGED'
     }
@@ -6706,12 +6945,12 @@ print(json.dumps(result,sort_keys=True,separators=(',',':')))
             throw 'RELEASE_SUCCESSOR_PUBLICATION_UNCONFIRMED'
         }
         $Evidence='fortis-registry-source-evidence-'+$Runtime.registryReleaseNonce.Replace('-','')
-        foreach($Volume in @($Evidence,'fortis-r7-maintenance-interlock-v2','fortis-r7-maintenance-anchor')){
+        foreach($Volume in @($Evidence,'fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
             Assert-Volume $Volume;Assert-OnlyWriter $Volume
         }
         $Args+=@('--mount',('type=volume,source='+$Evidence+',target=/run/fortis-registry-source-evidence,readonly,volume-nocopy'),
-            '--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-            '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+            '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
     }
     $Args+=@('--entrypoint','python',$Runtime.image,'-I','-B','-c',$Wrapper)
     $Payload=ConvertTo-Json -Compress -Depth 10 -InputObject $InputData
@@ -6926,7 +7165,7 @@ function Save-Checked-Image {
     if($Maintenance -and (Test-Path -LiteralPath $Directory -PathType Container)){
         Assert-DirectoryAcl $Directory
     } else {Protect-Directory $Directory}
-    if($Maintenance -or $script:CorrectivePair -or $script:BootstrapPair){Write-Private $Path $Record -FlushToDisk}else{Write-Private $Path $Record}
+    Write-Private $Path $Record -JsonScope root -FlushToDisk:([bool]($Maintenance -or $script:CorrectivePair -or $script:BootstrapPair))
     return $Path
 }
 function Assert-Checked-Image-Binding {
@@ -7007,10 +7246,10 @@ function Verify-Checked-Image {
     if($AllowUncertainGrowth){
         # The original immutable Check receipt and prefix witness are
         # reviewed afresh; no replacement Check binding is ever written.
-        if(-not (Same-Json $script:GrowthReviewedReceipt $Now)){
+        if(-not (Same-Json $script:GrowthReviewedReceipt $Now -Scope receipt)){
             throw 'RELEASE_GROWTH_SOURCE_STATE_CHANGED'
         }
-    } elseif(-not (Same-Json $Record.sourceReceipt $Now)){
+    } elseif(-not (Same-Json $Record.sourceReceipt $Now -Scope receipt)){
         Write-Host ('FORTIS_CHECKED_SOURCE_CHANGED components='+(Get-Checked-Source-Changes $Record.sourceReceipt $Now))
         throw 'RELEASE_CHECKED_IMAGE_SOURCE_STATE_CHANGED'
     }
@@ -7106,10 +7345,10 @@ function Assert-Checked-Source-Receipt {
         throw 'RELEASE_CHECKED_IMAGE_SOURCE_STATE_CHANGED'
     }
     if($AllowUncertainGrowth){
-        if(-not (Same-Json $script:GrowthReviewedReceipt $Receipt)){
+        if(-not (Same-Json $script:GrowthReviewedReceipt $Receipt -Scope receipt)){
             throw 'RELEASE_GROWTH_SOURCE_STATE_CHANGED'
         }
-    } elseif(-not (Same-Json $Stored.sourceReceipt $Receipt)){
+    } elseif(-not (Same-Json $Stored.sourceReceipt $Receipt -Scope receipt)){
         Write-Host ('FORTIS_CHECKED_SOURCE_CHANGED components='+(Get-Checked-Source-Changes $Stored.sourceReceipt $Receipt))
         throw 'RELEASE_CHECKED_IMAGE_SOURCE_STATE_CHANGED'
     }
@@ -7164,7 +7403,7 @@ function Assert-Emergency-Rescue {
        $Backup.containerId -cne $Source.runtime.pilotId -or
        $Backup.image -cne $Source.runtime.image -or
        $Backup.stateVolume -cne $Source.runtime.stateVolume -or
-       -not (Same-Json (Receipt $Backup.backupVolume) $Backup.receipt)){
+       -not (Same-Json (Receipt $Backup.backupVolume) $Backup.receipt -Scope receipt)){
         throw 'RELEASE_EMERGENCY_STATE_BACKUP_INVALID'
     }
     # Offline only, no real state, credentials, network or Owner Shell private paths.
@@ -7499,7 +7738,7 @@ function Admit-ReturnCandidate {
     $Broken=('FORTIS_EXTENSIONS_CONFIG='+$P.extensionsConfig+' FORTIS_RELEASE_NONCE='+$P.releaseNonce)
     $Actual=@($C.Config.Env|Where-Object{$_.StartsWith('FORTIS_EXTENSIONS_CONFIG=') -or $_.StartsWith('FORTIS_RELEASE_NONCE=')})
     if($Actual.Count -ne 1 -or $Actual[0] -cne $Broken){throw 'RELEASE_RETURN_CONFIG_NOT_KNOWN_BUG'}
-    if(-not (Same-Json (Receipt $P.stateVolume) $script:R.sourceReceipt)){throw 'RELEASE_RETURN_CANDIDATE_STATE_CHANGED'}
+    if(-not (Same-Json (Receipt $P.stateVolume) $script:R.sourceReceipt -Scope receipt)){throw 'RELEASE_RETURN_CANDIDATE_STATE_CHANGED'}
     # Normalize only the proven broken public pair in an in-memory projection;
     # full image/ID/security/mount/legacy-env admission still has to pass.
     $Copy=$C|ConvertTo-Json -Depth 50 -Compress|ConvertFrom-Json
@@ -7573,11 +7812,55 @@ function Receipt {
         preserveApprovedIds=$Approved;requireExactApproved=([bool]$ExactApproved)} @('--mount',
         ('type=volume,source='+$Volume+',target=/source,readonly'))
 }
-function Same-Json {param($A,$B) (ConvertTo-Json -InputObject $A -Compress -Depth 25) -ceq (ConvertTo-Json -InputObject $B -Compress -Depth 25)}
+# Compare only the independently bounded primitive trees, not PowerShell
+# object adapters. Preserve the old ordinal property order and array order.
+# Integer widths are JSON numbers, not separate wire types.
+function Compare-BoundedReleaseTree {
+    param($A,$B,[Diagnostics.Stopwatch]$Watch)
+    if($Watch.Elapsed.TotalSeconds -gt 15){throw 'RELEASE_RECORD_JSON_COMPARE_BUDGET_EXCEEDED'}
+    if($null -eq $A -or $null -eq $B){return ($null -eq $A -and $null -eq $B)}
+    if($A -is [Collections.IDictionary] -or $B -is [Collections.IDictionary]){
+        if($A -isnot [Collections.IDictionary] -or $B -isnot [Collections.IDictionary] -or $A.psbase.Count -ne $B.psbase.Count){return $false}
+        $AK=@($A.psbase.Keys);$BK=@($B.psbase.Keys)
+        for($Index=0;$Index -lt $AK.Count;$Index++){
+            if(-not [string]::Equals($AK[$Index],$BK[$Index],[StringComparison]::Ordinal) -or
+               -not (Compare-BoundedReleaseTree $A[$AK[$Index]] $B[$BK[$Index]] $Watch)){return $false}
+        }
+        return $true
+    }
+    if($A -is [array] -or $B -is [array]){
+        if($A -isnot [array] -or $B -isnot [array] -or $A.Length -ne $B.Length){return $false}
+        for($Index=0;$Index -lt $A.Length;$Index++){
+            if(-not (Compare-BoundedReleaseTree $A[$Index] $B[$Index] $Watch)){return $false}
+        }
+        return $true
+    }
+    if($A -is [string] -or $B -is [string]){return ($A -is [string] -and $B -is [string] -and [string]::Equals($A,$B,[StringComparison]::Ordinal))}
+    if($A -is [bool] -or $B -is [bool]){return ($A -is [bool] -and $B -is [bool] -and $A -eq $B)}
+    $AF=$A -is [decimal] -or $A -is [double] -or $A -is [single]
+    $BF=$B -is [decimal] -or $B -is [double] -or $B -is [single]
+    if($AF -ne $BF){return $false}
+    # Avoid PowerShell's coercive equality (e.g. number vs string) or
+    # lossy conversion of 64-bit integers to double.
+    $Culture=[Globalization.CultureInfo]::InvariantCulture
+    if($A -is [double] -or $A -is [single]){$AT=$A.ToString('R',$Culture)}else{$AT=$A.ToString($Culture)}
+    if($B -is [double] -or $B -is [single]){$BT=$B.ToString('R',$Culture)}else{$BT=$B.ToString($Culture)}
+    return [string]::Equals($AT,$BT,[StringComparison]::Ordinal)
+}
+function Same-Json {
+    param($A,$B,[ValidateSet('root','receipt','backup','completion-input','paired-input')][string]$Scope='root')
+    $Left=Get-BoundedReleaseTree $A $Scope
+    $Right=Get-BoundedReleaseTree $B $Scope
+    return (Compare-BoundedReleaseTree $Left $Right ([Diagnostics.Stopwatch]::StartNew()))
+}
+function Copy-BoundedReleaseJson {
+    param($Value)
+    return (ConvertFrom-Json -InputObject (ConvertTo-BoundedReleaseJson $Value))
+}
 function Assert-SourceUnchanged {
     if((Get-FileHash -LiteralPath $script:R.source.path -Algorithm SHA256).Hash -cne $script:R.source.hash){throw 'RELEASE_SOURCE_RECORD_CHANGED'}
     Assert-OnlyWriter $script:R.source.runtime.stateVolume
-    if($script:R.sourceReceipt -and -not (Same-Json (Receipt $script:R.source.runtime.stateVolume) $script:R.sourceReceipt)){throw 'RELEASE_SOURCE_STATE_CHANGED'}
+    if($script:R.sourceReceipt -and -not (Same-Json (Receipt $script:R.source.runtime.stateVolume) $script:R.sourceReceipt -Scope receipt)){throw 'RELEASE_SOURCE_STATE_CHANGED'}
 }
 function Return-Source {
     if($script:R.phase -ceq 'Complete' -or $script:R.activated){throw 'RELEASE_ACTIVE_RETURN_REQUIRES_REVIEW'}
@@ -7892,7 +8175,7 @@ function Assert-RegistryCrashReceipt {
     param($Receipt)
     $Retained=Read-Private $script:RegistryCrash.checkRecord
     if((Get-FileHash -LiteralPath $script:RegistryCrash.checkRecord -Algorithm SHA256).Hash -cne $script:RegistryCrash.checkHash -or
-       -not (Same-Json $Retained.sourceReceipt $Receipt)){
+       -not (Same-Json $Retained.sourceReceipt $Receipt -Scope receipt)){
         throw 'RELEASE_REGISTRY_CRASH_SOURCE_RECEIPT_CHANGED'
     }
 }
@@ -8901,6 +9184,7 @@ if($Action -eq 'SelfTest'){
     Assert-BootstrapDeliveryDispatchSelfTest
     Assert-SuccessorBootstrapSeedSelfTest
     Assert-BootstrapFrozenCheckSelfTest
+    Assert-D291ReturnedBranchSelfTest
     Assert-BootstrapFrozenPairSelfTest
     Assert-BootstrapPhysicalPairSelfTest
     Assert-BootstrapPhasePublicationSelfTest
@@ -8908,7 +9192,8 @@ if($Action -eq 'SelfTest'){
     Assert-BootstrapFinalMaterialSelfTest
     Assert-BootstrapReceiverSelfTest
     Assert-BootstrapGatewayLifecycleSelfTest
-    Assert-BootstrapPostLifecycleSelfTest
+    Assert-BootstrapPostLifecycleSelfTest -LargeReceipt
+    Assert-LargeCompletionPayloadSelfTest
     Assert-BootstrapPostLifecycleSelfTest -Ordinary
     # SelfTest runs before live release binding/preflight initialization.
     $script:RegistryBoundReleaseNonce=''
@@ -10347,7 +10632,7 @@ try {
         preserveApprovedIds=@(Approved-Ids);requireExactApproved=([bool]$script:PreserveApprovedExact)} @('--mount',
         ('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly'),'--mount',
         ('type=volume,source='+$Runtime.stateVolume+',target=/target')) -Root
-    if(-not (Same-Json $Clone $script:R.sourceReceipt)){throw 'RELEASE_STATE_CLONE_MISMATCH'}
+    if(-not (Same-Json $Clone $script:R.sourceReceipt -Scope receipt)){throw 'RELEASE_STATE_CLONE_MISMATCH'}
     Assert-SourceUnchanged
     if($Runtime.registryReaderVolume){
         Step 'PREPARE_STAGED_REGISTRY_COLLECTOR'
@@ -10380,8 +10665,8 @@ try {
         Assert-Volume $Evidence;Assert-OnlyWriter $Evidence
         $Arguments+=@('--mount',('type=volume,source='+$Evidence+',target=/run/fortis-registry-source-evidence,volume-nocopy'))
         if(Test-SuccessorLatestDelivery $script:RegistryDelivery){
-            $Arguments+=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v2,target=/run/r7-maintenance,readonly,volume-nocopy',
-                '--mount','type=volume,source=fortis-r7-maintenance-anchor,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+            $Arguments+=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+                '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
         } else {
             $Arguments+=@('--mount','type=volume,source=fortis-r7-maintenance-interlock,target=/run/r7-maintenance,readonly,volume-nocopy')
         }

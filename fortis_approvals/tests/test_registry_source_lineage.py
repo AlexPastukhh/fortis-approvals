@@ -810,6 +810,36 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 'record':plan['records'][-2],'digest':sc.digest(plan['records'][-2]),
                 'previous':plan['records'][-3],'registryDigest':plan['registryDigest'],
                 'previousRegistryDigest':plan['registryDigest']}
+            if postmerge:
+                # The actual retained journal, not a synthetic Returned
+                # receipt, must replay to the exact failed branch's holds.
+                retired={**publication,'record':plan['records'][-1],
+                         'previous':plan['records'][-2],
+                         'digest':sc.digest(plan['records'][-1])}
+                retired_pin=mc.latest_projection(retired['record'],committed=True,
+                                                  registry_digest=retired['registryDigest'])
+                seed.return_value=(retired['record'],retired_pin)
+                before=self.domain.snapshot()
+                def retired_read(anchor=retired,begin=recovered):
+                    with patch.object(boot.os,'statvfs',return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+                        return boot.read_returned_bootstrap_branch(**args,checked=checked,
+                            authorization=authorization,seed=controller.record,begin=begin,publication=anchor)
+                with patch.object(ReleaseDomain,'protected_begin_pair',side_effect=AssertionError('retirement wrote')):
+                    self.assertEqual(retired_read(),{
+                        'result':'RETURNED_BOOTSTRAP_BRANCH_RETAINED_ONLY',
+                        'attemptId':go['attemptId'],'phaseDigest':retired['digest'],
+                        'holdDigest':recovered['registryDigest'],'beginDigest':sc.digest(recovered)})
+                    for changed in ({'state':'Pending'},{'record':publication['record']},
+                                    {'sourceRecordHash':'0'*64},{'registryDigest':'0'*64},
+                                    {'previous':controller.record},{'previousRegistryDigest':'0'*64}):
+                        with self.assertRaisesRegex(Denied,'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED'):
+                            retired_read({**retired,**changed})
+                    with self.assertRaisesRegex(Denied,'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED'):
+                        retired_read(begin={**recovered,'registryDigest':'0'*64})
+                    seed.return_value=(retired['record'],{**retired_pin,'registryDigest':'0'*64})
+                    with self.assertRaisesRegex(Denied,'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED'):
+                        retired_read()
+                self.assertEqual(self.domain.snapshot(),before)
             final=mc.bootstrap_final_handoff(checked,authorization,controller.record,readback(),publication)
             self.assertEqual(final,{'record':plan['records'][-1],'handoff':plan['handoff']})
             # Actual inactive journal and exact per-file pins, with the

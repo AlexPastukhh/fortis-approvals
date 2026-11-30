@@ -1111,10 +1111,10 @@ def admit(container, expected, *, pilot):
         if reg_successor:
             evidence = 'fortis-registry-source-evidence-' + reg_nonce.replace('-', '')
             desired.add(('volume', evidence, '/run/fortis-registry-source-evidence', True))
-            interlock='fortis-r7-maintenance-interlock-v2' if reg_latest else 'fortis-r7-maintenance-interlock'
+            interlock='fortis-r7-maintenance-interlock-v3' if reg_latest else 'fortis-r7-maintenance-interlock'
             desired.add(('volume', interlock, '/run/r7-maintenance', False))
             if reg_latest:
-                desired.add(('volume','fortis-r7-maintenance-anchor','/run/r7-maintenance-anchor',False))
+                desired.add(('volume','fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',False))
     if pilot:
         require(bool(re.fullmatch('fortis-github-pilot-state-[0-9a-f]{32}', expected['stateVolume'])), 'PILOT_DEDICATED_STATE_REQUIRED')
         require(bool(re.fullmatch('fortis-github-pilot-token-[0-9a-f]{32}', expected['tokenVolume'])), 'PILOT_DEDICATED_TOKEN_REQUIRED')

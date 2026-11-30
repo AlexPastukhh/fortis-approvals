@@ -880,6 +880,42 @@ def read_bootstrap_pair(expected_profile_sha256, *, review_sha256, evidence_sha2
 
 
 
+def read_returned_bootstrap_branch(expected_profile_sha256, *, review_sha256,
+                                   evidence_sha256, source_sha, checked,
+                                   authorization, seed, begin, publication):
+    """Offline proof of the retained pre-activation branch; no hold close.
+
+    The host independently verifies Returned, stopped non-restarting
+    holders and the absent activation marker. Reconstruct the old journal
+    and its exact mounted committed phase, not a new seed or a writer.
+    """
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock
+    actual=read_bootstrap_pair(expected_profile_sha256,
+        review_sha256=review_sha256,evidence_sha256=evidence_sha256,
+        source_sha=source_sha,checked=checked,authorization=authorization,seed=seed)
+    sc.need(actual==begin,'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED')
+    plan=actual['phasePlan']
+    staged=plan['records'][-1]
+    sc.need(publication['schema']=='fortis-successor-maintenance-publication-v2'
+            and publication['state']=='Committed'
+            and publication['sourceRecordHash'].lower()==authorization['sourceRecordDigest']
+            and publication['record']==staged
+            and publication['previous']==plan['records'][-2]
+            and publication['previousRegistryDigest']==actual['registryDigest']
+            and publication['digest']==sc.digest(staged)
+            and publication['registryDigest']==actual['registryDigest'],
+            'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED')
+    record,pin=read_latest_interlock(instance_id=staged['registryInstanceId'],
+        scope_digest=staged['scopeDigest'],generation=staged['generation'])
+    sc.need(record==staged and pin['interlockDigest']==publication['digest']
+            and pin['registryDigest']==actual['registryDigest'],
+            'SOURCE_RETURNED_BOOTSTRAP_BRANCH_CHANGED')
+    return {'result':'RETURNED_BOOTSTRAP_BRANCH_RETAINED_ONLY',
+            'attemptId':authorization['attemptId'],'phaseDigest':publication['digest'],
+            'holdDigest':actual['registryDigest'],'beginDigest':sc.digest(actual)}
+
+
 def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, evidence_sha256,
                                      source_sha, checked, authorization, seed, begin, publication,
                                      verify_only, expected_target, target=Path('/target'),ordinary=None):

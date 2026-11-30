@@ -1,5 +1,6 @@
 """Actual isolated Core/Repo ingress freeze byte checks and record pins."""
 import copy
+from contextlib import nullcontext
 import fcntl
 import os
 import stat
@@ -12,7 +13,8 @@ from unittest.mock import patch
 from fortis_approvals.core import Denied, Core
 from fortis_approvals.extensions.maintenance_core import MaintenanceCoreMixin
 from fortis_approvals.extensions.maintenance_gate import MaintenanceGate, Coordinate
-from fortis_approvals.extensions.maintenance_ingress import MaintenanceIngress, RouteAdmission, owner_passive_route
+from fortis_approvals.extensions.maintenance_ingress import (MaintenanceIngress, RouteAdmission,
+    machine_health_probe, owner_passive_route)
 from fortis_approvals.deploy import github_pilot_helpers
 from fortis_approvals.extensions import maintenance_interlock_reader as interlock
 from fortis_approvals.extensions.maintenance_interlock_reader import read_owner_interlock
@@ -106,6 +108,79 @@ class IngressBoundaryTests(unittest.TestCase):
         self.assertFalse(calls)
         self.assertEqual(b''.join(app({'REQUEST_METHOD':'GET','PATH_INFO':'/'},lambda *_:None)),b'pass')
         self.assertEqual(len(calls),1)
+
+    def test_exact_local_health_nonroute_across_frozen_phases(self):
+        from fortis_approvals.repo_ingress import RepoIngress
+        from fortis_approvals.extensions.staging import StagedMachine
+        from fortis_approvals.extensions.ingress import ExtensionIngress
+        from fortis_approvals.workflow.ingress import NativeIngress
+
+        # Actual ingress chain; no broker or Core access may occur.
+        class NoBroker:
+            def __getattr__(self, name):
+                raise AssertionError('UNEXPECTED_BROKER_ACCESS')
+        base=RepoIngress(NoBroker(),host='host.docker.internal:19204')
+        native=object.__new__(NativeIngress)
+        native.base=base
+        delegate=ExtensionIngress(base,None,delegate=native)
+        ctrl,holds=blocked_fixture()
+        for phase in ('FROZEN_BEFORE_CHECK','CHECK_SEALED','APPLY_STOP'):
+            ctrl.advance(phase)
+        ctrl.advance('STAGED_TARGET_FROZEN',generation=fixture.NEW)
+        attempt=ctrl.record['attempt']
+        handoff={'role':'staged_target','attemptId':attempt['attemptId'],
+                 'restrictionDigest':attempt['restrictionDigest'],
+                 'interlockDigest':ctrl.pin,'registryDigest':sc.digest(holds)}
+        pending=False
+        gate=MaintenanceGate(instance_id=ctrl.record['registryInstanceId'],
+            scope_digest=ctrl.record['scopeDigest'],generation=fixture.NEW,
+            read_interlock=ctrl.read,read_holds=lambda:copy.deepcopy(holds),
+            shared_reservations=interlock.InterlockReservations(),
+            read_latest=lambda:(copy.deepcopy(ctrl.record),
+                mc.latest_projection(ctrl.record,committed=not pending,
+                    registry_digest=None if ctrl.record['phase']=='NORMAL' else sc.digest(holds))))
+        env={'REQUEST_METHOD':'GET','PATH_INFO':'/no-such-machine-route',
+             'HTTP_HOST':base.host,'wsgi.url_scheme':'https','REMOTE_ADDR':'127.0.0.1',
+             'CONTENT_LENGTH':'','QUERY_STRING':'','SCRIPT_NAME':''}
+        original=MaintenanceIngress(delegate,gate,classify=lambda _:RouteAdmission(False))
+        guard=MaintenanceIngress(delegate,gate,classify=lambda request:RouteAdmission(
+            machine_health_probe(request,base=base,gate=gate,handoff=handoff)))
+        staged=SimpleNamespace(ready=lambda:False)
+        app=StagedMachine(guard,base,None,staged,block_staged_registry_reads=True)
+        def request(target,**changes):
+            statuses=[]
+            body=b''.join(target({**env,**changes},lambda status,_:statuses.append(status)))
+            return int(statuses[0].split()[0]),sc.loads_strict(body)
+        with patch.object(interlock.InterlockReservations,'reserve',lambda _:nullcontext()):
+            self.assertEqual(request(original),(403,{'error':'RELEASE_MAINTENANCE'}))
+            self.assertEqual(request(app),(404,{'error':'ROUTE_NOT_FOUND'}))
+            staged.ready=lambda:True
+            for phase in ('BACKUP_FROZEN','PROMOTE_FROZEN','COMPLETION_PENDING'):
+                ctrl.advance(phase)
+                self.assertEqual(request(app),(404,{'error':'ROUTE_NOT_FOUND'}),phase)
+            for changed in ({'PATH_INFO':'/unknown'},{'REQUEST_METHOD':'POST'},
+                    {'REMOTE_ADDR':'10.0.0.2'},{'HTTP_HOST':'wrong'},
+                    {'CONTENT_LENGTH':'1'},{'HTTP_AUTHORIZATION':'Bearer fixture'},
+                    {'QUERY_STRING':'bad=1'},{'wsgi.url_scheme':'http'},
+                    {'HTTP_COOKIE':'x'},{'HTTP_TRANSFER_ENCODING':'chunked'}):
+                with self.subTest(changed=changed):
+                    self.assertEqual(request(app,**changed)[0],403)
+            pending=True
+            self.assertEqual(request(app)[0],403)
+            pending=False
+            original_holds=copy.deepcopy(holds)
+            holds.update(holds=[],snapshotRevision=2)
+            self.assertEqual(request(app)[0],403)
+            # The invalid snapshot may update the in-memory monotonicity pin.
+            # A restored older revision is not silently accepted.
+            holds.update(original_holds)
+            self.assertEqual(request(app)[0],403)
+            ctrl.available=False
+            self.assertEqual(request(app)[0],403)
+            ctrl.available=True
+            ctrl.advance('NORMAL')
+            holds.update(holds=[],snapshotRevision=3)
+            self.assertEqual(request(app),(404,{'error':'ROUTE_NOT_FOUND'}))
 
     def test_auth_failure_precedes_hold_diagnostic(self):
         ctrl,holds=blocked_fixture()
