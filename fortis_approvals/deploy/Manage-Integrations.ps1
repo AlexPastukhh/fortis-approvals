@@ -3599,8 +3599,16 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
     $script:RegistryBoundReleaseNonce='11111111-1111-4111-8111-111111111111'
     $script:RegistryReaderVolume='fixture-reader'
     $Source=@{runtime=@{registryReaderVolume='fixture-old';stateVolume='fixture-state'}}
-    $Fixture=@{schema='';sent=$null;calls=0;reads=0}
+    $Fixture=@{schema='';sent=$null;calls=0;reads=0;returnedReads=0;denyReturned=$false}
     function Read-BootstrapSeedSource {param($Source,[switch]$Live) if(-not $Live){throw 'DISPATCH_FIXTURE_MODE'}}
+    # The dispatcher fixture has no host release records. Replace only
+    # this external proof boundary; its real checks have their own SelfTest.
+    function Read-D291ReturnedBranch {
+        param($Source,$Seed)
+        $Fixture.returnedReads++
+        if($Fixture.denyReturned){throw 'D291_RETURNED_BRANCH_CHANGED'}
+        return @{recordHash=('d'*64);anchorHash=('e'*64)}
+    }
     function Assert-CorrectiveTargetHolders {}
     function Assert-Volume {}
     function Assert-OnlyWriter {}
@@ -3620,15 +3628,20 @@ function Assert-BootstrapDeliveryDispatchSelfTest {
     }
     try {
         [IO.File]::WriteAllBytes($DeliveryPath,$Bytes)
+        $Fixture.denyReturned=$true
+        try{$null=Read-BootstrapCompatibility $Source;throw 'DISPATCH_FIXTURE_RETURNED_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'D291_RETURNED_BRANCH_CHANGED'){throw}}
+        if($Fixture.returnedReads -ne 1 -or $Fixture.calls -ne 0){throw 'DISPATCH_FIXTURE_EFFECT_AFTER_DENIAL'}
+        $Fixture.denyReturned=$false
         foreach($Recheck in @($false,$true)){
             foreach($Schema in @('fortis-registry-bootstrap-review-v1','fortis-registry-bootstrap-recovery-v2',
                 'fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')){
-                $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null
+                $Fixture.schema=$Schema;$Fixture.calls=0;$Fixture.reads=0;$Fixture.sent=$null;$Fixture.returnedReads=0
                 try{$null=Read-BootstrapCompatibility $Source -Recheck:$Recheck;throw 'DISPATCH_FIXTURE_NO_CONSUMER'}
                 catch{if($_.Exception.Message -cne 'DISPATCH_FIXTURE_CONSUMER'){throw}}
                 $NeedsProof=$Schema -cin @('fortis-registry-bootstrap-continuation-v3','fortis-registry-bootstrap-rebind-v4','fortis-registry-bootstrap-postmerge-prepare-v1')
                 $Expected=if($NeedsProof){[Convert]::ToBase64String($Bytes)}else{''}
-                if($Fixture.calls -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
+                if($Fixture.calls -ne 1 -or $Fixture.returnedReads -ne 1 -or $Fixture.reads -ne [int]$NeedsProof -or $Fixture.sent -cne $Expected){
                     throw 'DISPATCH_FIXTURE_PROOF_CHANGED'
                 }
             }
