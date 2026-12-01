@@ -152,4 +152,4 @@ Write-Private $AttemptPointer @{schema=1;record=$Retry.attempt}
 # This is a fresh protected Check + new exact Prepared, never Resume of Returned.
 $null=Prepare-ExpandingFrozenPair $source $Retry.check $hash
 $null=Rpc @{kind='verify_retry';attempt=$Retry.attempt}
-Write-Host 'LINKED_RETURN_AND_EXACT_EDGE_RETRY_PASS' 
+Write-Host 'LINKED_RETURN_AND_EXACT_EDGE_RETRY_PASS'
