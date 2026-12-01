@@ -50,6 +50,8 @@ def read(path):return json.loads(path.read_text())
 def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
              *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator):
     root=lin.root/'linked';root.mkdir(mode=0o700)
+    from fortis_approvals.tests.test_registry_source_lineage import original_298_source
+    old_checkout=original_298_source(root/'original-298-source')
     # The fixture profile binds both independently exercised components to
     # one real journal and Core. No stored authority value is replaced.
     old_g=root/'old-g';shutil.copytree(gateway_root,old_g)
@@ -370,8 +372,6 @@ with patch.object(InterlockReservations,'reserve',return_value=nullcontext(True)
  assert gate.verify_startup(release_active=True)==(record,holds,projection)
 print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
 """
-                        old_checkout='/workspace/repo/Repos/fortis-approvals'
-                        assert subprocess.check_output(['git','-C',old_checkout,'rev-parse','HEAD'],text=True).strip()=='a15358777a5a240ebe570baab43e26e31d6f3a46'
                         old_run=subprocess.run([sys.executable,'-I','-c',old_code,old_checkout],
                             input=sc.canonical([read(inter/'record.json'),read(latest/'record.json'),service.frames.service.domain.maintenance_snapshot()]),text=True,capture_output=True)
                         test.assertEqual(old_run.returncode,0,old_run.stderr)

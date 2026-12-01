@@ -26,6 +26,34 @@ from fortis_approvals.tests.test_registry_state_journal import uid
 from fortis_approvals.tests.test_registry_release_domain import maintenance
 
 
+
+def original_298_source(directory):
+    """Extract only the pinned historical package from local Git objects.
+
+    Source CI checks out full history. Never use the candidate's package or a
+    mutable primary checkout as evidence for the original startup contract.
+    """
+    import subprocess
+    import io
+    import tarfile
+    from pathlib import PurePosixPath
+    revision='a15358777a5a240ebe570baab43e26e31d6f3a46'
+    repo=Path(__file__).resolve().parents[2]
+    actual=subprocess.check_output(['git','-C',str(repo),'rev-parse',revision+'^{commit}'],text=True).strip()
+    if actual!=revision:
+        raise AssertionError('original #298 commit not available')
+    archive=subprocess.check_output(['git','-C',str(repo),'archive',revision,'fortis_approvals'])
+    directory.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+        members=source.getmembers()
+        for member in members:
+            path=PurePosixPath(member.name)
+            if path.is_absolute() or '..' in path.parts or not path.parts or path.parts[0]!='fortis_approvals' or not (member.isfile() or member.isdir()):
+                raise AssertionError('unexpected original source archive entry')
+        source.extractall(directory,members=members)
+    return str(directory)
+
+
 def exact_gap():
     return {'disposition':'OWNER_REVIEWED_POST_285_CAPTURE_GAP',
             'merges':[copy.deepcopy(getattr(gap_source,'_CUTOVER_'+str(n)))
@@ -503,7 +531,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             with self.assertRaises(Denied):read(auth['targetGeneration'])
         self.assertEqual(original.snapshot(),baseline)
         # Original source contract in a distinct interpreter; not container boot.
-        old='/workspace/repo/Repos/fortis-approvals'
+        old=original_298_source(self.root/'original-298-source')
         old_code='''
 import json,sys
 from unittest.mock import patch

@@ -8523,7 +8523,12 @@ function Save-Checked-Image {
 }
 function Assert-Checked-Image-Binding {
     param($Stored,$Expected)
-    $Matches=if($Stored.expandingCheck -or $Expected.expandingCheck){Same-ExpandingJson $Stored $Expected}
+    $StoredExpanding=if($Stored -is [Collections.IDictionary]){$Stored.Contains('expandingCheck')}
+        else{$null -ne $Stored.PSObject.Properties['expandingCheck']}
+    $ExpectedExpanding=if($Expected -is [Collections.IDictionary]){$Expected.Contains('expandingCheck')}
+        else{$null -ne $Expected.PSObject.Properties['expandingCheck']}
+    $Matches=if($StoredExpanding -ne $ExpectedExpanding){$false}
+        elseif($StoredExpanding){Same-ExpandingJson $Stored $Expected}
         else{Same-Json $Stored $Expected}
     if(-not $Matches){
         throw 'RELEASE_CHECKED_IMAGE_BINDING_CHANGED'
@@ -8662,6 +8667,22 @@ function Assert-CheckedImagePreflightSelfTest {
     }
     $PriorGrowth=$script:GrowthReviewedReceipt
     try {
+        # Both decoded records and freshly constructed dictionaries occur in
+        # Check/Apply; absent optional fields must work under StrictMode.
+        Assert-Checked-Image-Binding $Binding ([ordered]@{image='fixture';sourceHash='original'})
+        $Expanded=[pscustomobject]@{image='fixture';sourceHash='original';expandingCheck=[pscustomobject]@{a=1;b=2}}
+        $Equivalent=[ordered]@{expandingCheck=[ordered]@{b=2;a=1};sourceHash='original';image='fixture'}
+        Assert-Checked-Image-Binding $Expanded $Equivalent
+        foreach($Mismatch in @(
+            [pscustomobject]@{left=$Binding;right=$Equivalent},
+            [pscustomobject]@{left=$Equivalent;right=$Binding},
+            [pscustomobject]@{left=$Expanded;right=[ordered]@{image='fixture';sourceHash='original';expandingCheck=@{a=1;b=3}}}
+        )){
+            try {
+                Assert-Checked-Image-Binding $Mismatch.left $Mismatch.right
+                throw 'RELEASE_PREFLIGHT_ACCEPTED_CHANGED_EXPANDING_BINDING'
+            } catch {if($_.Exception.Message -cne 'RELEASE_CHECKED_IMAGE_BINDING_CHANGED'){throw}}
+        }
         $Early=@(Verify-Checked-Image $Source $null -BindingOnly)
         if($Early.Count -ne 0 -or $Fixture.calls -ne 0){throw 'RELEASE_PREFLIGHT_BINDING_ONLY_SELFTEST_FAILED'}
         $Verified=Verify-Checked-Image $Source $null -ReturnReceipt
