@@ -48,7 +48,7 @@ def rootpin(path):return dict(device=path.stat().st_dev,inode=path.stat().st_ino
 def read(path):return json.loads(path.read_text())
 
 def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
-             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator):
+             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False):
     root=lin.root/'linked';root.mkdir(mode=0o700)
     from fortis_approvals.tests.test_registry_source_lineage import original_298_source
     old_checkout=original_298_source(root/'original-298-source')
@@ -63,7 +63,8 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     writer['ownerName']='owner'
     writer['policyAuthorityDigest']=old_composition['successorDigest']
     pins.setdefault('readGrants',[{'actor':'agent-1','operation':'get_component','subject':lin.subjects[0]}])
-    gp={**gateway_profile,'semanticProfileDigest':pins['successorProfileDigest'],
+    gp={**gateway_profile,'readerUid':cfg['readerUid'],'readerGid':cfg['readerGid'],
+        'semanticProfileDigest':pins['successorProfileDigest'],
         'semanticGeneration':pins['generation'],'semanticInternalActor':pins['internalActor'],
         'socketPath':cfg['socketPath'],'plannerKeySha256':pins['peerKeyDigest'],
         'semanticFrameKeySha256':pins['frameKeyDigest']}
@@ -231,14 +232,17 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             companionDigest=old_composition['companionDigest'],generation=normal['generation'],
             sourceDelivery={**rootpin(old_delivery),'policyAuthorityDigest':core.authority.sha},
             registryCheckpoint={'profileDigest':pins['successorProfileDigest']}))
+    if forward:
+        runtime.update(pilotName='fortis-gateway',originalPilotName='old-gateway',restartPolicy='unless-stopped')
     source_record=root/'source.json';source_hash=put(source_record,dict(runtime=runtime,schema='fortis-extension-release-v1',phase='Complete',activated=True,probesPassed=True,bootstrapMaterials=dict(registryProfileDigest=old_r_pin),
         bootstrapReceiver=dict(id='2'*64,profileDigest=old_r_pin,image='sha256:'+'2'*64,generation=normal['generation'])))
+    if forward:source_hash=source_hash.upper()
     source=dict(path=str(source_record),hash=source_hash,runtime=runtime)
     primary=root/'primary.json';put(primary,dict(sourceRecord=str(source_record),sourceHash=source_hash,runtime=runtime))
     source_pointer=root/'current.json';put(source_pointer,dict(record=str(source_record)))
     spec_path=root/'enrollment-input.json';input_hash=put(spec_path,spec)
     spec={**spec,'deliverySync':sync}
-    auth=dict(schemaVersion=2,deliveryWitnessDigest=sc.digest(sync['witness']),attemptId=uid(),sourceRecordDigest=source_hash,targetNonce=new_nonce,targetGeneration='9'*64,
+    auth=dict(schemaVersion=2,deliveryWitnessDigest=sc.digest(sync['witness']),attemptId=uid(),sourceRecordDigest=source_hash.lower(),targetNonce=new_nonce,targetGeneration='9'*64,
         recordedAt=2002,normalDigest=sc.digest(normal),originalCheckpoint=checkpoint,gatewayReceiptDigest=sc.digest(receipt),
         reviewDigest=revpin,evidenceDigest=evpin,authorityWitnessDigest=sc.digest(witness),
         predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor))
@@ -249,6 +253,9 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         return a,b
     seed.side_effect=phase
     def config(profile):
+        if forward and (roots['registry']/'profile.json').exists():
+            new=read(roots['registry']/'profile.json')
+            if sc.digest(new)==profile:return new,roots['registry'],new['semantic']
         assert profile==old_r_pin
         return cfg,old_r,pins
     with ExitStack() as st:
@@ -270,18 +277,20 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         x=dict(schema='fortis-first-enrollment-check-v1',inputPath=str(spec_path),inputHash=input_hash.upper(),spec=spec,normal=normal,authorization=auth,
             artifacts=artifacts,roots=root_pins,registryProfile=cfg,registryProfileDigest=old_r_pin,review=review,
             requestDigest=sc.digest(request))
-        binding=dict(expandingCheck=x,sourceRecord=str(source_record),sourceHash=source_hash,sourceSha=o['mergeSha'],
+        binding=dict(primaryPointerHash=sha(primary.read_bytes()),expandingCheck=x,sourceRecord=str(source_record),sourceHash=source_hash,sourceSha=o['mergeSha'],
             confirmWorkerQuiescent=True,allowUncertainGrowth=False,acceptUnverifiedRestore=False,preserveApprovedRequest=False,
             registryReleaseNonce=new_nonce,image=gimage,registryProfileDigest=old_g_pin)
         check_path=root/'check.json'
         check_hash=put(check_path,dict(schema='fortis-extension-image-check-v1',phase='Ready',binding=binding,sourceReceipt=receipt))
-        attempt_path=root/'attempt.json'
+        attempt_path=root/'attempt.json' if not forward else root/new_run/'record.json'
+        if forward:attempt_path.parent.mkdir(mode=0o700)
         nr=dict(runId=new_run,pilotName='new-gateway',pilotId=None,image=gimage,stateVolume=new_volume,
             registryReleaseNonce=new_nonce,registryProfileDigest=old_g_pin)
-        put(attempt_path,dict(schema='fortis-extension-release-v1',phase='Prepared',activated=False,probesPassed=False,
+        if forward:nr['releaseNonce']=uid()
+        put(attempt_path,dict(probes='[]',schema='fortis-extension-release-v1',phase='Prepared',activated=False,probesPassed=False,
             expandingHandover=True,source=source,runtime=nr,sourceReceipt=receipt,configurationDigest='4'*64,
             bootstrapCheckRecord=str(check_path),bootstrapCheckHash=check_hash,
-            bootstrapOwnerGo=dict(schemaVersion=1,checkDigest=check_hash,sourceRecordDigest=source_hash,
+            bootstrapOwnerGo=dict(schemaVersion=1,checkDigest=check_hash,sourceRecordDigest=source_hash.lower(),
                 attemptId=auth['attemptId'],targetGeneration=auth['targetGeneration'])))
         pointer=root/'pointer.json';put(pointer,dict(schema=1,record=str(attempt_path)))
         anchor=root/'maintenance-publication-v3.json'
@@ -297,6 +306,23 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             'fortis-registry-read-'+old_id:roots['socket'],'fortis-registry-source-evidence-'+old_id:old_delivery,
             'fortis-r7-maintenance-interlock-v3':inter,'fortis-r7-maintenance-anchor-v3':latest}
         lost=set()
+        if forward:
+            backup_gateway=root/'gateway-backup';backup_gateway.mkdir(mode=0o700)
+            volumes['fortis-gateway-backup-'+new_run]=backup_gateway
+        activation=None
+        if forward:
+            from fortis_approvals.extensions.staging import ReleaseGate
+            activation=ReleaseGate(nr['releaseNonce'],'4'*64,marker=gt/'.fortis-release-activation.json')
+        def gate_status():
+            # Root ownership is an external fact in the Linux CI fixture;
+            # actual marker bytes, mode, nonce and configuration are checked.
+            real=os.fstat
+            def owner(fd):
+                row=real(fd)
+                return SimpleNamespace(st_uid=0,st_mode=row.st_mode,st_nlink=row.st_nlink,st_size=row.st_size)
+            with patch.object(os,'fstat',side_effect=owner):
+                return activation.record_status()
+
         def publisher(value):
             real=os.fstat
             def owner(fd):
@@ -308,8 +334,124 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             if value.get('cancellation') and value['mode'] in ('publish','commit') and value['mode'] not in lost:
                 lost.add(value['mode']);raise OSError('LINKED_LOST_'+value['mode'].upper())
             return result
+        next_context={}
+        def prepare_next():
+            final=read(inter/'record.json')
+            test.assertEqual(final['phase'],'NORMAL')
+            test.assertEqual(read(latest/'record.json'),mc.latest_projection(final,committed=True,registry_digest=None))
+            test.assertEqual(read(attempt_path)['phase'],'Complete')
+            test.assertEqual(read(primary)['sourceRecord'],str(attempt_path))
+            test.assertEqual(read(anchor)['sourceRecordHash'].lower(),sha(attempt_path.read_bytes()))
+            test.assertEqual(gate_status(),{'active':True,'markerPresent':True})
+            rcfg=read(roots['registry']/'profile.json')
+            journal=ReleaseEventJournal(roots['state']/original.path.name,instance_id=rcfg['instanceId'],scope=rcfg['scope'],
+                expected_legacy=rcfg['semantic']['legacyWitness'],transition_digest=rcfg['semantic']['transitionDigest'])
+            target_domain=pt.staged_domain(journal,roots['registry'],rcfg['semantic'])
+            test.assertEqual(target_domain.maintenance_snapshot()['holds'],[])
+            test.assertEqual(target_domain.snapshot()['sourceCursor'],merge)
+            print('LINKED_FORWARD_NORMAL_JOURNAL_PASS',flush=True)
+            # A new ordinary edge, not a repeat of the just-installed Desired.
+            # Provider/owner approval is an explicit isolated input; the real
+            # journal validates and appends the exact source request.
+            targets=[{'subject':subject,'actions':['image-rebuild']} for subject in lin.subjects[:2]]
+            with patch.object(lin,'domain',target_domain):
+                next_req=lin.merge(number=p['number']+1,targets=targets)
+            git(local_seed,'checkout','-b','task/fixture-next-ordinary')
+            (local_seed/'ordinary.txt').write_text('next ordinary release\n')
+            git(local_seed,'add','ordinary.txt')
+            git(local_seed,'commit','-m','next ordinary fixture')
+            next_head=git(local_seed,'rev-parse','HEAD')
+            next_tree=git(local_seed,'rev-parse','HEAD^{tree}')
+            git(local_seed,'checkout','main')
+            git(local_seed,'merge','--no-ff','-m','next ordinary merge',next_head)
+            next_sha=git(local_seed,'rev-parse','HEAD')
+            next_req['proposal'].update(headSha=next_head,treeSha=next_tree)
+            next_req['observation'].update(headSha=next_head,treeSha=next_tree,
+                mergeSha=next_sha,mainSha=next_sha,parents=[merge,next_head])
+            with patch.object(target_domain,'_source_verify',lambda req:req==next_req):
+                target_domain.register_source(next_req)
+            next_view=target_domain.snapshot()
+            test.assertEqual(next_view['sourceCursor'],next_sha)
+            test.assertEqual(next_view['sourceRevision'],baseline['sourceRevision']+2)
+            gprofile=read(roots['gateway']/'profile.json')
+            gcomp=read(roots['gateway']/'successor.json')
+            next_nonce=uid()
+            next_digest=sha(b'next ordinary source fixture')
+            nrroot=root/'ordinary-registry';ngroot=root/'ordinary-gateway';nkroot=root/'ordinary-keys'
+            for directory in (nrroot,ngroot,nkroot):directory.mkdir(mode=0o700)
+            for name,data in [('semantic-peer.key',b'g'*32),('planner.key',b'g'*32),('semantic-frame.key',b'h'*32)]:
+                put(nkroot/name,data)
+            peer_digest,frame_digest=sha(b'g'*32),sha(b'h'*32)
+            def flags(path):
+                return SimpleNamespace(f_flag=0 if Path(path) in (nrroot,ngroot) else os.ST_RDONLY)
+            with ExitStack() as ordinary:
+                ordinary.enter_context(patch.object(boot,'STATE_PATH',journal.path))
+                ordinary.enter_context(patch.object(os,'statvfs',side_effect=flags))
+                reg=boot.prepare_ordinary_registry_material(sc.digest(rcfg),source_sha=next_sha,normal=final,
+                    peer_key_digest=peer_digest,frame_key_digest=frame_digest,verify_only=False,
+                    expected_target=rootpin(nrroot),target=nrroot,key_root=nkroot)
+                gw=mount.prepare_ordinary_gateway_material(incumbent_nonce=new_nonce,
+                    incumbent_source_digest=gprofile['gatewaySourceDigest'],incumbent_profile_digest=sc.digest(gprofile),
+                    registry_profile=rcfg,registry_profile_digest=sc.digest(rcfg),new_source_digest=next_digest,
+                    nonce=next_nonce,peer_key_digest=peer_digest,frame_key_digest=frame_digest,
+                    companion_digest=gcomp['companionDigest'],incumbent_core=gt/'private/approvals.sqlite',
+                    normal=final,verify_only=False,expected_target=rootpin(ngroot),root=roots['gateway'],
+                    target=ngroot,key_root=nkroot)
+                test.assertEqual(gw['registryProfileDigest'],reg['profileDigest'])
+                test.assertFalse(reg['deploymentAuthorized'])
+                test.assertFalse(gw['deploymentAuthorized'])
+                ncfg=read(nrroot/'profile.json')
+                with patch.object(boot,'_successor_inputs',return_value=(ncfg,nrroot,ncfg['semantic'])), \
+                     patch.object(boot,'_BOOTSTRAP_INCUMBENT_CONFIG',roots['registry']/'profile.json'):
+                    rr=boot.inspect_ordinary_pair(reg['profileDigest'],incumbent_profile_sha256=sc.digest(rcfg),
+                        source_sha=next_sha,normal=final)
+                    with test.assertRaises(Denied):
+                        boot.inspect_ordinary_pair(reg['profileDigest'],incumbent_profile_sha256=sc.digest(rcfg),
+                            source_sha=merge,normal=final)
+            next_roots={name:root/('next-'+name) for name in ('gateway','registry','state','backup')}
+            for directory in next_roots.values():directory.mkdir(mode=0o700)
+            next_id=next_nonce.replace('-','')
+            volumes.update({
+                'fortis-r7-registry-reader-'+next_id+'-prepared':ngroot,
+                'fortis-r7-registry-reader-'+next_id:next_roots['gateway'],
+                'fortis-registry-config-e13b-'+next_id+'-prepared':nrroot,
+                'fortis-registry-config-e13b-'+next_id:next_roots['registry'],
+                'fortis-registry-state-e13b-'+next_id:next_roots['state'],
+                'fortis-registry-bootstrap-backup-'+next_id:next_roots['backup'],
+            })
+            next_context.update(final=final,domain=target_domain,view=next_view,registry=rcfg,
+                prepared=ncfg,registry_root=nrroot,gateway_root=ngroot,roots=next_roots,
+                source=next_sha,source_digest=next_digest,nonce=next_nonce,
+                registry_receipt=rr,companion=gw['companion'])
+            return dict(nonce=next_nonce,sourceSha=next_sha,sourceDigest=next_digest,
+                registryProfile=reg['profileDigest'],volumes=list(volumes))
         def rpc(msg):
             kind=msg['kind']
+            if kind=='prepare_next':
+                assert forward and not next_context
+                return prepare_next()
+            if kind=='verify_next':
+                checked=msg['checked']
+                intent=checked['intent']
+                test.assertEqual(intent['normal'],next_context['final'])
+                test.assertEqual(intent['compatibility']['registry'],next_context['registry_receipt'])
+                test.assertEqual(intent['compatibility']['gateway']['companion'],next_context['companion'])
+                test.assertEqual(checked['intentDigest'],sc.digest(intent))
+                test.assertEqual(checked['pairDigest'],sc.digest(mc.ordinary_pair_intent(intent)))
+                test.assertEqual(next_context['domain'].snapshot(),next_context['view'])
+                next_context['verified']=True
+                return True
+            if kind=='gate':
+                assert forward and msg['nonce']==nr['releaseNonce'] and msg['configurationDigest']=='4'*64
+                if msg['activate']:
+                    assert gate_status()=={'active':False,'markerPresent':False}
+                    real=os.fstat
+                    def owner(fd):
+                        row=real(fd)
+                        return SimpleNamespace(st_uid=0,st_mode=row.st_mode,st_nlink=row.st_nlink,st_size=row.st_size)
+                    with patch.object(os,'geteuid',return_value=0),patch.object(os,'fstat',side_effect=owner):
+                        activation.activate()
+                return gate_status()
             if kind=='delivery':
                 from fortis_approvals.registry import protected_source_write as psw, semantic_unix_service as sus
                 from fortis_approvals.registry import local_candidate_read_service as entry
@@ -353,7 +495,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                     live.enter_context(patch.object(mount,'_check_live_peer'))
                     result=mount.reviewed_successor_delivery(expected_release_nonce=pg['releaseNonce'],
                         expected_source_digest=pg['gatewaySourceDigest'],expected_interlock_digest=msg['digest'],
-                        incumbent_core=gs/'private/approvals.sqlite' if is_new else None,root=gwroot)
+                        incumbent_core=gs/'private/approvals.sqlite' if msg.get('incumbent',is_new) else None,root=gwroot)
                     if not is_new:
                         old_code="""
 import json,sys
@@ -435,8 +577,11 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 return dict(nonce=nonce,volumes=list(volumes),check=str(rr/'check.json'),attempt=str(rr/'attempt.json'),
                     sourceSha=o['mergeSha'],spec=str(spec_path),sourceDigest=new_source,registryProfile=old_r_pin)
             if kind=='receipt':
-                assert msg['volume']==old_volume
-                return h.inspect_state(gs,github=True,native=True,**ident)
+                assert msg['volume'] in (old_volume,new_volume,'fortis-gateway-backup-'+new_run)
+                if not forward:assert msg['volume']==old_volume
+                actual=h.inspect_state(volumes[msg['volume']],github=True,native=True,**ident)
+                if msg['volume']==old_volume:test.assertEqual(actual,receipt)
+                return json.loads(sc.canonical(actual))
             if kind=='verify_retry':
                 old_attempt=read(attempt_path)
                 second=read(Path(msg['attempt']))
@@ -464,13 +609,16 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 assert mounts['/run/fortis-registry-read']==roots['socket']
                 assert mounts['/run/r7-maintenance']==inter and mounts['/run/r7-maintenance-anchor']==latest
                 assert not writable and not value['runningSource']
-                assert value['inspectIncumbent']==is_new
-                if is_new:assert mounts['/source']==gs
-                return rpc(dict(kind='delivery',nonce=value['nonce'],image=image,digest=value['interlockDigest'],latest=True))
+                assert (not value['inspectIncumbent'] or is_new)
+                if value['inspectIncumbent']:assert mounts['/source']==gs
+                return rpc(dict(kind='delivery',nonce=value['nonce'],image=image,digest=value['interlockDigest'],latest=True,incumbent=value['inspectIncumbent']))
             if 'state_helpers.py' in code:
                 assert image==gimage
                 action=value['action']
                 if action=='successor_interlock_publish':return publisher(value)
+                if action=='clone' and forward:
+                    assert mounts['/source']==gt and mounts['/target']==backup_gateway
+                    return json.loads(sc.canonical(h.clone_state(gt,backup_gateway,github=True,native=True,**ident)))
                 if action=='expanding_cancel_plan':
                     rec=mc.expanding_cancel_record(value['previous'],value['proof']);return dict(record=rec,digest=sc.digest(rec))
                 if action=='expanding_sync_readback':
@@ -485,7 +633,28 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 pk=rc.private_planner_key
                 local.enter_context(patch.object(rc,'private_planner_key',side_effect=lambda path,*args:pk(keys/Path(path).name if Path(path).parent==Path('/run/fortis-registry-next-keys') else path,*args)))
                 local.enter_context(patch.object(os,'statvfs',side_effect=lambda p:SimpleNamespace(f_flag=0 if Path(p) in writable else os.ST_RDONLY)))
-                if value.get('role'):
+                if forward and next_context and 'reviewed_bootstrap_gateway' in code:
+                    assert image=='sha256:'+'c'*64 and not writable
+                    actual=mount.reviewed_bootstrap_gateway
+                    local.enter_context(patch.object(server,'_installed_policy_source_digest',return_value=next_context['source_digest']))
+                    local.enter_context(patch.object(mount,'reviewed_bootstrap_gateway',side_effect=lambda **kw:actual(**{
+                        **kw,'incumbent_core':mounts['/source']/'private/approvals.sqlite',
+                        'root':mounts['/run/r7-registry-reader'],'incumbent_root':mounts['/run/r7-registry-incumbent-reader']})))
+                elif forward and next_context and 'inspect_ordinary_pair' in code:
+                    assert image=='sha256:'+'d'*64 and not writable
+                    local.enter_context(patch.object(boot,'STATE_PATH',next_context['domain'].store.path))
+                    local.enter_context(patch.object(boot,'_successor_inputs',return_value=(next_context['prepared'],
+                        mounts['/run/fortis-registry-runtime'],next_context['prepared']['semantic'])))
+                    local.enter_context(patch.object(boot,'_BOOTSTRAP_INCUMBENT_CONFIG',mounts['/run/fortis-registry-incumbent-runtime']/'profile.json'))
+                elif forward and ('frozen_pair_backup' in code or 'complete_frozen_pair' in code or 'project_paired_completion' in code):
+                    assert image==rimage
+                    if 'frozen_pair_backup' in code:
+                        actual=boot.frozen_pair_backup
+                        local.enter_context(patch.object(boot,'STATE_PATH',roots['state']/original.path.name))
+                        local.enter_context(patch.object(boot,'frozen_pair_backup',side_effect=lambda *a,**kw:actual(*a,**kw,target=mounts['/target'])))
+                    elif 'complete_frozen_pair' in code:
+                        local.enter_context(patch.object(boot,'STATE_PATH',roots['state']/original.path.name))
+                elif value.get('role'):
                     assert image==rimage
                     pair=boot.expanding_pair_material;reg=boot.prepare_expanding_registry_material;inspect=boot.inspect_expanding_registry
                     local.enter_context(patch.object(boot,'inspect_expanding_registry',side_effect=lambda *a,**kw:inspect(*a,**kw,evidence_root=evroot,key_root=keys)))
@@ -502,7 +671,7 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 with patch.object(sys,'stdin',io.StringIO(msg['input'])),redirect_stdout(output):
                     exec(compile(code,'<actual-controller-helper>','exec'),{})
                 return json.loads(output.getvalue())
-        fixture=dict(root=str(root),source=source,check=str(check_path),checkHash=check_hash,attempt=str(attempt_path),
+        fixture=dict(forward=forward,root=str(root),source=source,check=str(check_path),checkHash=check_hash,attempt=str(attempt_path),
             pointer=str(pointer),primary=str(primary),sourcePointer=str(source_pointer),image=gimage,registryImage=rimage,oldRegistryImage='sha256:'+'2'*64,
             oldNonce=old_nonce,newNonce=new_nonce,oldSourceDigest=gp['gatewaySourceDigest'],volumes=list(volumes),
             sourceSha=merge,spec=str(spec_path),sourceDigest=new_source,registryProfile=old_r_pin,
@@ -526,5 +695,11 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             test.assertEqual(code,0,''.join(output))
         finally:
             if proc.poll() is None:proc.kill();proc.wait()
+            proc.stdin.close();proc.stdout.close()
         test.assertEqual(lin.domain.snapshot(),baseline)
-        test.assertEqual(lost,{'publish','commit'})
+        if forward:
+            test.assertEqual(lost,set())
+            test.assertEqual(next_context['domain'].snapshot(),next_context['view'])
+            test.assertEqual(read(inter/'record.json'),next_context['final'])
+            test.assertTrue(next_context.get('verified'))
+        else:test.assertEqual(lost,{'publish','commit'})

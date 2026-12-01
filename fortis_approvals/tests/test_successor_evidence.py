@@ -1662,6 +1662,10 @@ class ImpactTests(unittest.TestCase):
         if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller=True)
 
+    def test_expanding_controller_linked_forward(self):
+        if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller='forward')
+
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
                             kernel_peer=False, corrective=False, rebind_seal=False, preview_authority=False,
                             linked_controller=False, replay_admission=False):
@@ -2601,7 +2605,7 @@ class ImpactTests(unittest.TestCase):
                     rebind=True,postmerge=5,enrollment_edge=True,linked_driver=lambda *args:exercise(
                     self,*args,core=core,gateway_root=final_root,gateway_profile=final['gateway'],
                     old_composition=final['successor'],new_source=newsource,old_peer=socket_peer,
-                    validator=self.code))
+                    validator=self.code,forward=linked_controller=='forward'))
                 return
             if replay_admission:
                 source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()

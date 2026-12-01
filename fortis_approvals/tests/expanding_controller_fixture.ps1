@@ -19,7 +19,7 @@ foreach($n in $names){
     . ([scriptblock]::Create($node.Extent.Text))
 }
 function Read-Private($Path){Get-Content -Raw -LiteralPath $Path|ConvertFrom-Json}
-function Write-Private($Path,$Value,[switch]$FlushToDisk){[IO.File]::WriteAllText($Path,(ConvertTo-BoundedReleaseJson $Value))}
+function Write-Private($Path,$Value,[switch]$FlushToDisk,[string]$JsonScope='root'){[IO.File]::WriteAllText($Path,(ConvertTo-BoundedReleaseJson $Value $JsonScope))}
 function Save([switch]$FlushToDisk){Write-Private $script:RecordPath $script:R -FlushToDisk}
 # PS7 lacks the Windows .NET Framework JavaScriptSerializer. The actual
 # bounded tree, exact comparison and controller DTOs remain in use.
@@ -32,7 +32,7 @@ function Rpc($Value){
     if(-not $reply.ok){throw $reply.error}
     return $reply.output
 }
-function Private-Process($Arguments,$InputText,[int]$WaitTimeoutMs=0){
+function Private-Process($Arguments,$InputText,[int]$WaitTimeoutMs=0,[switch]$DiagnosticDockerClone){
     ConvertTo-Json -InputObject (Rpc @{kind='helper';args=$Arguments;input=$InputText}) -Depth 100 -Compress
 }
 function Step($Name){Write-Host $Name}
@@ -66,9 +66,13 @@ function Row($Id,$Name,$Image,$Volume,$Status,$Restart,$AttemptId=''){
 $script:Rows=@{}
 $script:Rows['1'*64]=Row ('1'*64) 'old-gateway' $script:FixtureConfig.source.runtime.image $script:FixtureConfig.source.runtime.stateVolume 'running' 'unless-stopped'
 $script:Rows['2'*64]=Row ('2'*64) 'old-registry' $script:FixtureConfig.oldRegistryImage $script:FixtureConfig.oldRegistryVolume 'running' 'unless-stopped'
-function Container($Id){$r=@($script:Rows.Values|Where-Object{$_.Id -ceq $Id -or $_.Name -ceq $Id});if($r.Count -ne 1){throw "UNKNOWN_CONTAINER $Id"};return $r[0]}
+function Container($Id){$r=@($script:Rows.Values|Where-Object{$_.Id -ceq $Id -or $_.Name.TrimStart('/') -ceq $Id.TrimStart('/')});if($r.Count -ne 1){throw "UNKNOWN_CONTAINER $Id"};return $r[0]}
 $PrimaryPointer=$script:FixtureConfig.primary;$Pointer=$script:FixtureConfig.sourcePointer;$ConfirmWorkerQuiescent=$true
 function Docker-Json($Arguments){
+    if($Arguments[0] -ceq 'volume'){
+        if(-not $script:BackupCreated -or $Arguments[-1] -cne ('fortis-gateway-backup-'+$script:R.runtime.runId)){throw 'FIXTURE_VOLUME_INSPECT'}
+        return @{Labels=@{'io.fortis.primary-backup'=$script:R.runtime.runId}}
+    }
     $image=$Arguments[-1]
     $commit=if($image -ceq $script:FixtureConfig.source.runtime.image){'a15358777a5a240ebe570baab43e26e31d6f3a46'}else{$script:RetrySourceSha}
     [pscustomobject]@{Id=$image;Os='linux';Architecture='amd64';Config=[pscustomobject]@{User='20002:20002';Entrypoint=@();Labels=[pscustomobject]@{'org.opencontainers.image.revision'=$commit}}}
@@ -80,8 +84,21 @@ function Sha256-Utf8($Text){
     try{([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
 }
 function Docker-Text($Arguments){
-    if(($Arguments -join ' ') -ceq 'ps -a --format {{.Names}}'){return (($script:Rows.Values|ForEach-Object{$_.Name}) -join "`n")}
-    if($Arguments[0] -ceq 'volume'){return ($script:FixtureConfig.volumes -join "`n")}
+    if(($Arguments -join ' ') -ceq 'ps -a --format {{.Names}}'){return (($script:Rows.Values|ForEach-Object{$_.Name.TrimStart('/')}) -join "`n")}
+    if($Arguments[0] -ceq 'volume'){
+        if($script:FixtureConfig.forward){
+            if($Arguments[1] -ceq 'create'){
+                if($script:BackupCreated -or $Arguments[-1] -cne ('fortis-gateway-backup-'+$script:R.runtime.runId)){throw 'FIXTURE_BACKUP_VOLUME'}
+                $script:BackupCreated=$true;return $Arguments[-1]
+            }
+            if(-not $script:BackupCreated){return (($script:FixtureConfig.volumes|Where-Object{$_ -notlike 'fortis-gateway-backup-*'}) -join "`n")}
+        }
+        return ($script:FixtureConfig.volumes -join "`n")
+    }
+    if($Arguments[0] -ceq 'rename'){
+        $row=Container $Arguments[1]
+        $row.Name='/'+$Arguments[2];return
+    }
     if($Arguments[0] -ceq 'create'){
         $n=$Arguments[[Array]::IndexOf($Arguments,'--name')+1]
         if($Arguments -cnotcontains $script:FixtureConfig.registryImage -or $Arguments -cnotcontains 'fortis_approvals.registry.local_candidate_read_service'){throw 'FIXTURE_RECEIVER_IMAGE'}
@@ -97,6 +114,7 @@ function Docker-Text($Arguments){
     }
 }
 $source=$script:FixtureConfig.source;$script:R=Read-Private $script:RecordPath
+if($script:FixtureConfig.forward){$script:Rows['1'*64].Name='/fortis-gateway';$script:BackupCreated=$false}
 $script:RetrySourceSha=$script:FixtureConfig.sourceSha;$SourceSha=$script:FixtureConfig.sourceSha
 $SuccessorRegistryImage=$script:FixtureConfig.registryImage;$SuccessorRegistryProfileSha256=$script:FixtureConfig.registryProfile
 $ExpandingEnrollmentRecord=$script:FixtureConfig.spec;$script:RegistryBoundReleaseNonce=$script:FixtureConfig.newNonce;$script:RegistryGatewaySourceDigest=$script:FixtureConfig.sourceDigest
@@ -107,6 +125,11 @@ Write-Host 'LINKED_MATERIAL_ADAPTERS_AND_APPLY_STOP_PASS'
 $delivery=Start-BootstrapReceiver $source $script:FixtureConfig.check $script:FixtureConfig.checkHash -Sealed $material
 $script:R=Read-Private $script:RecordPath
 $script:R.runtime.registryProfileDigest=$material.gatewayProfileDigest
+if($script:FixtureConfig.forward){
+    $RuntimeId=$script:R.runtime.registryReleaseNonce.Replace('-','')
+    $script:R.runtime|Add-Member -NotePropertyName registryReaderVolume -NotePropertyValue ('fortis-r7-registry-reader-'+$RuntimeId)
+    $script:R.runtime|Add-Member -NotePropertyName registrySocketVolume -NotePropertyValue ('fortis-registry-read-'+$RuntimeId)
+}
 $script:R.runtime|Add-Member -NotePropertyName registryDelivery -NotePropertyValue $delivery
 $script:R.runtime|Add-Member -NotePropertyName maintenanceGeneration -NotePropertyValue $material.generation
 $script:R.runtime.pilotId='4'*64
@@ -114,6 +137,94 @@ $script:R.phase='Staged';Save -FlushToDisk
 $script:Rows['4'*64]=Row ('4'*64) 'new-gateway' $script:FixtureConfig.image $script:R.runtime.stateVolume 'running' 'no'
 $staged=Rpc @{kind='stage_core'}
 Write-Host 'LINKED_STAGED_RECEIPT_PASS'
+if($script:FixtureConfig.forward){
+    # Load real activation and post-activation controllers. Only physical
+    # Docker, ACL, network and operator-observation boundaries are fixtures.
+    $postAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../deploy/Primary-Gateway.ps1'),[ref]$null,[ref]$null)
+    foreach($n in @('Resume-Target','Assert-SourceUnchanged','Read-SuccessorRuntimePublication','Read-OrdinarySuccessorCompatibility','Read-PairedGatewayMaterial')){
+        $node=$ast.Find({param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n},$false)
+        if(-not $node){throw "MISSING_FUNCTION $n"};. ([scriptblock]::Create($node.Extent.Text))
+    }
+    foreach($n in @('Read-BootstrapPostContext','Enter-BootstrapPostPhase','Invoke-BootstrapRegistryOffline','Backup-Primary',
+                   'Project-BootstrapCompletion','Admit-BootstrapPromotedGateway','Restart-BootstrapPrimaryPair',
+                   'Complete-BootstrapPrimary','Promote-BootstrapPair')){
+        $node=$postAst.Find({param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n},$false)
+        if(-not $node){throw "MISSING_FUNCTION $n"};. ([scriptblock]::Create($node.Extent.Text))
+    }
+    function Read-CorrectiveAttemptPair {}
+    function Complete-ActionCoreNetwork($C,$P){return $C}
+    function Read-OwnerShellFlag($P){return $false}
+    function Repo-JSON($Code){@{configurationDigest=$script:R.configurationDigest}}
+    function Image-CLI($Command,$InputText,$StateVolume){
+        if($Command[0] -cne 'gate-record-status' -or $StateVolume -cne $script:R.runtime.stateVolume){throw 'FIXTURE_GATE_SCOPE'}
+        $p=$InputText|ConvertFrom-Json
+        Rpc @{kind='gate';nonce=$p.nonce;configurationDigest=$p.configurationDigest;activate=$false}
+    }
+    function Running-CLI($Id,$Command,$InputText,[switch]$Root){
+        if($Id -cne $script:R.runtime.pilotId){throw 'FIXTURE_RUNNING_CLI_SCOPE'}
+        switch -CaseSensitive ($Command[0]){
+            'gate-status' {
+                $g=Rpc @{kind='gate';nonce=$script:R.runtime.releaseNonce;configurationDigest=$script:R.configurationDigest;activate=$false}
+                return @{active=$g.active;configurationDigest=$script:R.configurationDigest}
+            }
+            'catalog' {return @{configurationDigest=$script:R.configurationDigest;operations=@()}}
+            'activate' {
+                if(-not $Root -or -not (Read-Private $script:RecordPath).probesPassed){throw 'FIXTURE_ACTIVATE_BEFORE_PROBES'}
+                return (Rpc @{kind='gate';nonce=$script:R.runtime.releaseNonce;configurationDigest=$script:R.configurationDigest;activate=$true})
+            }
+            default {throw 'FIXTURE_RUNNING_CLI_UNKNOWN'}
+        }
+    }
+    function Assert-CorrectiveGateAbsent($P){
+        $g=Rpc @{kind='gate';nonce=$P.releaseNonce;configurationDigest=$script:R.configurationDigest;activate=$false}
+        if($g.active -or $g.markerPresent){throw 'FIXTURE_GATE_ALREADY_ACTIVE'}
+    }
+    function Invoke-PairedReadOnlyFrozenProbe($C,$P,$InputText){
+        $ProbeRequest=$InputText|ConvertFrom-Json
+        if($ProbeRequest.interlockDigest -cne $P.registryDelivery.sourceDelivery.interlockDigest -or $ProbeRequest.profileDigest -cne $P.registryDelivery.profileDigest){throw 'FIXTURE_PROBE_BINDING'}
+        return @{status='READ_PROBES_PASS';count=@($ProbeRequest.probes).Count}
+    }
+    function Protect-Directory($Path){$null=[IO.Directory]::CreateDirectory($Path)}
+    function Parse-PreservedUncertainRequests($Value){}
+    function Approved-Ids {}
+    function Get-SourceRecord {
+        $Path=(Read-Private $Pointer).record;$record=Read-Private $Path
+        $P=$record.runtime;$primary=Read-Private $PrimaryPointer
+        if($primary.sourceRecord -ceq $Path){$P=$primary.runtime}
+        return @{path=$Path;hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash;runtime=$P}
+    }
+    $script:Rows['4'*64].Name='/'+$script:R.runtime.pilotName
+    Resume-Target
+    if((Read-Private $script:RecordPath).phase -cne 'Complete'){throw 'FIXTURE_ACTIVATION_INCOMPLETE'}
+    try{Return-Source;throw 'FIXTURE_ACTIVE_RETURN_ALLOWED'}catch{if($_.Exception.Message -cne 'RELEASE_ACTIVE_RETURN_REQUIRES_REVIEW'){throw}}
+    Write-Host 'LINKED_FORWARD_ACTIVATION_PASS'
+    Backup-Primary
+    $src=Get-SourceRecord;$Context=Read-BootstrapPostContext $src
+    $BackupPath=(Read-Private (Join-Path $ReleaseBase 'primary-backup.json')).record
+    Promote-BootstrapPair $Context $BackupPath (Read-Private $BackupPath)
+    $Action='Backup'
+    $src=Get-SourceRecord
+    if(Read-BootstrapPostContext $src){throw 'FIXTURE_NORMAL_NOT_ORDINARY'}
+    $null=Read-OrdinarySuccessorSource $src
+    Write-Host 'LINKED_FORWARD_CONTROLLER_NORMAL_PASS'
+    $Next=Rpc @{kind='prepare_next'}
+    $script:FixtureConfig.volumes=$Next.volumes
+    $script:Image='sha256:'+('c'*64)
+    $SuccessorRegistryImage='sha256:'+('d'*64)
+    $script:RetrySourceSha=$Next.sourceSha;$SourceSha=$Next.sourceSha
+    $script:RegistryBoundReleaseNonce=$Next.nonce
+    $script:RegistryGatewaySourceDigest=$Next.sourceDigest
+    $script:RegistryReaderVolume='fortis-r7-registry-reader-'+$Next.nonce.Replace('-','')
+    $SuccessorRegistryProfileSha256=$Next.registryProfile
+    function Image-Registry-Source-Digest($ImageId){
+        if($ImageId -cne $script:FixtureConfig.image){throw 'BAD_CURRENT_SOURCE_IMAGE'}
+        $script:FixtureConfig.sourceDigest
+    }
+    $NextCheck=Read-OrdinarySuccessorCompatibility $src (Read-SuccessorPublication $src).anchor
+    $null=Rpc @{kind='verify_next';checked=$NextCheck}
+    Write-Host 'LINKED_FORWARD_NEXT_ORDINARY_COMPATIBILITY_PASS'
+    return
+}
 $null=Rpc @{kind='effect';add=$true}
 try{Return-Source;throw 'UNEXPECTED_RETURN'}catch{if($_.Exception.Message -notmatch 'PILOT_EXPANDING_RETURN_EFFECT_CHANGED'){throw}}
 Write-Host 'LINKED_EXTRA_EFFECT_DENIED'
