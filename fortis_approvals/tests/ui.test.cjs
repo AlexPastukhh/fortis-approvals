@@ -36,9 +36,16 @@ function harness(){
       ok:false,status:403,json:async()=>({error:'OWNER_SESSION_REQUIRED'})};
     if(url==='/v1/owner/registry/semantic/capabilities')return response(state.semanticCaps??{configured:false});
     if(url==='/v1/owner/registry/semantic/read'&&state.semanticReads){
-      const {operation}=JSON.parse(opts.body);
+      const {operation,params}=JSON.parse(opts.body);
       assert.ok(state.semanticReads[operation]);
-      return response({data:state.semanticReads[operation]});
+      const value=state.semanticReads[operation];
+      return response({data:typeof value==='function'?value(params):value});
+    }
+    if(url==='/v1/owner/registry/semantic/submit'&&state.semanticSubmissions){
+      const q=JSON.parse(opts.body);state.semanticSubmissions.push(q);
+      if(state.semanticSubmitError==='pre')return {ok:false,status:403,json:async()=>({error:'POLICY_DENIED',requestId:q.requestId,preEffect:true})};
+      if(state.semanticSubmitError==='unknown')return {ok:false,status:403,json:async()=>({error:'REGISTRY_DENIED'})};
+      return response({requestId:q.requestId,state:'PENDING'});
     }
     if(url==='/v1/owner/registry/semantic/discover'){
       if(state.discoveryError)return {ok:false,status:403,json:async()=>({error:'POLICY_DENIED'})};
@@ -223,6 +230,8 @@ test('Registry Board and plan display the catalog restrictions, including across
   assert.match(JSON.stringify(table.children[2].children[1]),/Ограничения не подтверждены/);
   cells[0].children[0].checked=true;
   cells[0].children[0].onchange();
+  assert.equal(h.elements.get('semantic-begin').disabled,true);
+  assert.match(h.elements.get('semantic-begin').title,/контроллером выпуска/);
   await h.elements.get('semantic-plan').onclick();
   const plan=JSON.stringify(h.elements.get('semantic-registry-result'));
   assert.match(plan,/github\.merge_pull_request, registry\.register_merge/);
@@ -230,4 +239,162 @@ test('Registry Board and plan display the catalog restrictions, including across
   const reads=h.requests.filter(request=>request.url.endsWith('/semantic/read'));
   assert.deepEqual(reads.map(request=>JSON.parse(request.opts.body).operation),['list_components','plan_batch']);
   assert.equal(h.requests.some(request=>request.url.endsWith('/semantic/submit')),false);
+});
+
+
+test('Registry group reports preserve per-component outcome, actual source and exact preview',async()=>{
+  const h=harness();await h.flush();
+  const repository='Owner/repo',a={repository,targetId:'a',environment:'test'},b={...a,targetId:'b'};
+  const source={sourceSha:'b'.repeat(40),catalogCommitSha:'a'.repeat(40),catalogSha256:'c'.repeat(64),artifactSha256:null};
+  const old={...source,sourceSha:'d'.repeat(40)},attemptId='12345678-1234-4234-8234-123456789abc';
+  h.state.semanticCaps={configured:true,repository,target:'pilot'};
+  h.state.semanticReads={list_components:{catalogSha256:source.catalogSha256,data:{items:[
+    {subject:b,deployable:true,targetRevision:5,desired:{source,recordId:'2'.repeat(64)},ownerReported:{source:old}},
+    {subject:a,deployable:true,targetRevision:4,desired:{source,recordId:'1'.repeat(64)},
+      activeAttempt:{attemptId,source:old,maintenance:{beginRequired:true}}}
+  ],nextCursor:null}}};
+  h.state.semanticSubmissions=[];
+  await h.run('loadSemanticRegistry()');h.elements.get('semantic-filter').value='all';
+  await h.elements.get('semantic-registry-tab').onclick();
+  h.run('for(const row of semanticRows)semanticSelected.set(JSON.stringify(row.subject),row)');
+  await h.elements.get('semantic-report').onclick();
+  h.run("semanticDraft.entries[0].fields.outcome.value='REPORTED_FAILED';semanticDraft.entries[0].fields.assertion.value='first failure';"+
+    "semanticDraft.entries[1].fields.context.value='external';semanticDraft.entries[1].fields.outcome.value='UNKNOWN';"+
+    "semanticDraft.entries[1].fields.unknown.checked=true;semanticDraft.entries[1].fields.assertion.value='second unknown'");
+  await h.elements.get('semantic-report-confirm').onclick();
+  assert.equal(h.state.semanticSubmissions.length,0);
+  h.run("semanticDraft.entries[1].fields.assertion.value='changed after preview'");
+  await h.elements.get('semantic-submit-preview').onclick();
+  assert.equal(h.state.semanticSubmissions.length,0);
+  assert.equal(h.elements.get('semantic-submit-preview').hidden,true);
+  await h.elements.get('semantic-report-confirm').onclick();
+  await h.elements.get('semantic-submit-preview').onclick();
+  assert.equal(h.state.semanticSubmissions.length,1);
+  const q=h.state.semanticSubmissions[0];
+  assert.equal(q.operation,'report_release_results');
+  assert.equal(q.params.items[0].subject.targetId,'a');
+  assert.equal(q.params.items[0].attemptId,attemptId);
+  assert.equal(q.params.items[0].source.sourceSha,old.sourceSha);
+  assert.equal(q.params.items[0].expected.targetRevision,4);
+  assert.equal(q.params.items[0].outcome,'REPORTED_FAILED');
+  assert.equal(q.params.items[1].subject.targetId,'b');
+  assert.equal(q.params.items[1].source,null);
+  assert.equal(q.params.items[1].attemptId,null);
+  assert.equal(q.params.items[1].outcome,'UNKNOWN');
+  assert.equal(q.params.items[1].assertion,'changed after preview');
+});
+
+test('Registry history uses exact subject and continuation cursor, no source writes',async()=>{
+ const h=harness();await h.flush();
+ const repository='Owner/repo',subject={repository,targetId:'a',environment:'test'};
+ h.state.semanticCaps={configured:true,repository,target:'pilot'};
+ const cursors=[];
+ h.state.semanticReads={
+   get_component:{data:{subject,maintenanceProfile:null}},
+   list_history:params=>{
+     assert.deepEqual(params.subject,subject);cursors.push(params.page.cursor);
+     const second=params.page.cursor!==null;
+     return {eventDigest:'d'.repeat(64),data:{items:[{event:{kind:second?'OWNER_RESULT_RECORDED':'RELEASE_ATTEMPT_STARTED'},receipt:{recordedAt:100,operationId:second?'second':'first'}}],
+       complete:second,nextCursor:second?null:'cursor_1'}};
+   }
+ };
+ await h.run('loadSemanticRegistry()');
+ await h.run('semanticHistory({subject:'+JSON.stringify(subject)+'})');
+ const box=h.elements.get('semantic-registry-result');
+ const next=box.children.find(e=>e.tag==='button');
+ assert.ok(next);await next.onclick();
+ assert.deepEqual(cursors,[null,'cursor_1']);
+ assert.match(JSON.stringify(box),/OWNER_RESULT_RECORDED/);
+ assert.equal(h.requests.some(r=>r.url.endsWith('/semantic/submit')),false);
+});
+
+
+test('Board scoped summary and select-all do not present partial data as global or submit automatically',async()=>{
+ const h=harness();await h.flush();
+ const repository='Owner/repo',a={repository,targetId:'a',environment:'test'},b={...a,targetId:'b'};
+ const source={sourceSha:'b'.repeat(40),catalogCommitSha:'a'.repeat(40),catalogSha256:'c'.repeat(64),artifactSha256:null};
+ h.state.semanticCaps={configured:true,repository,target:'pilot'};
+ h.state.semanticReads={list_components:{catalogSha256:source.catalogSha256,data:{items:[
+   {subject:a,deployable:true,targetRevision:1,desired:{source,recordId:'1'.repeat(64)},planningState:'QUEUED'},
+   {subject:b,deployable:true,targetRevision:2,desired:{source,recordId:'2'.repeat(64)},planningState:'UNKNOWN',incidentStatus:'UNRESOLVED_RESULT'}
+ ],nextCursor:'opaque_cursor'}}};
+ h.state.semanticSubmissions=[];
+ await h.run('loadSemanticRegistry()');
+ h.elements.get('semantic-filter').value='all';
+ await h.elements.get('semantic-registry-tab').onclick();
+ assert.match(JSON.stringify(h.elements.get('semantic-registry-summary')),/Загружена часть доступного списка/);
+ await h.elements.get('semantic-select-all').onclick();
+ assert.equal(h.run('semanticSelected.size'),1);
+ await h.elements.get('semantic-begin').onclick();
+ assert.equal(h.state.semanticSubmissions.length,0);
+ await h.elements.get('semantic-submit-preview').onclick();
+ assert.equal(h.state.semanticSubmissions.length,1);
+ assert.equal(h.state.semanticSubmissions[0].operation,'begin_release');
+ assert.equal(h.state.semanticSubmissions[0].params.subject.targetId,'a');
+ await h.elements.get('semantic-select-all').onclick();
+ await h.elements.get('semantic-clear-selection').onclick();
+ assert.equal(h.run('semanticSelected.size'),0);
+ h.state.semanticReads.list_components=()=>{throw Error('POLICY_DENIED')};
+ await h.run('semanticList()');
+ assert.match(JSON.stringify(h.elements.get('semantic-registry-summary')),/UNKNOWN/);
+ assert.equal(h.elements.get('semantic-select-all').disabled,true);
+});
+
+
+test('Proven pre-effect denial does not lock Board; ambiguous rejection retains original UUID',async()=>{
+ const h=harness();await h.flush();
+ const repository='Owner/repo',subject={repository,targetId:'a',environment:'test'};
+ const source={sourceSha:'b'.repeat(40),catalogCommitSha:'a'.repeat(40),catalogSha256:'c'.repeat(64),artifactSha256:null};
+ h.state.semanticCaps={configured:true,repository,target:'pilot'};
+ h.state.semanticReads={list_components:{catalogSha256:source.catalogSha256,data:{items:[
+   {subject,deployable:true,targetRevision:1,desired:{source,recordId:'1'.repeat(64)},planningState:'QUEUED'}
+ ],nextCursor:null}}};
+ h.state.semanticSubmissions=[];
+ await h.run('loadSemanticRegistry()');h.elements.get('semantic-filter').value='all';
+ await h.elements.get('semantic-registry-tab').onclick();
+ async function submit(){
+   await h.elements.get('semantic-select-all').onclick();
+   await h.elements.get('semantic-begin').onclick();
+   await h.elements.get('semantic-submit-preview').onclick();
+ }
+ h.state.semanticSubmitError='pre';await submit();
+ assert.equal(h.run('semanticUnknown'),null);
+ assert.equal(h.elements.get('semantic-readback').hidden,true);
+ h.state.semanticSubmitError='unknown';await submit();
+ assert.equal(h.run('semanticUnknown'),h.state.semanticSubmissions[1].requestId);
+ assert.equal(h.elements.get('semantic-readback').hidden,false);
+ await h.elements.get('semantic-select-all').onclick();
+ assert.equal(h.elements.get('semantic-begin').disabled,true);
+ assert.equal(h.state.semanticSubmissions.length,2);
+});
+
+test('Board retains exact selections across pages and filters; changed snapshot fails closed; row preview is local',async()=>{
+ const h=harness();await h.flush();
+ const repository='Owner/repo',source={sourceSha:'b'.repeat(40),catalogCommitSha:'a'.repeat(40),catalogSha256:'c'.repeat(64),artifactSha256:null};
+ const row=(targetId,extra={})=>({subject:{repository,targetId,environment:'test'},deployable:true,targetRevision:1,
+  desired:{source,recordId:'1'.repeat(64)},planningState:'QUEUED',...extra});
+ const a=row('a'),b=row('b'),c=row('c',{maintenanceProfile:{beginRequired:true,stateFreeze:false,blockedOperations:[],notes:[]}});
+ let changed=false;
+ const pin={instanceId:'11111111-1111-4111-8111-111111111111',snapshotRevision:9,eventDigest:'d'.repeat(64),
+  sourceRevision:11,sourceCursor:source.sourceSha,catalogSha256:source.catalogSha256};
+ h.state.semanticCaps={configured:true,repository,target:'pilot'};
+ h.state.semanticReads={list_components:params=>({...pin,eventDigest:changed&&params.page.cursor?'e'.repeat(64):pin.eventDigest,
+  data:params.page.cursor?{items:[b,c],nextCursor:null}:{items:[a],nextCursor:'cursor'}})};
+ h.state.semanticSubmissions=[];
+ await h.run('loadSemanticRegistry()');h.elements.get('semantic-filter').value='all';
+ await h.elements.get('semantic-registry-tab').onclick();
+ await h.elements.get('semantic-select-all').onclick();assert.equal(h.run('semanticSelected.size'),1);
+ await h.elements.get('semantic-next').onclick();assert.equal(h.run('semanticSelected.size'),1,h.elements.get('semantic-registry-status').textContent);
+ assert.equal(h.run('semanticChecks[0].checked'),true);
+ assert.equal(h.run("semanticRowActions.find(x=>x.row.subject.targetId==='c'&&!x.report).button.disabled"),true);
+ await h.run("semanticRowActions.find(x=>x.row.subject.targetId==='b'&&!x.report).button.onclick()");
+ assert.equal(h.run('semanticDraft.entries.length'),1);
+ assert.equal(h.run('semanticDraft.entries[0].guard.subject.targetId'),'b');
+ assert.equal(h.state.semanticSubmissions.length,0);
+ await h.elements.get('semantic-clear-selection').onclick();assert.equal(h.run('semanticSelected.size'),0);
+ await h.run('semanticList()');await h.elements.get('semantic-select-all').onclick();
+ changed=true;await h.elements.get('semantic-next').onclick();
+ assert.equal(h.run('semanticSelected.size'),0);assert.equal(h.run('semanticRows.length'),0);
+ assert.match(h.elements.get('semantic-registry-status').textContent,/Снимок Registry изменился/);
+ assert.equal(h.elements.get('semantic-begin').disabled,true);
 });

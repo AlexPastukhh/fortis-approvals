@@ -98,8 +98,15 @@ def validate_record(value):
     return sc.loads_strict(sc.canonical(value))
 
 
-def validate_transition(before, after):
+def validate_transition(before, after, *, cancellation=None):
     a,b=validate_record(before),validate_record(after)
+    # Keep the old record/projection schema. In particular an original #298
+    # reader can restart under the new NORMAL, without understanding a new
+    # phase or accepting a generic frozen->NORMAL transition.
+    if cancellation is not None:
+        sc.need(b==expanding_cancel_record(a,cancellation),
+                'MAINTENANCE_EXPANDING_CANCEL_CHANGED')
+        return b
     sc.need(b['sequence']==a['sequence']+1 and b['previousDigest']==sc.digest(a)
             and b['registryInstanceId']==a['registryInstanceId']
             and b['scopeDigest']==a['scopeDigest'] and b['phase'] in _NEXT[a['phase']],
@@ -567,3 +574,161 @@ def staged_registry_profile(registry, *, handoff, staged_record):
     return {**registry,'semantic':{**pins,'generation':record['generation']},
             'sourceWrite':{**registry['sourceWrite'],'interlockDigest':handoff['interlockDigest'],
                            'latestPin':True}}
+
+# Finite, physically fenced first enrollment handoff. The original Registry
+# never receives the edge or the two begin events. The controller must prove
+# exclusion and obtain the actual receipts on the inactive copy before
+# publishing any of these records. Do not use this plan for ordinary delivery.
+def expanding_pair(normal, authorization, checkpoint, items, artifacts):
+    from .transition_contract import ENROLLMENT_BASE, ENROLLMENT_REVISION
+    normal=validate_record(normal)
+    auth=authorization
+    sc.fields(auth,('schemaVersion','attemptId','sourceRecordDigest','targetGeneration',
+                    'targetNonce','recordedAt','normalDigest','originalCheckpoint',
+                    'gatewayReceiptDigest','reviewDigest','evidenceDigest',
+                    'authorityWitnessDigest','predecessorAuthorityDigest','successorAuthorityDigest',
+                    'edgeReceipt')+(('deliveryWitnessDigest',) if auth.get('schemaVersion')==2 else ()))
+    sc.need(type(auth['schemaVersion']) is int and auth['schemaVersion'] in (1,2))
+    if auth['schemaVersion']==2:sc.hex_id(auth['deliveryWitnessDigest'],64)
+    sc.uuid_id(auth['attemptId']);sc.uuid_id(auth['targetNonce']);sc.revision(auth['recordedAt'])
+    for k in ('sourceRecordDigest','targetGeneration','normalDigest','gatewayReceiptDigest',
+              'reviewDigest','evidenceDigest','authorityWitnessDigest',
+              'predecessorAuthorityDigest','successorAuthorityDigest'):
+        sc.hex_id(auth[k],64)
+    cp=auth['originalCheckpoint']
+    sc.fields(cp,('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest',
+                  'catalogSha256','instanceId','scopeDigest'))
+    sc.revision(cp['snapshotRevision'])
+    for k in ('eventDigest','profileDigest','catalogSha256','scopeDigest'):sc.hex_id(cp[k],64)
+    receipt=auth['edgeReceipt']
+    sc.fields(receipt,('schemaVersion','instanceId','operationId','sourceRevision','sourceCursor',
+                       'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
+    sc.uuid_id(receipt['operationId']);sc.hex_id(receipt['sourceCursor'],40)
+    for k in ('eventDigest','requestDigest'):sc.hex_id(receipt[k],64)
+    sc.need(normal['phase']=='NORMAL' and auth['normalDigest']==sc.digest(normal)
+            and auth['targetGeneration']!=normal['generation']
+            and (normal['attempt'] is None or normal['attempt']['attemptId']!=auth['attemptId'])
+            and auth['predecessorAuthorityDigest']!=auth['successorAuthorityDigest']
+            and cp['sourceRevision']==ENROLLMENT_REVISION and cp['sourceCursor']==ENROLLMENT_BASE
+            and cp['snapshotRevision']>=cp['sourceRevision']
+            and cp['instanceId']==receipt['instanceId']==normal['registryInstanceId']
+            and cp['scopeDigest']==normal['scopeDigest']
+            and receipt['schemaVersion']==4 and receipt['sourceRevision']==ENROLLMENT_REVISION+1
+            and receipt['sourceCursor']!=cp['sourceCursor']
+            and receipt['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE'
+            and receipt['deploymentAuthorized'] is False
+            and receipt['integrityModel']=='LOCAL_EVENT_CHAIN_ONLY',
+            'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
+    sc.need(checkpoint['sourceRevision']==receipt['sourceRevision']
+            and checkpoint['sourceCursor']==receipt['sourceCursor']
+            and checkpoint['snapshotRevision']==cp['snapshotRevision']+1
+            and checkpoint['profileDigest']==cp['profileDigest'],
+            'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
+    for item in items.values():
+        sc.need(item['source']['sourceSha']==receipt['sourceCursor']
+                and item['source']['catalogSha256']==cp['catalogSha256']
+                and item['expected']['catalogSha256']==cp['catalogSha256'],
+                'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
+    return paired_begin({'schemaVersion':1,'attemptId':auth['attemptId'],
+        'checkpoint':checkpoint,'items':items,'artifacts':artifacts,
+        'controllerReceiptDigest':sc.digest(auth),
+        'compatibilityReadbackDigest':sc.digest({'edgeReceipt':receipt,'checkpoint':checkpoint,
+                                                  'items':items,'artifacts':artifacts})},
+        items['gateway']['subject']['repository'])
+
+
+def expanding_phase_plan(normal, authorization, pair, receipts, holds):
+    normal=validate_record(normal)
+    sc.need(pair==expanding_pair(normal,authorization,pair['checkpoint'],pair['items'],pair['artifacts']),
+            'MAINTENANCE_EXPANDING_PAIR_CHANGED')
+    draining=paired_draining_record(normal,pair,receipts,holds,
+        target_generation=authorization['targetGeneration'],recorded_at=authorization['recordedAt'])
+    proof=sc.digest({'kind':'FIRST_ENROLLMENT_PHYSICAL_FREEZE','normal':normal,
+                     'authorization':authorization,'pair':pair,'receipts':receipts,'holdSnapshot':holds})
+    current=validate_transition(normal,{**draining,'proofDigest':proof})
+    records=[current]
+    for phase in ('FROZEN_BEFORE_CHECK','CHECK_SEALED','APPLY_STOP','STAGED_TARGET_FROZEN'):
+        current=validate_transition(current,{**current,'phase':phase,
+            'generation':authorization['targetGeneration'] if phase=='STAGED_TARGET_FROZEN' else normal['generation'],
+            'sequence':current['sequence']+1,'previousDigest':sc.digest(current)})
+        records.append(current)
+    return {'proofKind':'FIRST_ENROLLMENT_PHYSICAL_FREEZE','proofDigest':proof,
+            'records':records,'registryDigest':sc.digest(holds),
+            'handoff':{'role':'staged_target','attemptId':pair['attemptId'],
+                'restrictionDigest':current['attempt']['restrictionDigest'],
+                'interlockDigest':sc.digest(current),'registryDigest':sc.digest(holds)}}
+
+
+def expanding_cancel_record(previous, proof):
+    """Only a specific first-expansion plan can terminate pre-activation.
+
+    Physical fencing, activation-marker inspection and stopped-state replay
+    are independent controller obligations. This validates their exact binding,
+    not their authenticity. The publisher accepts this proof only on the
+    protected latest-pin route. No journal closure or success event results.
+    """
+    previous=validate_record(previous)
+    sc.fields(proof,('schemaVersion','normal','authorization','pair','receipts','holdSnapshot','readback'))
+    sc.need(type(proof['schemaVersion']) is int and proof['schemaVersion']==1)
+    auth=proof['authorization'];pair=proof['pair'];holds=proof['holdSnapshot']
+    plan=expanding_phase_plan(proof['normal'],auth,pair,proof['receipts'],holds)
+    sc.need(previous in plan['records'],'MAINTENANCE_EXPANDING_CANCEL_SCOPE')
+    rb=proof['readback']
+    sc.fields(rb,('originalCheckpoint','edgeReceipt','targetBegin','gateway','fencing','activation'))
+    sc.fields(rb['targetBegin'],('receipts','checkpoint','holdSnapshot'))
+    target_cp={**pair['checkpoint'],'snapshotRevision':holds['snapshotRevision'],'eventDigest':holds['eventDigest']}
+    sc.need(rb['originalCheckpoint']==auth['originalCheckpoint']
+            and rb['edgeReceipt']==auth['edgeReceipt']
+            and rb['targetBegin']=={'receipts':proof['receipts'],'checkpoint':target_cp,'holdSnapshot':holds},
+            'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
+    gateway=rb['gateway']
+    sc.fields(gateway,('originalReceiptDigest','targetReceiptDigest','authorityWitnessDigest','targetAuthorityDigest')
+              +( ('deliveryWitnessDigest',) if auth['schemaVersion']==2 else ()))
+    if auth['schemaVersion']==2:
+        sc.need(gateway['deliveryWitnessDigest']==auth['deliveryWitnessDigest'],'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
+    for k in ('originalReceiptDigest','authorityWitnessDigest'):sc.hex_id(gateway[k],64)
+    sc.need(gateway['originalReceiptDigest']==auth['gatewayReceiptDigest']
+            and gateway['authorityWitnessDigest']==auth['authorityWitnessDigest'],
+            'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
+    if gateway['targetReceiptDigest'] is None:
+        sc.need(gateway['targetAuthorityDigest'] is None,'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
+    else:
+        sc.hex_id(gateway['targetReceiptDigest'],64)
+        sc.need(gateway['targetAuthorityDigest'] in (auth['predecessorAuthorityDigest'],auth['successorAuthorityDigest'])
+                and (gateway['targetAuthorityDigest']!=auth['predecessorAuthorityDigest']
+                     or gateway['targetReceiptDigest']==gateway['originalReceiptDigest']),
+                'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
+    fence=rb['fencing']
+    sc.fields(fence,('sourceRecordDigest','attemptId','targetNonce','sourceGateway','sourceRegistry',
+                     'targetGateway','targetRegistry'))
+    sc.need(fence['sourceRecordDigest']==auth['sourceRecordDigest']
+            and fence['attemptId']==auth['attemptId'] and fence['targetNonce']==auth['targetNonce'],
+            'MAINTENANCE_EXPANDING_CANCEL_FENCE_CHANGED')
+    ids=[];volumes=[]
+    for role in ('sourceGateway','sourceRegistry','targetGateway','targetRegistry'):
+        row=fence[role]
+        sc.fields(row,('containerId','stateVolume','status','restart','writerExcluded'))
+        sc.need(type(row['stateVolume']) is str and 1<=len(row['stateVolume'])<=128
+                and row['writerExcluded'] is True and row['restart']=='no',
+                'MAINTENANCE_EXPANDING_CANCEL_FENCE_CHANGED')
+        volumes.append(row['stateVolume'])
+        if row['containerId'] is None:
+            sc.need(role.startswith('target') and row['status']=='absent',
+                    'MAINTENANCE_EXPANDING_CANCEL_FENCE_CHANGED')
+        else:
+            sc.hex_id(row['containerId'],64);ids.append(row['containerId'])
+            sc.need(row['status'] in (('created','exited') if role.startswith('target') else ('exited',)),
+                    'MAINTENANCE_EXPANDING_CANCEL_FENCE_CHANGED')
+    sc.need(len(ids)==len(set(ids)) and len(set(volumes))==4
+            and (fence['targetGateway']['containerId'] is None or gateway['targetReceiptDigest'] is not None),
+            'MAINTENANCE_EXPANDING_CANCEL_FENCE_CHANGED')
+    activation=rb['activation']
+    sc.fields(activation,('active','markerPresent'))
+    sc.need(activation['active'] is False and activation['markerPresent'] is False,
+            'MAINTENANCE_EXPANDING_CANCEL_ACTIVATED')
+    # Retain the failed attempt in the NORMAL record. The original reader
+    # requires no freeze holds and its own generation, not a success receipt.
+    # Keeping attemptId prevents recycling the old attempt on the next begin.
+    return validate_record({**previous,'phase':'NORMAL','generation':proof['normal']['generation'],
+             'sequence':previous['sequence']+1,'previousDigest':sc.digest(previous),
+             'proofDigest':sc.digest({'kind':'FIRST_ENROLLMENT_CANCELLED_BEFORE_ACTIVATION','proof':proof})})

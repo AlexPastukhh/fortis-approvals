@@ -25,6 +25,12 @@ class SemanticOwnerPortal:
                 PREFIX+'/register-external/begin',PREFIX+'/register-external/finish'}
         if path not in routes:return self.base(env,start)
         reply=OwnerPortal._reply
+        def rejection(exc,code,status):
+            data={'error':code}
+            ident=getattr(exc,'semantic_pre_effect_id',None)
+            if path==PREFIX+'/submit' and ident is not None:
+                data.update(requestId=ident,preEffect=True)
+            return reply(start,status,data)
         try:
             sc.need(env.get('HTTP_HOST')==self.base.host and not env.get('QUERY_STRING') and
                 not any(env.get(k) for k in ('HTTP_X_FORWARDED_HOST','HTTP_FORWARDED',
@@ -93,15 +99,15 @@ class SemanticOwnerPortal:
                 result=(self.access.read(actor,body) if path.endswith('/read') else
                         self.access.submit(actor,body))
             return reply(start,200,result)
-        except (Conflict,Stale):
-            return reply(start,409,{'error':'REQUEST_CHANGED'})
+        except (Conflict,Stale) as exc:
+            return rejection(exc,'REQUEST_CHANGED',409)
         except Denied as exc:
             code=str(exc)
-            return reply(start,403,{'error':code if code in ('POLICY_DENIED','PROVIDER_UNAVAILABLE',
+            return rejection(exc,code if code in ('POLICY_DENIED','PROVIDER_UNAVAILABLE',
                 'RELEASE_MAINTENANCE','MAINTENANCE_STATE_UNKNOWN','OWNER_SESSION_REQUIRED',
                 'READ_APPROVAL_UNAVAILABLE','CSRF_REQUIRED','ORIGIN_DENIED',
                 'MERGE_REPROPOSAL_NOT_AVAILABLE','MERGE_REGISTRATION_NOT_AVAILABLE',
-                'MERGE_EXTERNAL_NOT_AVAILABLE','SEMANTIC_EXTERNAL_SOURCE_SCOPE_DENIED') else 'REGISTRY_DENIED'})
+                'MERGE_EXTERNAL_NOT_AVAILABLE','SEMANTIC_EXTERNAL_SOURCE_SCOPE_DENIED') else 'REGISTRY_DENIED',403)
         except (ApprovalError,ValueError,TypeError,KeyError,UnicodeError):
             return reply(start,400,{'error':'REQUEST_INVALID'})
         except Exception:

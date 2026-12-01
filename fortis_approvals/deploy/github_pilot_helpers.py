@@ -1333,6 +1333,128 @@ def successor_interlock_seed(value, *, source_root=None, root=None, latest_root=
                 'digest':value['digest'],'latest':projection}
 
 
+
+def expanding_sync_readback(value, *, source=Path('/source'), uid=10001, gid=10001):
+    """Read actual original Core/worker receipt and compare premerge prefix."""
+    from contextlib import closing
+    if __name__=='__main__':sys.path.insert(0,'/opt/fortis')
+    from fortis_approvals.extensions.bootstrap_delivery_history import verify_enrollment_delivery
+    from fortis_approvals.r7_registry_reader_mount import _check_owner_readonly_mount
+    from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+    sc.fields(value,('action','binding','authorityWitness','gatewayReceiptDigest',
+                     'preserveUncertainIds','preserveClaimedIds'))
+    source=Path(source);_check_owner_readonly_mount(source)
+    def receipt():
+        return inspect_state(source,uid=uid,gid=gid,github=True,native=True,
+            preserve_uncertain_ids=value['preserveUncertainIds'],require_exact_uncertain=True,
+            preserve_claimed_ids=value['preserveClaimedIds'],require_exact_claimed=True,
+            require_exact_approved=True)
+    before=receipt()
+    require(sc.digest(before)==value['gatewayReceiptDigest'],'PILOT_EXPANDING_SYNC_RECEIPT_CHANGED')
+    with closing(sqlite3.connect((source/'private/approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+        db.row_factory=sqlite3.Row
+        db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+        result=verify_enrollment_delivery(db,reviewed=value['authorityWitness'],binding=value['binding'])
+    require(receipt()==before,'PILOT_EXPANDING_SYNC_RECEIPT_CHANGED')
+    return {'deliverySync':result,'deliveryWitnessDigest':sc.digest(result['witness'])}
+
+
+def expanding_gateway_return(value, *, source=Path('/source'), target=Path('/target'),
+                             uid=10001, gid=10001):
+    """Independent stopped-state proof; no provider calls or repair.
+
+    A staged Gateway may have installed exactly the reviewed authority epoch.
+    All other files, logical Core rows and the companion must match the
+    original. A historical expressly retained uncertain request is not
+    evidence of a new effect. Any changed or unreadable state denies Return.
+    """
+    from contextlib import closing
+    if __name__=='__main__':
+        sys.path.insert(0,'/opt/fortis')
+    from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+    from fortis_approvals.extensions.staging import ReleaseGate
+    from fortis_approvals.extensions.transition_authority import stored_authority_witness, compare_authority_epoch
+    from fortis_approvals.extensions.composite_preservation import inspect_companion
+    from fortis_approvals.integrations.registry_contracts.maintenance_seal import require_quiescent_companion
+    from fortis_approvals.r7_registry_reader_mount import _check_owner_readonly_mount
+
+    sync_mode=value['authorization']['schemaVersion']==2
+    sc.fields(value,('action','authorization','authorityWitness','companionDigest',
+                     'configurationDigest','targetPresent','preserveUncertainIds','preserveClaimedIds')
+              +( ('deliverySync',) if sync_mode else ()))
+    require(value['action']=='expanding_gateway_return' and type(value['targetPresent']) is bool,
+            'PILOT_EXPANDING_RETURN_INVALID')
+    auth=value['authorization'];witness=value['authorityWitness']
+    require(sc.digest(witness)==auth['authorityWitnessDigest']
+            and witness['policy']['authorityDigest']==auth['predecessorAuthorityDigest'],
+            'PILOT_EXPANDING_RETURN_AUTHORITY_CHANGED')
+    sc.hex_id(value['companionDigest'],64)
+    source=Path(source);target=Path(target)
+    _check_owner_readonly_mount(source)
+    def receipt(root):
+        return inspect_state(root,uid=uid,gid=gid,github=True,native=True,
+            preserve_uncertain_ids=value['preserveUncertainIds'],require_exact_uncertain=True,
+            preserve_claimed_ids=value['preserveClaimedIds'],require_exact_claimed=True,
+            require_exact_approved=True)
+    original=receipt(source)
+    require(sc.digest(original)==auth['gatewayReceiptDigest'],'PILOT_EXPANDING_RETURN_ORIGINAL_CHANGED')
+    def core_read(root):
+        with closing(sqlite3.connect((root/'private/approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            stored=stored_authority_witness(db)
+            if sync_mode and root==source:
+                from fortis_approvals.extensions.bootstrap_delivery_history import verify_enrollment_delivery
+                proof=value['deliverySync']
+                require(sc.digest(proof['witness'])==auth['deliveryWitnessDigest'],
+                        'PILOT_EXPANDING_RETURN_AUTHORITY_CHANGED')
+                verify_enrollment_delivery(db,reviewed=witness,binding=proof['binding'],expected=proof)
+            companion=inspect_companion(db)
+            require_quiescent_companion(companion)
+            require(sc.digest(companion)==value['companionDigest'],'PILOT_EXPANDING_RETURN_COMPANION_CHANGED')
+            # Compare EVERY other logical Core table, including future
+            # security state not represented by the authority witness.
+            # SQLite's iterdump includes schema and quoted typed values;
+            # only the two exact epoch-owned INSERT streams may differ.
+            excluded=('INSERT INTO "owner_local_policy_v2_meta" VALUES(',
+                      'INSERT INTO "owner_local_policy_v2_authority_epochs" VALUES(')
+            digest=hashlib.sha256()
+            for line in db.iterdump():
+                if not line.startswith(excluded):
+                    raw=line.encode('utf-8')
+                    digest.update(len(raw).to_bytes(8,'big'));digest.update(raw)
+            return stored,digest.hexdigest()
+    before,unchanged=core_read(source)
+    delivery=value['deliverySync']['witness'] if sync_mode else witness
+    require(before=={k:v for k,v in delivery.items() if k!='choicesDigest'},
+            'PILOT_EXPANDING_RETURN_ORIGINAL_CHANGED')
+    absent={'active':False,'markerPresent':False}
+    after_digest=None;after_authority=None
+    if value['targetPresent']:
+        _check_owner_readonly_mount(target)
+        require((source.stat().st_dev,source.stat().st_ino)!=(target.stat().st_dev,target.stat().st_ino),
+                'PILOT_EXPANDING_RETURN_ALIAS')
+        gate=ReleaseGate(auth['targetNonce'],value['configurationDigest'],
+                         marker=target/'.fortis-release-activation.json')
+        require(gate.record_status()==absent,'PILOT_EXPANDING_RETURN_ACTIVATED')
+        actual=receipt(target)
+        after,other=core_read(target)
+        after_authority=after['policy']['authorityDigest']
+        require(other==unchanged,'PILOT_EXPANDING_RETURN_CORE_CHANGED')
+        if after_authority==auth['predecessorAuthorityDigest']:
+            require(actual==original and after==before,'PILOT_EXPANDING_RETURN_CLONE_CHANGED')
+        else:
+            compare_authority_epoch(delivery,after,expected_successor_digest=auth['successorAuthorityDigest'])
+            for section,allowed in (('sha256','approvals.sqlite'),('summary','localPolicy')):
+                require({k:v for k,v in actual[section].items() if k!=allowed}
+                        =={k:v for k,v in original[section].items() if k!=allowed},
+                        'PILOT_EXPANDING_RETURN_EFFECT_CHANGED')
+        require(gate.record_status()==absent,'PILOT_EXPANDING_RETURN_ACTIVATED')
+        after_digest=sc.digest(actual)
+    return {'originalReceiptDigest':sc.digest(original),'authorityWitnessDigest':sc.digest(witness),
+            'targetReceiptDigest':after_digest,'targetAuthorityDigest':after_authority,
+            **({'deliveryWitnessDigest':sc.digest(delivery)} if sync_mode else {})}
+
 def successor_interlock_publish(value, *, root=None, latest_root=None):
     """Compare-and-replace on the controller's dedicated volume."""
     import fcntl
@@ -1344,12 +1466,24 @@ def successor_interlock_publish(value, *, root=None, latest_root=None):
     from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
 
     dynamic='latest' in value
-    sc.fields(value,('action','mode','previous','next','latest') if dynamic else ('action','mode','previous','next'))
+    cancelling='cancellation' in value
+    require(not cancelling or dynamic,'PILOT_INTERLOCK_PHASE_DENIED')
+    sc.fields(value,('action','mode','previous','next')+ (('latest',) if dynamic else ())
+              + (('cancellation',) if cancelling else ()))
     require(value['action']=='successor_interlock_publish'
             and value['mode'] in (('publish','readback','commit') if dynamic else ('publish','readback')),
             'PILOT_INTERLOCK_REQUEST_INVALID')
     previous=mc.validate_record(value['previous'])
-    proposed=mc.validate_transition(previous,value['next'])
+    proposed=mc.validate_transition(previous,value['next'],**(
+        {'cancellation':value['cancellation']} if cancelling else {}))
+    if cancelling:
+        # Host proof is retained in the durable intent, not the mounted
+        # schema understood by #298. Even readback must bind the exact
+        # abandoned clone hold digest; no NORMAL with a fake hold.
+        plan=mc.expanding_phase_plan(value['cancellation']['normal'],value['cancellation']['authorization'],
+            value['cancellation']['pair'],value['cancellation']['receipts'],value['cancellation']['holdSnapshot'])
+        require(value['latest']=={'previousRegistryDigest':plan['registryDigest'],'nextRegistryDigest':None},
+                'PILOT_INTERLOCK_PHASE_DENIED')
     require(dynamic or proposed['phase'] in ('DRAINING','FROZEN_BEFORE_CHECK','CHECK_SEALED','APPLY_STOP'),
             'PILOT_INTERLOCK_PHASE_DENIED')
     root=MOUNT if root is None else root
@@ -1683,6 +1817,17 @@ def main():
         require_exact_claimed=value.get('requireExactClaimed',False),
         preserve_approved_ids=value.get('preserveApprovedIds',[]),
         require_exact_approved=value.get('requireExactApproved',False))
+    elif action == 'expanding_cancel_plan':
+        if __name__=='__main__':
+            sys.path.insert(0,'/opt/fortis')
+        from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc, semantic_contract as sc
+        sc.fields(value,('action','previous','proof'))
+        record=mc.expanding_cancel_record(value['previous'],value['proof'])
+        result={'record':record,'digest':sc.digest(record)}
+    elif action == 'expanding_sync_readback':
+        result=expanding_sync_readback(value)
+    elif action == 'expanding_gateway_return':
+        result=expanding_gateway_return(value)
     elif action == 'successor_interlock_publish':
         result=successor_interlock_publish(value)
     elif action == 'successor_begin_intent':

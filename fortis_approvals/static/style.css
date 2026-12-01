@@ -140,5 +140,16 @@ pre{background:var(--soft);color:var(--text)}
 #status.error,.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}
 .semantic-table th,.semantic-table td{border-color:var(--border)}
 .semantic-table tr:has(input:checked){background:var(--selection)}
-#semantic-actual-source[hidden]{display:none}
-#semantic-actual-source label{margin:6px 0}
+.semantic-actual-source[hidden]{display:none}
+.semantic-actual-source label{margin:6px 0}
+
+#semantic-report-items fieldset{margin:.75rem 0;padding:.75rem;border:1px solid var(--border)}
+#semantic-report-items label{display:block;margin:.4rem 0}
+#semantic-report-items input:not([type=checkbox]){max-width:100%;width:30rem}
+#semantic-draft-preview{overflow-wrap:anywhere}
+
+#semantic-registry-summary{display:flex;flex-wrap:wrap;gap:12px}
+#semantic-registry-summary>div{flex:1 1 130px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:8px}
+#semantic-registry-summary strong,#semantic-registry-summary span{display:block}
+#semantic-registry-summary strong{font-size:1.4rem}
+#semantic-registry-summary>p{flex-basis:100%;margin:0}

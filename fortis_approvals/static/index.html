@@ -50,6 +50,7 @@
 <section id="semantic-registry-view" hidden aria-label="Registry">
  <h2>Registry</h2>
  <p id="semantic-registry-status" role="status">Данные не загружены.</p>
+ <div id="semantic-registry-summary" class="registry-summary" aria-label="Сводка доступных компонентов"></div>
  <div class="provider-controls">
   <button id="semantic-board" type="button">Компоненты</button>
   <button id="semantic-active" type="button">Активные релизы</button>
@@ -58,6 +59,9 @@
    <option value="all">Все</option>
    <option value="unknown">Неизвестные</option>
   </select></label>
+  <button id="semantic-select-all" type="button" disabled>Выбрать доступные</button>
+  <button id="semantic-clear-selection" type="button" disabled>Снять выбор</button>
+  <span id="semantic-selection-count" role="status">Выбрано: 0</span>
   <button id="semantic-maintenance" type="button">Ограничения</button>
   <button id="semantic-plan" type="button" disabled>Рассчитать план</button>
   <button id="semantic-begin" type="button" disabled>Начать релиз</button>
@@ -66,20 +70,16 @@
   <button id="semantic-readback" type="button" hidden>Проверить исходную заявку</button>
  </div>
  <div id="semantic-registry-rows"></div>
- <section id="semantic-report-form" hidden>
-  <label>Результат <select id="semantic-outcome"><option>REPORTED_COMPLETE</option><option>REPORTED_FAILED</option><option>UNKNOWN</option></select></label>
-  <label>Контекст <select id="semantic-context"><option>release</option><option>initial</option><option>external</option><option>historical</option><option>rollback</option></select></label>
-  <fieldset id="semantic-actual-source" hidden><legend>Фактические исходники (не Desired)</legend>
-   <label><input id="semantic-source-unknown" type="checkbox"> Источник неизвестен (только initial/external + UNKNOWN)</label>
-   <label>Source SHA <input id="semantic-source-sha" maxlength="40" autocomplete="off"></label>
-   <label>Catalog commit SHA <input id="semantic-catalog-commit" maxlength="40" autocomplete="off"></label>
-   <label>Catalog SHA256 <input id="semantic-catalog-sha" maxlength="64" autocomplete="off"></label>
-   <label>Artifact SHA256 (если известен) <input id="semantic-artifact-sha" maxlength="64" autocomplete="off"></label>
-  </fieldset>
-  <label>Время наблюдения <input id="semantic-observed-at" type="datetime-local"></label>
-  <label>SHA256 свидетельств <textarea id="semantic-evidence" maxlength="1100"></textarea></label>
-  <label>Сообщение владельца <textarea id="semantic-assertion" maxlength="2000"></textarea></label>
-  <button id="semantic-report-confirm" type="button">Отправить результат</button>
+ <section id="semantic-report-form" hidden aria-label="Подготовка заявки Registry">
+  <h3 id="semantic-draft-title"></h3>
+  <p id="semantic-draft-note" class="muted"></p>
+  <div id="semantic-report-items"></div>
+  <div id="semantic-draft-preview" role="status"></div>
+  <div class="actions">
+   <button id="semantic-report-confirm" type="button">Предпросмотр заявки</button>
+   <button id="semantic-submit-preview" type="button" class="primary" hidden>Создать заявку</button>
+   <button id="semantic-draft-cancel" type="button">Закрыть</button>
+  </div>
  </section>
  <div id="semantic-registry-result" role="status"></div>
 </section>

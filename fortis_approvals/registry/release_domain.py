@@ -238,14 +238,15 @@ class ReleaseDomain:
                                       sources.BOOTSTRAP_RECOVERY_SUCCESSOR:'REVIEWED_BOOTSTRAP_RECOVERY_SUCCESSOR',
                                       sources.BOOTSTRAP_DELIVERY_CORRECTION:'REVIEWED_BOOTSTRAP_DELIVERY_CORRECTION',
                                       sources.BOOTSTRAP_AUTHORITY_REBIND:'REVIEWED_BOOTSTRAP_AUTHORITY_REBIND',
-                                      sources.BOOTSTRAP_POSTMERGE:'OWNER_ACCOUNTED_POSTMERGE_BOOTSTRAP'}[req['kind']],
+                                      sources.BOOTSTRAP_POSTMERGE:'OWNER_ACCOUNTED_POSTMERGE_BOOTSTRAP',
+                                      sources.ENROLLMENT_EDGE:'OWNER_REVIEWED_ENROLLMENT_EDGE'}[req['kind']],
                         'sourceRevision':receipt['sourceRevision'],
                         'sourceEventDigest':receipt['eventDigest'],
                         'evidenceDigest':req['evidenceDigest'],
                         'pullRequest':{'repository':p['repository'],'number':p['number'],
                                        'headSha':p['headSha'],'baseSha':p['baseSha']},
                         'evidenceVerified':req['kind'] in ('MERGE','EXTERNAL_MERGE',sources.DELIVERY_REPAIR,
-                                                         sources.BOOTSTRAP_MIGRATION,*sources.OFFLINE_KINDS)}
+                                                         sources.BOOTSTRAP_MIGRATION,*sources.OFFLINE_ONLY)}
                     self._add_actions(state,state['desired']['recordId'],row['actions'])
                     previous={sc.canonical(dep):dep for dep in state['sourceRequirements']}
                     previous.update({sc.canonical(dep):dep for dep in p['dependencies']})
@@ -566,8 +567,9 @@ class ReleaseDomain:
                 'snapshotRevision':view['snapshotRevision'],'eventDigest':view['eventDigest'],
                 'holds':holds}
 
-    def _write(self, reqs, recorded_at):
+    def _write(self, reqs, recorded_at, *, effect_guard=None):
         sc.revision(recorded_at)
+        sc.need(effect_guard is None or callable(effect_guard))
         try:
             with self.store._db() as db:
                 view = self._project(db)
@@ -585,6 +587,8 @@ class ReleaseDomain:
                     else:
                         sc.need(req.get('profileDigest')==view['profileDigest'],'SOURCE_PROFILE_CHANGED')
                         self._apply(view['states'], view['profiles'], req,catalog=view['catalogSha256'])
+                        if effect_guard is not None:
+                            sc.need(effect_guard() is True,'REGISTRY_EFFECT_NOT_ADMITTED')
                         r = self.store._append_in_transaction(db,req,recorded_at)
                     results.append(r)
                 self._project(db)
@@ -635,7 +639,7 @@ class ReleaseDomain:
         req=sources.request(value,self.store)
         sc.need(req['kind'] != sources.DELIVERY_REPAIR, 'SOURCE_DELIVERY_REPAIR_OFFLINE_REQUIRED')
         sc.need(req['kind'] != sources.BOOTSTRAP_MIGRATION, 'SOURCE_BOOTSTRAP_OFFLINE_REQUIRED')
-        sc.need(req['kind'] not in sources.OFFLINE_KINDS, 'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
+        sc.need(req['kind'] not in sources.OFFLINE_ONLY, 'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
         prior=self.snapshot()['sourceOperations'].get(req['operationId'])
         if prior is not None:
             if prior[0]!=req:
@@ -670,17 +674,17 @@ class ReleaseDomain:
         return row[1] if row is not None else None
 
     def owner_event(self, operation, params, *, actor, assertion_source, operation_id,
-                    recorded_at, parent_id=None):
+                    recorded_at, parent_id=None, effect_guard=None):
         sc.need(operation in ('begin_release','report_release_result'))
         kind = 'RELEASE_ATTEMPT_STARTED' if operation == 'begin_release' else 'OWNER_RESULT_RECORDED'
         req = _request({'operationId':operation_id,'kind':kind,'actor':actor,
                         'assertionSource':assertion_source,'parentRequestId':parent_id,
                         'profileDigest':self.snapshot()['profileDigest'],'params':params},
                        self.store.scope['repository'])
-        result = self._write([req],recorded_at)
+        result = self._write([req],recorded_at,effect_guard=effect_guard)
         return result[0] if type(result) is list else result
 
-    def begin_group(self, items, *, actor, assertion_source, operation_ids, parent_id, recorded_at):
+    def begin_group(self, items, *, actor, assertion_source, operation_ids, parent_id, recorded_at, effect_guard=None):
         """One Registry-local transaction, no claim of external atomicity."""
         sc.group_items(items,sc.begin_item)
         sc.uuid_id(parent_id)
@@ -691,7 +695,7 @@ class ReleaseDomain:
                         'profileDigest':profile_digest,'params':item},
                        self.store.scope['repository'])
                 for item,ident in zip(items,operation_ids)]
-        return self._write(reqs,recorded_at)
+        return self._write(reqs,recorded_at,effect_guard=effect_guard)
 
     def protected_begin_pair(self, value, *, actor, recorded_at):
         """One exact private controller intent, two immutable receipts atomically.

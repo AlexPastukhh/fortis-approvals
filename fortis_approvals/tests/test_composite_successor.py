@@ -142,6 +142,185 @@ class SuccessorTests(unittest.TestCase):
                 'params': {'items': [begin(), begin('b')]},
                 'expectedVersion': 0, 'reason': 'isolated successor'}
 
+    def test_readonly_incumbent_admission_projection_matches_real_first_epoch(self):
+        from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        script=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
+        code=script.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
+        helper={'__name__':'isolated_admission_projection'}
+        exec(compile(code,'<owner-admission-projection>','exec'),helper)
+        row={'actor':ACTOR,'service':'registry','operation':'get_component','target':'scope',
+             'subject':{'repository':'Owner/repo','targetId':'a','environment':'test'}}
+        semantic=SemanticEnrollment([row],source_digest=fixture.SOURCE,expected_digest=sc.digest(
+            {'schemaVersion':1,'sourceDigest':fixture.SOURCE,'grants':[row]}))
+        coord=(ACTOR,'registry','get_component','scope')
+        self.policies[coord]='DENY';self.choices[coord]=ALL
+        self.scope['semanticScope']=semantic.sha
+        candidate=self.candidate_core()
+        expected=PolicyAdmission(candidate,self.choices,scope_binding=self.scope).sha
+        actual=helper['project'](self.old.authority,self.enrollment,semantic,self.before,expected)
+        self.assertEqual(sc.digest(actual),expected)
+        self.assertEqual(dict((tuple(k),v) for k,v in actual['baseline'])[coord],'DENY')
+        candidate.install_reviewed(**self.args(candidate,transition=True),semantic_enrollment=semantic)
+        self.assertEqual(candidate.authority.sha,expected)
+        with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_SUCCESSOR_CHANGED'):
+            helper['project'](self.old.authority,self.enrollment,semantic,self.before,'0'*64)
+        with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_PREDECESSOR_CHANGED'):
+            helper['project'](self.old.authority,self.enrollment,semantic,{**self.before,'choicesDigest':'0'*64},expected)
+
+    def test_finite_second_enrollment_epoch_on_clone_and_reopen(self):
+        from fortis_approvals.extensions.composite_authority import ReviewedEnrollmentAddition
+        from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        from contextlib import closing
+        subject={'repository':'Owner/repo','targetId':'a','environment':'test'}
+        old_row={'actor':ACTOR,'service':'registry','operation':'get_component',
+                 'target':'scope','subject':subject}
+        def semantic(rows):
+            return SemanticEnrollment(rows,source_digest=fixture.SOURCE,
+                expected_digest=sc.digest({'schemaVersion':1,'sourceDigest':fixture.SOURCE,
+                                           'grants':sorted(rows,key=sc.canonical)}))
+        old_semantic=semantic([old_row])
+        coord=(ACTOR,'registry','get_component','scope')
+        self.policies[coord]='DENY';self.choices[coord]=ALL
+        self.scope['semanticScope']=old_semantic.sha
+        incumbent=self.candidate_core()
+        incumbent.install_reviewed(**self.args(incumbent,transition=True),semantic_enrollment=old_semantic)
+        self.core=incumbent;self.editor=self.make_editor(incumbent)
+        for child in CHILDREN:self.change(child,'DENY','ASK')
+        self.change(PARENT,'DENY','ALLOW')
+        result=incumbent.client('machine','submit',self.request())
+        self.assertEqual(result['state'],'EXECUTED')
+        before=snapshot(incumbent,lambda db:authority_witness(incumbent,db))
+        old_history=self.history
+        history=snapshot(incumbent,lambda db:ReviewedHistory(incumbent,db,
+                                                             expected_witness_digest=digest(before)))
+        # SQLite backup of an isolated incumbent, not an edit of its DB.
+        old_path=self.path
+        self.path=self.root/'next.sqlite'
+        with closing(sqlite3.connect(old_path)) as source,closing(sqlite3.connect(self.path)) as dest:
+            source.backup(dest)
+        self.path.chmod(0o600)
+        new_row={**old_row,'operation':'list_components'}
+        next_semantic=semantic([old_row,new_row])
+        self.scope={**self.scope,'semanticScope':next_semantic.sha}
+        added=(ACTOR,'registry','list_components','scope')
+        self.policies={**self.policies,added:'DENY'}
+        self.choices={**self.choices,added:ALL}
+        candidate=self.candidate_core()
+        args=dict(history=history,enrollment=self.enrollment,choices=self.choices,
+                  scope_binding=self.scope,expected_predecessor_digest=incumbent.authority.sha,
+                  expected_successor_digest=PolicyAdmission(candidate,self.choices,scope_binding=self.scope).sha,
+                  expected_companion_digest=digest(snapshot(candidate,inspect_companion)),
+                  transition=True,semantic_enrollment=next_semantic)
+        review=dict(schemaVersion=1,checkpoint={},proposal={},task='registry-ordinary-release-ready-20261130',
+                    actionRevision='1'*40,predecessorAuthorityDigest=incumbent.authority.sha,
+                    successorAuthorityDigest=args['expected_successor_digest'],
+                    contextDigest=self.enrollment.sha,semanticDigest=next_semantic.sha,
+                    authorityWitnessDigest=digest(before),ownerReviewProofDigest='2'*64)
+        expansion=ReviewedEnrollmentAddition(previous_context=self.enrollment,previous_semantic=old_semantic,
+                                             review=review,expected_digest=digest(review))
+        with self.assertRaises(Denied):
+            candidate.install_reviewed(**args)
+        with self.assertRaises(Denied):
+            ReviewedEnrollmentAddition(previous_context=self.enrollment,previous_semantic=old_semantic,
+                                       review=review,expected_digest='0'*64)
+        candidate.install_reviewed(**args,expansion=expansion)
+        after=snapshot(candidate,lambda db:authority_witness(candidate,db))
+        self.assertEqual(compare_authority_epoch(before,after,expected_successor_digest=candidate.authority.sha),
+                         'AUTHORITY_HISTORY_MATCH_ONLY')
+        self.assertEqual(candidate.authority.baseline[added],'DENY')
+        self.assertEqual(snapshot(incumbent,lambda db:authority_witness(incumbent,db)),before)
+        reopened=self.candidate_core()
+        sealed={**history.seal(),'schemaVersion':2,'enrollmentAddition':{
+            'previousHistory':old_history.seal(),'previousHistoryDigest':digest(old_history.seal()),
+            'previousContext':self.enrollment.metadata(),'previousContextDigest':self.enrollment.sha,
+            'previousSemantic':old_semantic.metadata(),'previousSemanticDigest':old_semantic.sha,
+            'review':review,'reviewDigest':digest(review)}}
+        evidence=ReviewedHistoryEvidence(sc.loads_strict(sc.canonical(sealed)),expected_digest=digest(sealed))
+        reopened.policies=dict(self.old_policies)
+        current=PolicyAdmission(reopened,self.old_choices,scope_binding=self.old_scope)
+        restored,old_choices,old_scope=snapshot(reopened,lambda db:evidence.restore_enrollment(
+            reopened,db,current=current,previous_scope=None,predecessor=None))
+        self.assertEqual(old_scope,incumbent.authority.scope_binding)
+        self.assertEqual(old_choices,dict(incumbent.authority.choices))
+        reopened.policies[added]='DENY'
+        reopened.install_reviewed(**{**args,'history':restored,'transition':False},
+                                  expansion=evidence.expansion,release_active=True)
+        self.assertEqual(snapshot(reopened,lambda db:authority_witness(reopened,db)),after)
+        self.assertEqual(reopened.execute(result['requestId'])['result'],result['result'])
+        self.assertEqual(len(self.binding.effects),2)
+
+    def test_full_stopped_gateway_receipts_after_real_enrollment_epoch(self):
+        import os
+        import shutil
+        from unittest.mock import patch
+        from test_orphaned_worker_claim_release import OrphanedClaimStateTests
+        from fortis_approvals.deploy import github_pilot_helpers as h
+        from fortis_approvals.extensions.composite_authority import ReviewedEnrollmentAddition
+        from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        from fortis_approvals import r7_registry_reader_mount as mount
+        row={'actor':ACTOR,'service':'registry','operation':'get_component','target':'scope',
+             'subject':{'repository':'Owner/repo','targetId':'a','environment':'test'}}
+        def semantic(rows):
+            return SemanticEnrollment(rows,source_digest=fixture.SOURCE,
+                expected_digest=sc.digest({'schemaVersion':1,'sourceDigest':fixture.SOURCE,
+                                            'grants':sorted(rows,key=sc.canonical)}))
+        old_semantic=semantic([row])
+        coord=(ACTOR,'registry','get_component','scope')
+        self.policies[coord]='DENY';self.choices[coord]=ALL
+        self.scope['semanticScope']=old_semantic.sha
+        incumbent=self.candidate_core()
+        incumbent.install_reviewed(**self.args(incumbent,transition=True),semantic_enrollment=old_semantic)
+        before=snapshot(incumbent,lambda db:authority_witness(incumbent,db))
+        history=snapshot(incumbent,lambda db:ReviewedHistory(incumbent,db,expected_witness_digest=digest(before)))
+        companion=digest(snapshot(incumbent,inspect_companion))
+
+        # Complete on-disk Gateway layout, with actual Core from above.
+        volumes=OrphanedClaimStateTests('test_explicit_claimed_id_preserves_all_bytes_and_unknown_state')
+        volumes.setUp();self.addCleanup(volumes.doCleanups)
+        source,target=volumes.source,volumes.target
+        shutil.copyfile(self.path,source/'private/approvals.sqlite')
+        with sqlite3.connect(source/'private/native-git/workflow.sqlite') as db:
+            db.execute('DELETE FROM jobs')
+        identity={'uid':os.geteuid(),'gid':os.getegid()}
+        before_receipt=h.clone_state(source,target,github=True,native=True,**identity)
+        self.assertEqual(h.inspect_state(target,github=True,native=True,**identity),before_receipt)
+        self.path=target/'private/approvals.sqlite'
+        next_semantic=semantic([row,{**row,'operation':'list_components'}])
+        self.scope={**self.scope,'semanticScope':next_semantic.sha}
+        added=(ACTOR,'registry','list_components','scope')
+        self.policies={**self.policies,added:'DENY'};self.choices={**self.choices,added:ALL}
+        candidate=self.candidate_core()
+        args=dict(history=history,enrollment=self.enrollment,choices=self.choices,scope_binding=self.scope,
+                  expected_predecessor_digest=incumbent.authority.sha,
+                  expected_successor_digest=PolicyAdmission(candidate,self.choices,scope_binding=self.scope).sha,
+                  expected_companion_digest=companion,transition=True,semantic_enrollment=next_semantic)
+        review=dict(schemaVersion=1,checkpoint={},proposal={},task='registry-ordinary-release-ready-20261130',
+                    actionRevision='1'*40,predecessorAuthorityDigest=incumbent.authority.sha,
+                    successorAuthorityDigest=args['expected_successor_digest'],contextDigest=self.enrollment.sha,
+                    semanticDigest=next_semantic.sha,authorityWitnessDigest=digest(before),ownerReviewProofDigest='2'*64)
+        expansion=ReviewedEnrollmentAddition(previous_context=self.enrollment,previous_semantic=old_semantic,
+                                             review=review,expected_digest=digest(review))
+        auth={'schemaVersion':1,'targetNonce':str(uuid.uuid4()),'gatewayReceiptDigest':digest(before_receipt),
+              'authorityWitnessDigest':digest(before),'predecessorAuthorityDigest':incumbent.authority.sha,
+              'successorAuthorityDigest':args['expected_successor_digest']}
+        value={'action':'expanding_gateway_return','authorization':auth,'authorityWitness':before,
+               'companionDigest':companion,'configurationDigest':'4'*64,'targetPresent':True,
+               'preserveUncertainIds':[],'preserveClaimedIds':[]}
+        with patch.object(mount,'_check_owner_readonly_mount'):
+            def prove():return h.expanding_gateway_return(value,source=source,target=target,**identity)
+            self.assertEqual(prove()['targetReceiptDigest'],digest(before_receipt))
+            candidate.install_reviewed(**args,expansion=expansion)
+            actual=h.inspect_state(target,github=True,native=True,**identity)
+            self.assertEqual(prove()['targetReceiptDigest'],digest(actual))
+            self.assertEqual(prove()['targetAuthorityDigest'],candidate.authority.sha)
+            self.assertEqual(h.inspect_state(source,github=True,native=True,**identity),before_receipt)
+            with sqlite3.connect(target/'private/github-receipts.sqlite') as db:
+                db.execute('INSERT INTO receipts VALUES (?,?)',('effect','unexpected'))
+            with self.assertRaisesRegex(RuntimeError,'PILOT_EXPANDING_RETURN_EFFECT_CHANGED'):prove()
+
     def test_exact_epoch_migration_and_existing_editor(self):
         core = self.install()
         after = snapshot(core, lambda db: authority_witness(core, db))

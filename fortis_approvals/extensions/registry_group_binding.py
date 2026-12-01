@@ -45,8 +45,13 @@ class RegistryGroupBinding:
     def dispatch(self,ctx):
         mode,_=self._check(ctx)
         sc.need(mode=='SEQUENTIAL','REGISTRY_GROUP_ATOMIC_REQUIRED')
+        # The existing durable parent/step check above is the approval
+        # boundary. Carry its exact group expansion to the private receiver.
+        row=self.adapter.core._read(ctx.parent_id)
+        sc.need(row['request']['operation']=='report_release_results','REGISTRY_GROUP_CONTEXT_CHANGED')
         return self.transport.owner_write(ctx.actor,ctx.operation,ctx.params,
-            operation_id=ctx.step_id,assertion_source=self._source(ctx),parent_id=ctx.parent_id)
+            operation_id=ctx.step_id,assertion_source=self._source(ctx),parent_id=ctx.parent_id,
+            group={'params':row['request']['params'],'ordinal':ctx.ordinal})
 
     def dispatch_atomic(self,contexts):
         sc.need(type(contexts) is tuple and len(contexts)>=2)

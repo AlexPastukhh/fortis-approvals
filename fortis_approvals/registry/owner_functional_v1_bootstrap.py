@@ -916,6 +916,375 @@ def read_returned_bootstrap_branch(expected_profile_sha256, *, review_sha256,
             'holdDigest':actual['registryDigest'],'beginDigest':sc.digest(actual)}
 
 
+def _retained_bootstrap_pins(view):
+    from . import source_event_journal as sources
+    from ..integrations.registry_contracts import semantic_contract as sc
+    history=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
+    sc.need(len(history)>=4 and (history[3][0]['kind']==sources.BOOTSTRAP_MIGRATION
+            or (len(history)>=5 and tuple(row[0]['kind'] for row in history[3:5])==sources.RECOVERY_KINDS)),
+            'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
+    migration=history[3][0]
+    version=migration['transition']['schemaVersion']
+    if version==5:
+        end=migration['transition']['terminalRevision']
+        kinds=sources.postmerge_kinds(end)
+        sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
+                'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
+        migration=history[end-1][0]
+    elif version in (3,4):
+        kinds=sources.continuation_kinds(version)
+        end=3+len(kinds)
+        sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
+                'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
+        migration=history[end-1][0]
+    review_sha256=migration['transition']['prepareDigest'] if version==5 else migration['transition']['reviewDigest']
+    evidence_sha256=migration['transition']['batchEvidenceDigest'] if version==5 else migration['evidenceDigest']
+    return review_sha256,evidence_sha256
+
+
+def _retained_registry_material(root, pins, view, expected_profile_sha256, review_sha256, evidence_sha256):
+    from .protected_transition import _retained_source_evidence, _pinned_bootstrap_material
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..workflow.common import MAX_BUNDLE
+    source_pins={'profile.json':expected_profile_sha256,
+        'legacy-release-profile.json':pins['legacyProfileDigest'],
+        'successor-release-profile.json':pins['successorProfileDigest'],
+        'semantic-peer.key':pins['peerKeyDigest'],'semantic-frame.key':pins['frameKeyDigest'],
+        'bootstrap-review.json':review_sha256,'bootstrap-evidence.json':evidence_sha256}
+    rows=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
+    for prefix,row in zip(('transition','delivery-repair','delivery-repair-2'),rows[:3]):
+        name=prefix+'-evidence.json'
+        evidence=_retained_source_evidence(root,name,row[0])
+        source_pins[name]=row[0]['evidenceDigest']
+        source_pins[prefix+'-main.bundle']=evidence['bundleSha256']
+    evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',evidence_sha256)
+    from .protected_transition import read_bootstrap_review
+    retained_review=read_bootstrap_review(root,review_sha256)
+    sc.need(retained_review['evidenceDigest']==evidence_sha256 if retained_review['schemaVersion']==5
+            else evidence['reviewDigest']==review_sha256,'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
+    if retained_review['schemaVersion'] in (2,3,4,5):
+        _match_bootstrap_history(rows,retained_review,evidence)
+    source_pins['bootstrap-main.bundle']=evidence['bundleSha256']
+    if 'enrollment' in pins:
+        from .protected_transition import verify_registry_enrollment_edge
+        source_pins.update(verify_registry_enrollment_edge(pins['enrollment'],view,root=root))
+    else:
+        sc.need(not any(row[0]['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE' for row in rows),
+                'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    limits={n:MAX_BUNDLE if n.endswith('.bundle') else 32 if n.endswith('.key')
+            else 65536 if n=='profile.json' else 262144 for n in source_pins}
+    return source_pins,limits
+
+
+def prepare_ordinary_registry_material(expected_profile_sha256, *, source_sha, normal,
+        peer_key_digest, frame_key_digest, verify_only, expected_target,
+        target=Path('/target'), key_root=Path('/run/fortis-registry-next-keys')):
+    """Produce the preliminary ordinary profile, from a stable RO replay.
+
+    No domain migration, no approval, no owner-policy change. Both exact
+    paired Desired records must already exist in the source checkpoint.
+    """
+    from .protected_transition import staged_domain, _corrective_snapshot_copy
+    from .release_event_journal import ReleaseEventJournal
+    from .release_domain import key
+    from ..r7_registry_reader_mount import _check_owner_readonly_mount, _seal_bootstrap_material
+    from ..integrations.registry.read_contract import private_planner_key
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects, validate_record
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock, InterlockReservations
+    config,root,pins=_successor_inputs(expected_profile_sha256)
+    sc.need(config['sourceWrite'].get('latestPin') is True
+            and len({peer_key_digest,frame_key_digest,pins['peerKeyDigest'],pins['frameKeyDigest']})==4,
+            'SOURCE_ORDINARY_PREPARE_PROFILE_CHANGED')
+    _check_owner_readonly_mount(key_root)
+    _check_owner_readonly_mount(STATE_PATH.parent)
+    peer=private_planner_key(key_root/'semantic-peer.key',peer_key_digest)
+    frame=private_planner_key(key_root/'semantic-frame.key',frame_key_digest)
+    sc.hex_id(source_sha,40);normal=validate_record(normal)
+    def phase():
+        actual,projection=read_latest_interlock(instance_id=config['instanceId'],
+            scope_digest=sc.digest(config['scope']),generation=pins['generation'])
+        sc.need(actual==normal and actual['phase']=='NORMAL' and projection['registryDigest'] is None,
+                'SOURCE_ORDINARY_PREPARE_PHASE_CHANGED')
+    journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
+        expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'SOURCE_ORDINARY_PREPARE_BUSY')
+        phase()
+        with _corrective_snapshot_copy(journal,live_readers=True) as copy:
+            domain=staged_domain(copy,root,pins);view=domain.snapshot()
+            sc.need(not view['sourceTransitionPending'] and not domain._maintenance_snapshot(view)['holds']
+                    and view['sourceCursor']==source_sha,'SOURCE_ORDINARY_PREPARE_SOURCE_CHANGED')
+            for subject in paired_subjects(config['scope']['repository']).values():
+                desired=view['states'][key(subject)]['desired']
+                sc.need(desired is not None and desired['evidenceVerified'] is True
+                        and desired['source']['sourceSha']==source_sha,'SOURCE_ORDINARY_PAIR_DESIRED_CHANGED')
+            review_sha,evidence_sha=_retained_bootstrap_pins(view)
+            source_pins,limits=_retained_registry_material(root,pins,view,expected_profile_sha256,
+                                                           review_sha,evidence_sha)
+            projected={**config,'semantic':{**pins,'peerKeyDigest':peer_key_digest,'frameKeyDigest':frame_key_digest}}
+            hashes=_seal_bootstrap_material(root,target,limits,source_pins,
+                {'profile.json':sc.canonical(projected).encode(),'semantic-peer.key':peer,'semantic-frame.key':frame},
+                verify_only=verify_only,expected_target=expected_target)
+            checkpoint={k:view[k] for k in ('sourceCursor','sourceRevision','snapshotRevision','eventDigest','profileDigest')}
+        phase()
+    return {'result':'ORDINARY_REGISTRY_PREPARED_ONLY','profileDigest':hashes['profile.json'],
+            'checkpoint':checkpoint,'fileHashes':hashes,'deploymentAuthorized':False}
+
+
+
+
+def inspect_expanding_receiver_roots(config, *, validator=Path('/run/fortis-registry-source'),
+        socket=Path('/run/fortis-registry-read'),
+        evidence=Path('/run/fortis-registry-source-evidence')):
+    """Read-only check of every additional future receiver root.
+
+    No root provisioning, cleanup or authority. The validator is the actual
+    reviewed bare repository, not a fixture success or a tag.
+    """
+    from tempfile import TemporaryDirectory
+    from ..r7_registry_reader_mount import _check_owner_readonly_mount
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..integrations.registry_contracts.merge_evidence import mount_binding
+    from ..workflow.common import Git
+    uid,gid=os.geteuid(),os.getegid()
+    reader_uid,reader_gid=config['readerUid'],config['readerGid']
+    def inspect(root,owner,group,mode,entries):
+        _check_owner_readonly_mount(root)
+        _private_directory(root,owner,group,mode)
+        fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            row=os.fstat(fd)
+            sc.need(set(os.listdir(fd))==set(entries)
+                    and (row.st_dev,row.st_ino)==(root.stat().st_dev,root.stat().st_ino),
+                    'SOURCE_EXPANDING_RECEIVER_ROOT_CHANGED')
+            return {'device':row.st_dev,'inode':row.st_ino}
+        finally:os.close(fd)
+    roots={'validator':inspect(validator,uid,gid,0o700,('validator.git',)),
+           'socket':inspect(socket,uid,reader_gid,0o2710,()),
+           'evidence':inspect(evidence,reader_uid,gid,0o2750,())}
+    sc.need(mount_binding(evidence,uid=reader_uid,gid=gid,readonly=True)==roots['evidence'],
+            'SOURCE_EXPANDING_RECEIVER_ROOT_CHANGED')
+    repo=validator/'validator.git'
+    sc.need(repo.is_dir() and not repo.is_symlink() and repo.resolve()==repo,
+            'SOURCE_EXPANDING_VALIDATOR_CHANGED')
+    pin=config['sourceWrite']['validatorRevision']
+    with TemporaryDirectory(prefix='expanding-validator-') as tmp:
+        git=Git(Path(tmp)/'git',protocols='file')
+        sc.need(git.text(['--no-replace-objects','rev-parse','--is-bare-repository'],cwd=repo)=='true'
+                and git.text(['--no-replace-objects','rev-parse','--verify',pin+'^{commit}'],cwd=repo)==pin,
+                'SOURCE_EXPANDING_VALIDATOR_CHANGED')
+    return roots
+
+
+def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway,
+        evidence_root=Path('/run/fortis-registry-enrollment'), key_root=Path('/run/fortis-registry-next-keys')):
+    """Existing owner image's RO premerge review and live prefix readback."""
+    from .protected_transition import staged_domain,_corrective_snapshot_copy,preview_enrollment_review
+    from .local_candidate_read_service import _owner_runtime_bytes
+    from .release_event_journal import ReleaseEventJournal
+    from ..r7_registry_reader_mount import _check_owner_readonly_mount
+    from ..integrations.registry.read_contract import private_planner_key
+    from ..integrations.registry_contracts import semantic_contract as sc,maintenance_contract as mc
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock,InterlockReservations
+    from ..workflow.common import MAX_BUNDLE
+    sc.fields(spec,('schema','proposal','ci','body','actionRevision','headBundleDigest',
+                    'incumbentAdmission','enrollment','peerKeyDigest','frameKeyDigest'))
+    sc.need(spec['schema']=='fortis-first-enrollment-preview-v1','SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
+    sc.fields(gateway,('root','result','authorityWitness','companionDigest','enrollment',
+                       'predecessorAuthorityDigest','successorAuthorityDigest','deploymentAuthorized'))
+    config,root,pins=_successor_inputs(expected_profile_sha256)
+    target=config['sourceWrite']['target'];repo=config['scope']['repository'];internal=pins['internalActor']
+    sc.need(all(r['actor']!=internal and r['subject']['repository']==repo
+                and (r['service']!='registry' or r['target']==target)
+                for r in spec['enrollment']['semantic'])
+            and all(r['parent'][0]!=internal and r['parent'][3]==target
+                and r.get('repository',r.get('subject',{}).get('repository'))==repo
+                for r in spec['enrollment']['context']),
+            'SEMANTIC_ENROLLMENT_SCOPE_CHANGED')
+    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+            and len({spec['peerKeyDigest'],spec['frameKeyDigest'],pins['peerKeyDigest'],pins['frameKeyDigest']})==4
+            and gateway['result']=='EXPANDING_GATEWAY_REVIEW_ONLY'
+            and gateway['deploymentAuthorized'] is False
+            and {k:v for k,v in gateway['enrollment'].items() if k!='authorityDigest'}==spec['enrollment'],
+            'SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
+    _check_owner_readonly_mount(key_root)
+    private_planner_key(key_root/'semantic-peer.key',spec['peerKeyDigest'])
+    private_planner_key(key_root/'semantic-frame.key',spec['frameKeyDigest'])
+    _check_owner_readonly_mount(evidence_root)
+    raw=_owner_runtime_bytes(evidence_root/'enrollment-head.bundle',MAX_BUNDLE)
+    sc.need(hashlib.sha256(raw).hexdigest()==spec['headBundleDigest'],
+            'SOURCE_ENROLLMENT_EDGE_BUNDLE_CHANGED')
+    journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
+        expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+    def phase():
+        rec,projection=read_latest_interlock(instance_id=config['instanceId'],
+            scope_digest=sc.digest(config['scope']),generation=pins['generation'])
+        sc.need(rec==normal and normal['phase']=='NORMAL' and
+                projection==mc.latest_projection(normal,committed=True,registry_digest=None),
+                'SOURCE_EXPANDING_CHECK_PHASE_CHANGED')
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'SOURCE_EXPANDING_CHECK_BUSY')
+        phase()
+        with _corrective_snapshot_copy(journal,live_readers=True) as copy:
+            domain=staged_domain(copy,root,pins)
+            from .release_domain import key
+            # Reuse the receiver's exact subject checks
+            # before the owner can agree to the source edge.
+            states=domain.snapshot()['states']
+            enrollment=spec['enrollment']
+            sc.need(all('targetId' not in row['subject'] or key(row['subject']) in states
+                        for row in enrollment['semantic'] if row['service']=='registry')
+                    and all('subject' not in row or key(row['subject']) in states
+                            for row in enrollment['context']),
+                    'SEMANTIC_ENROLLMENT_DOMAIN_SCOPE_CHANGED')
+            result=preview_enrollment_review(config,domain,proposal=spec['proposal'],ci=spec['ci'],
+                body=spec['body'],head_bundle=raw,action_revision=spec['actionRevision'],
+                predecessor_authority=gateway['predecessorAuthorityDigest'],
+                successor_authority=gateway['successorAuthorityDigest'],
+                context_digest=spec['enrollment']['contextDigest'],semantic_digest=spec['enrollment']['semanticDigest'],
+                authority_witness_digest=sc.digest(gateway['authorityWitness']))
+        phase()
+    return {**result,'profile':config,'profileDigest':expected_profile_sha256}
+
+
+def inspect_expanding_registry(expected_profile_sha256, *, normal, review_digest,
+        evidence_digest, source_sha, gateway_receipt, evidence_root=Path('/run/fortis-registry-enrollment'),
+        key_root=Path('/run/fortis-registry-next-keys'), peer_key_digest, frame_key_digest):
+    """Read-only Check of the live incumbent prefix and actual reviewed edge."""
+    from .protected_transition import (staged_domain, _corrective_snapshot_copy,
+        reviewed_enrollment_edge, enrollment_checkpoint, _pinned_bootstrap_material)
+    from .release_event_journal import ReleaseEventJournal
+    from ..r7_registry_reader_mount import _check_owner_readonly_mount
+    from ..integrations.registry.read_contract import private_planner_key
+    from ..integrations.registry_contracts import semantic_contract as sc, maintenance_contract as mc
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock, InterlockReservations
+    config,root,pins=_successor_inputs(expected_profile_sha256)
+    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+            and len({peer_key_digest,frame_key_digest,pins['peerKeyDigest'],pins['frameKeyDigest']})==4,
+            'SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
+    _check_owner_readonly_mount(key_root)
+    private_planner_key(key_root/'semantic-peer.key',peer_key_digest)
+    private_planner_key(key_root/'semantic-frame.key',frame_key_digest)
+    normal=mc.validate_record(normal)
+    def phase():
+        rec,projection=read_latest_interlock(instance_id=config['instanceId'],
+            scope_digest=sc.digest(config['scope']),generation=pins['generation'])
+        sc.need(rec==normal and projection==mc.latest_projection(normal,committed=True,registry_digest=None)
+                and normal['phase']=='NORMAL','SOURCE_EXPANDING_CHECK_PHASE_CHANGED')
+    journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
+        expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'SOURCE_EXPANDING_CHECK_BUSY')
+        phase()
+        with _corrective_snapshot_copy(journal,live_readers=True) as copy:
+            domain=staged_domain(copy,root,pins)
+            request=reviewed_enrollment_edge(evidence_root,config,domain,
+                review_digest=review_digest,evidence_digest=evidence_digest)
+            cp=enrollment_checkpoint(domain,domain.snapshot())
+            review=_pinned_bootstrap_material(evidence_root,'enrollment-review.json',review_digest)
+            evidence=_pinned_bootstrap_material(evidence_root,'enrollment-evidence.json',evidence_digest)
+            sync_binding={**{k:review['proposal'][k] for k in ('number','baseSha','headSha')},
+                          'mergeSha':request['observation']['mergeSha'],'mergedAt':evidence['mergedAt']}
+            sc.need(request['observation']['mergeSha']==source_sha,'SOURCE_EXPANDING_CHECK_SOURCE_CHANGED')
+        phase()
+    return {'profile':config,'profileDigest':expected_profile_sha256,
+            'checkpoint':cp,'review':review,'syncBinding':sync_binding,'requestDigest':sc.digest(request),
+            'gatewayReceiptDigest':sc.digest(gateway_receipt),'deploymentAuthorized':False}
+
+
+def expanding_pair_material(expected_profile_sha256, *, authorization, normal, artifacts,
+        expected_target, verify_only, target=Path('/state-target'),
+        evidence_root=Path('/run/fortis-registry-enrollment')):
+    """Fixed-path controller entrypoint for the separate inactive Registry."""
+    from .protected_transition import prepare_expanding_pair
+    from .release_event_journal import ReleaseEventJournal
+    config,root,pins=_successor_inputs(expected_profile_sha256)
+    journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
+        expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+    return prepare_expanding_pair(journal,root,config,target=target/STATE_PATH.name,
+        evidence_root=evidence_root,authorization=authorization,normal=normal,artifacts=artifacts,
+        expected_target=expected_target,verify_only=verify_only)
+
+def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrollment,
+        peer_key_digest, frame_key_digest, expected_state, expected_target, verify_only,
+        state_target=Path('/state-target'), target=Path('/target'),
+        evidence_root=Path('/run/fortis-registry-enrollment'), key_root=Path('/run/fortis-registry-next-keys')):
+    """First expansion final seal, while the original NORMAL remains current.
+
+    State target is the separately stopped/accounted clone, mounted RO.
+    Revalidate both journals and the actual owner review before copying
+    the four additional evidence files through the existing seal helper.
+    """
+    from .protected_transition import (prepare_expanding_pair, staged_domain,
+        _corrective_snapshot_copy, verify_registry_enrollment_edge, enrollment_checkpoint)
+    from .release_event_journal import ReleaseEventJournal
+    from ..r7_registry_reader_mount import _check_owner_readonly_mount, _seal_bootstrap_material
+    from ..integrations.registry.read_contract import private_planner_key
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..integrations.registry_contracts import maintenance_contract as mc
+    from ..integrations.registry_contracts.semantic_wire import registry_enrollment
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock, InterlockReservations
+    from ..workflow.common import MAX_BUNDLE
+
+    config,root,pins=_successor_inputs(expected_profile_sha256)
+    auth=first['authorization'];normal=first['normal'];pair=first['pair']
+    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+            and len({peer_key_digest,frame_key_digest,pins['peerKeyDigest'],pins['frameKeyDigest']})==4,
+            'SOURCE_EXPANDING_MATERIAL_PROFILE_CHANGED')
+    journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
+        expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+    replay=prepare_expanding_pair(journal,root,config,target=state_target/STATE_PATH.name,
+        evidence_root=evidence_root,authorization={k:v for k,v in auth.items() if k!='edgeReceipt'},
+        normal=normal,artifacts=pair['artifacts'],expected_target=expected_state,verify_only=True)
+    sc.need(replay==first,'SOURCE_EXPANDING_MATERIAL_STATE_CHANGED')
+    sc.need(enrollment['edge']=={'reviewDigest':auth['reviewDigest'],'evidenceDigest':auth['evidenceDigest'],
+        'sourceReceipt':auth['edgeReceipt'],'predecessorAuthorityDigest':auth['predecessorAuthorityDigest']},
+        'SOURCE_EXPANDING_MATERIAL_EVIDENCE_CHANGED')
+    registry_enrollment(enrollment,authority=auth['successorAuthorityDigest'],
+        repository=config['scope']['repository'],target=config['sourceWrite']['target'],
+        internal_actor=pins['internalActor'])
+    _check_owner_readonly_mount(key_root)
+    peer=private_planner_key(key_root/'semantic-peer.key',peer_key_digest)
+    frame=private_planner_key(key_root/'semantic-frame.key',frame_key_digest)
+    def phase():
+        actual,projection=read_latest_interlock(instance_id=config['instanceId'],
+            scope_digest=sc.digest(config['scope']),generation=pins['generation'])
+        allowed=(actual==normal and projection==mc.latest_projection(normal,committed=True,registry_digest=None))
+        if verify_only and actual in first['phasePlan']['records'][:-1]:
+            allowed=projection==mc.latest_projection(actual,committed=True,
+                registry_digest=first['phasePlan']['registryDigest'])
+        sc.need(allowed,'SOURCE_EXPANDING_MATERIAL_PHASE_CHANGED')
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'SOURCE_EXPANDING_MATERIAL_BUSY')
+        phase()
+        with _corrective_snapshot_copy(journal) as copy:
+            domain=staged_domain(copy,root,pins);view=domain.snapshot()
+            sc.need(enrollment_checkpoint(domain,view)==auth['originalCheckpoint'],
+                    'SOURCE_EXPANDING_MATERIAL_STATE_CHANGED')
+            review_sha,evidence_sha=_retained_bootstrap_pins(view)
+            source_pins,limits=_retained_registry_material(root,pins,view,expected_profile_sha256,
+                                                           review_sha,evidence_sha)
+        clone=ReleaseEventJournal(state_target/STATE_PATH.name,instance_id=config['instanceId'],
+            scope=config['scope'],expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+        with _corrective_snapshot_copy(clone) as copy:
+            domain=staged_domain(copy,root,pins);view=domain.snapshot()
+            sc.need(domain.protected_pair_begin_readback(pair,actor='owner-release-controller')==first['begin'],
+                    'SOURCE_EXPANDING_MATERIAL_STATE_CHANGED')
+            additions=verify_registry_enrollment_edge(enrollment,view,root=evidence_root)
+        source_pins.update(additions)
+        limits.update({n:MAX_BUNDLE if n.endswith('.bundle') else 262144 for n in additions})
+        projected=mc.staged_registry_profile({**config,'semantic':{**pins,'enrollment':enrollment,
+            'peerKeyDigest':peer_key_digest,'frameKeyDigest':frame_key_digest},
+            'sourceWrite':{**config['sourceWrite'],'policyAuthorityDigest':auth['successorAuthorityDigest']}},
+            handoff=first['phasePlan']['handoff'],staged_record=first['phasePlan']['records'][-1])
+        hashes=_seal_bootstrap_material(root,target,limits,source_pins,
+            {'profile.json':sc.canonical(projected).encode(),'semantic-peer.key':peer,'semantic-frame.key':frame},
+            verify_only=verify_only,expected_target=expected_target,enrollment_evidence=evidence_root)
+        phase()
+    return {'result':'EXPANDING_REGISTRY_FINAL_MATERIAL_ONLY','profile':projected,
+            'profileDigest':hashes['profile.json'],'fileHashes':hashes,'deploymentAuthorized':False}
+
 def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, evidence_sha256,
                                      source_sha, checked, authorization, seed, begin, publication,
                                      verify_only, expected_target, target=Path('/target'),ordinary=None):
@@ -963,26 +1332,7 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
                     'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
         # Historical evidence is retained exactly, not re-issued for the
         # new ordinary source. Its hashes come from the original journal.
-        history=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-        sc.need(len(history)>=4 and (history[3][0]['kind']==sources.BOOTSTRAP_MIGRATION
-                or (len(history)>=5 and tuple(row[0]['kind'] for row in history[3:5])==sources.RECOVERY_KINDS)),
-                'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
-        migration=history[3][0]
-        version=migration['transition']['schemaVersion']
-        if version==5:
-            end=migration['transition']['terminalRevision']
-            kinds=sources.postmerge_kinds(end)
-            sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
-                    'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
-            migration=history[end-1][0]
-        elif version in (3,4):
-            kinds=sources.continuation_kinds(version)
-            end=3+len(kinds)
-            sc.need(len(history)>=end and tuple(row[0]['kind'] for row in history[3:end])==kinds,
-                    'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
-            migration=history[end-1][0]
-        review_sha256=migration['transition']['prepareDigest'] if version==5 else migration['transition']['reviewDigest']
-        evidence_sha256=migration['transition']['batchEvidenceDigest'] if version==5 else migration['evidenceDigest']
+        review_sha256,evidence_sha256=_retained_bootstrap_pins(view)
         sc.need(read_controller_begin(expected_digest=sc.digest(intent))['intent']==intent,
                 'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
     def phase():
@@ -996,27 +1346,8 @@ def seal_bootstrap_registry_material(expected_profile_sha256, *, review_sha256, 
                     'SOURCE_ORDINARY_FINAL_PROOF_CHANGED')
     phase()
     projected=staged_registry_profile(config,handoff=final['handoff'],staged_record=final['record'])
-    source_pins={'profile.json':expected_profile_sha256,
-        'legacy-release-profile.json':pins['legacyProfileDigest'],
-        'successor-release-profile.json':pins['successorProfileDigest'],
-        'semantic-peer.key':pins['peerKeyDigest'],'semantic-frame.key':pins['frameKeyDigest'],
-        'bootstrap-review.json':review_sha256,'bootstrap-evidence.json':evidence_sha256}
-    rows=sorted(view['sourceOperations'].values(),key=lambda row:row[1]['sourceRevision'])
-    for prefix,row in zip(('transition','delivery-repair','delivery-repair-2'),rows[:3]):
-        name=prefix+'-evidence.json'
-        evidence=_retained_source_evidence(root,name,row[0])
-        source_pins[name]=row[0]['evidenceDigest']
-        source_pins[prefix+'-main.bundle']=evidence['bundleSha256']
-    evidence=_pinned_bootstrap_material(root,'bootstrap-evidence.json',evidence_sha256)
-    from .protected_transition import read_bootstrap_review
-    retained_review=read_bootstrap_review(root,review_sha256)
-    sc.need(retained_review['evidenceDigest']==evidence_sha256 if retained_review['schemaVersion']==5
-            else evidence['reviewDigest']==review_sha256,'SOURCE_BOOTSTRAP_FINAL_PROOF_CHANGED')
-    if retained_review['schemaVersion'] in (2,3,4,5):
-        _match_bootstrap_history(rows,retained_review,evidence)
-    source_pins['bootstrap-main.bundle']=evidence['bundleSha256']
-    limits={n:MAX_BUNDLE if n.endswith('.bundle') else 32 if n.endswith('.key')
-            else 65536 if n=='profile.json' else 262144 for n in source_pins}
+    source_pins,limits=_retained_registry_material(root,pins,view,expected_profile_sha256,
+                                                    review_sha256,evidence_sha256)
     hashes=_seal_bootstrap_material(root,target,limits,source_pins,
         {'profile.json':sc.canonical(projected).encode()},verify_only=verify_only,expected_target=expected_target)
     phase()

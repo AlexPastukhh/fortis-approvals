@@ -1,0 +1,530 @@
+"""One isolated controller composition. Docker observations are fixture facts.
+
+The real PowerShell functions run in a child interpreter. Its Docker Python
+boundary is bridged to the actual adapter functions, not precomputed receipts.
+Historical #298 lineage/provider evidence is the existing synthetic fixture.
+"""
+import base64
+import copy
+from contextlib import ExitStack, closing, nullcontext, redirect_stdout
+from datetime import datetime, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+import uuid
+
+from fortis_approvals.core import Denied
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc, maintenance_contract as mc
+from fortis_approvals.registry import owner_functional_v1_bootstrap as boot, protected_transition as pt
+from fortis_approvals.registry.release_event_journal import ReleaseEventJournal
+from fortis_approvals.extensions import maintenance_interlock_reader as ir
+from fortis_approvals.extensions.composite_authority import ContextEnrollment, ReviewedEnrollmentAddition, project_enrollment_review_authority
+from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+from fortis_approvals.extensions.composite_successor import CompositeUnifiedCore, ReviewedHistory, ReviewedHistoryEvidence
+from fortis_approvals.extensions.composite_preservation import inspect_companion
+from fortis_approvals.extensions.transition_authority import authority_witness
+from fortis_approvals.extensions.successor_runtime import ProtectedRegistrySuccessor
+from fortis_approvals.deploy import github_pilot_helpers as h
+from fortis_approvals import r7_registry_reader_mount as mount
+from fortis_approvals.tests.test_composite_successor import snapshot
+from fortis_approvals.tests.test_orphaned_worker_claim_release import OrphanedClaimStateTests
+
+def uid():return str(uuid.uuid4())
+def sha(raw):return hashlib.sha256(raw).hexdigest()
+def put(path,value,mode=0o600):
+    raw=value if isinstance(value,bytes) else sc.canonical(value).encode()
+    path.write_bytes(raw);path.chmod(mode)
+    return sha(raw)
+def rootpin(path):return dict(device=path.stat().st_dev,inode=path.stat().st_ino)
+def read(path):return json.loads(path.read_text())
+
+def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
+             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator):
+    root=lin.root/'linked';root.mkdir(mode=0o700)
+    # The fixture profile binds both independently exercised components to
+    # one real journal and Core. No stored authority value is replaced.
+    old_g=root/'old-g';shutil.copytree(gateway_root,old_g)
+    old_r=Path(old_r);cfg=copy.deepcopy(cfg)
+    pins=cfg['semantic'];writer=cfg['sourceWrite']
+    for k in ('target','interlockDigest','validatorRevision','impactBinding','buildPins'):
+        writer[k]=old_composition[k]
+    writer['ownerActor']=old_composition['ownerPrincipal']
+    writer['ownerName']='owner'
+    writer['policyAuthorityDigest']=old_composition['successorDigest']
+    pins.setdefault('readGrants',[{'actor':'agent-1','operation':'get_component','subject':lin.subjects[0]}])
+    gp={**gateway_profile,'semanticProfileDigest':pins['successorProfileDigest'],
+        'semanticGeneration':pins['generation'],'semanticInternalActor':pins['internalActor'],
+        'socketPath':cfg['socketPath'],'plannerKeySha256':pins['peerKeyDigest'],
+        'semanticFrameKeySha256':pins['frameKeyDigest']}
+    for src,dst in [('semantic-peer.key','planner.key'),('semantic-frame.key','semantic-frame.key')]:
+        put(old_g/dst,(old_r/src).read_bytes())
+    old_g_pin=put(old_g/'profile.json',gp)
+    old_r_pin=put(old_r/'profile.json',cfg)
+    old=ProtectedRegistrySuccessor(old_composition,source_digest=gp['gatewaySourceDigest'])
+    old_sem=old.semantic.metadata()['grants'];ctx=old.context.metadata()['grants']
+    row=next(r for r in old_sem if r['service']=='registry' and r['operation']=='get_component')
+    addition=next({**row,'subject':s} for s in lin.subjects if {**row,'subject':s} not in old_sem)
+    sem=old_sem+[addition]
+    def pin(rows):return sc.digest({'schemaVersion':1,'sourceDigest':new_source,'grants':sorted(rows,key=sc.canonical)})
+    next_c=ContextEnrollment.from_reviewed_rows(ctx,source_digest=new_source,expected_digest=pin(ctx))
+    next_s=SemanticEnrollment(sem,source_digest=new_source,expected_digest=pin(sem))
+    admission={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL'] for k,v in sorted(core.authority.baseline.items(),key=lambda row:repr(row[0]))],
+        'choices':[[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())],
+        'scope':core.authority.scope_binding}
+    successor=project_enrollment_review_authority(admission,expected_predecessor_digest=core.authority.sha,
+        previous_context=old.context,previous_semantic=old.semantic,enrollment=next_c,semantic=next_s)
+    witness=snapshot(core,lambda db:authority_witness(core,db))
+    companion=sc.digest(snapshot(core,inspect_companion))
+    history=snapshot(core,lambda db:ReviewedHistory(core,db,expected_witness_digest=sc.digest(witness)))
+    v=OrphanedClaimStateTests();v.setUp();test.addCleanup(v.doCleanups)
+    gs,gt=v.source,v.target
+    with sqlite3.connect(gs/'private/native-git/workflow.sqlite') as db:db.execute('DELETE FROM jobs')
+    ident=dict(uid=os.geteuid(),gid=os.getegid())
+    original=lin.store
+    checkpoint=pt.enrollment_checkpoint(lin.domain,baseline)
+    # Synthetic provider observations: same reviewed historical fixture as
+    # test_enrollment_edge_on_completed_298_format_clone, no fake live facts.
+    p,o=req['proposal'],req['observation']
+    from test_native_workflow import git
+    fx=lin._linked_sync_git
+    test.assertEqual(p['baseSha'],fx.base)
+    local_seed=fx.root/'seed'
+    git(local_seed,'checkout','-b','task/registry-ordinary-release-ready-20261130')
+    (local_seed/'enrollment.txt').write_text('isolated enrollment edge\n')
+    git(local_seed,'add','enrollment.txt')
+    git(local_seed,'commit','-m','fixture enrollment')
+    head=git(local_seed,'rev-parse','HEAD')
+    tree=git(local_seed,'rev-parse',head+'^{tree}')
+    git(local_seed,'checkout','main')
+    git(local_seed,'merge','--no-ff','-m','fixture owner merge',head)
+    merge=git(local_seed,'rev-parse','HEAD')
+    p.update(headSha=head,treeSha=tree)
+    o.update(headSha=head,treeSha=tree,mergeSha=merge,mainSha=merge,parents=[fx.base,head])
+    git(local_seed,'update-ref','refs/heads/transfer',merge)
+    bundle=root/'native-sync.bundle'
+    git(local_seed,'bundle','create',str(bundle),'refs/heads/transfer')
+    body='linked isolated enrollment edge';p['bodyDigest']=o['bodyDigest']=sha(body.encode())
+    runs=[];checks=[]
+    for i,(path,jobs) in enumerate((('source-ci.yml',('offline-tests','audit-projections')),('release-impact.yml',('release-impact',))),1):
+        job_rows=[]
+        for j,name in enumerate(jobs,1):
+            n=i*10+j;job_rows.append(dict(name=name,id=n,status='completed',conclusion='success'))
+            checks.append(dict(name=name,checkRunId=n,runId=i,attempt=1,workflowId=i,headSha=p['headSha'],conclusion='success',appId=15368,appSlug='github-actions'))
+        runs.append(dict(workflowPath='.github/workflows/'+path,workflowSha256='a'*64,jobs=job_rows,runId=i,attempt=1,workflowId=i))
+    impact={'fixture':'provider Git boundary'}
+    ci={'schemaVersion':1,**{k:p[k] for k in ('repository','number','baseSha','headSha')},'policyDigest':'1'*64,
+        'rulesDigest':'2'*64,'runs':runs,'checks':checks,'validatorRevision':writer['validatorRevision'],
+        'validatedImpactDigest':sc.digest(impact),'compositionDigest':'4'*64}
+    p['ciDigest']=o['ciDigest']=sc.digest(ci)
+    review=dict(schemaVersion=1,checkpoint=checkpoint,proposal=p,task='registry-ordinary-release-ready-20261130',
+        actionRevision='5'*40,predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor),
+        contextDigest=pin(ctx),semanticDigest=pin(sem),authorityWitnessDigest=sc.digest(witness))
+    evroot=root/'evidence';evroot.mkdir(mode=0o700)
+    review['ownerReviewProofDigest']=put(evroot/'enrollment-owner-review.json',dict(schema='fortis-registry-enrollment-edge-v1',
+        decision='APPROVE_EXACT_ENROLLMENT_EDGE',reviewContentDigest=sc.digest(review),reviewedAt=2000))
+    revpin=put(evroot/'enrollment-review.json',review)
+    pr={'number':p['number'],'state':'closed','merged':True,'draft':False,'merge_commit_sha':o['mergeSha'],
+        'head':{'sha':p['headSha'],'ref':'task/'+review['task'],'repo':{'full_name':p['repository']}},
+        'base':{'sha':p['baseSha'],'ref':'main','repo':{'full_name':p['repository']}},
+        'merged_by':{'login':p['repository'].split('/')[0]},'body':body,
+        'merged_at':datetime.fromtimestamp(2001,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+    evpin=put(evroot/'enrollment-evidence.json',dict(schemaVersion=1,reviewDigest=revpin,observation=o,ci=ci,body=body,
+        bundleSha256=put(evroot/'enrollment-main.bundle',bundle.read_bytes()),ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=2001))
+    # Real Core -> WorkspaceAdapter -> Store claim -> Worker Git bundle/ff
+    # -> DONE -> confirmed Core result. Only provider and transport are fixtures.
+    from fortis_approvals.workflow.adapters import WorkspaceAdapter
+    from fortis_approvals.workflow.store import Store
+    from fortis_approvals.workflow.worker import Worker
+    from fortis_approvals.extensions.maintenance_gate import MaintenanceGate
+    from fortis_approvals.extensions.bootstrap_delivery_history import ACTOR, REPO, verify_enrollment_delivery
+    owner=p['repository'].split('/')[0]
+    git(fx.primary,'remote','set-url','origin','https://github.com/'+p['repository']+'.git')
+    class BundleEndpoint:
+        def post(self,path,params):
+            test.assertEqual(path,'/v1/git/fetch')
+            test.assertEqual(params,dict(repository=REPO,ref='main',expectedSha=merge))
+            raw=bundle.read_bytes()
+            return dict(repository=REPO,ref='main',sha=merge,bundleSha256=sha(raw),bundle=base64.b64encode(raw).decode())
+    worker=Worker(owner=owner,repositories={REPO:fx.primary},worktrees={REPO:fx.worktrees},gateway=BundleEndpoint())
+    store=Store(gs/'private/native-git')
+    native=core.adapters['github']
+    adapter=WorkspaceAdapter(core=core,github=native,store=store,actor=ACTOR)
+    enqueue=store.enqueue
+    def execute_job(actor,payload):
+        enqueue(actor,payload)
+        ident=payload['requestId']
+        job=store.claim(actor,ident)
+        test.assertEqual(job['state'],'CLAIMED')
+        result,error=worker.execute(job)
+        test.assertIsNone(error)
+        store.finish(actor,ident,job['claim'],result,error)
+    def get_pr(method,path,**kw):
+        test.assertEqual(method,'GET')
+        test.assertTrue(path.endswith('/pulls/'+str(p['number'])),path)
+        return {**pr,'title':'isolated enrollment','html_url':'https://github.com/'+p['repository']+'/pull/'+str(p['number'])}
+    binding=dict(number=p['number'],baseSha=fx.base,headSha=head,mergeSha=merge,mergedAt=2001)
+    payload=dict(requestId=uid(),service='workspace',operation='update_main_from_pr',target=REPO,
+        params=dict(number=p['number'],expectedHeadSha=fx.base,expectedPrHeadSha=head,expectedMergeSha=merge),
+        expectedVersion=0,reason='Isolated reviewed source sync')
+    gate=MaintenanceGate(instance_id=normal['registryInstanceId'],scope_digest=normal['scopeDigest'],
+        generation=normal['generation'],read_interlock=lambda:(normal,sc.digest(normal)),
+        read_holds=lin.domain.maintenance_snapshot)
+    with patch.dict(core.adapters,{'workspace':adapter}),patch.object(core,'_maintenance',gate), \
+         patch.object(native,'_api',side_effect=get_pr),patch.object(native,'_ref',return_value={'object':{'sha':merge}}), \
+         patch.object(store,'enqueue',side_effect=execute_job):
+        test.assertEqual(core._policy(ACTOR,payload),'ALLOW')
+        result=core.submit(ACTOR,payload)
+    test.assertEqual(result['state'],'EXECUTED',result)
+    test.assertEqual(result['result']['data']['headSha'],merge)
+    test.assertEqual(git(fx.primary,'rev-parse','HEAD'),merge)
+    with closing(sqlite3.connect(core.path)) as src,closing(sqlite3.connect(gs/'private/approvals.sqlite')) as dst:src.backup(dst)
+    def derive(private,expected=None):
+        with closing(sqlite3.connect((private/'approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+            db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            return verify_enrollment_delivery(db,reviewed=witness,binding=binding,expected=expected)
+    sync=derive(gs/'private')
+    test.assertNotEqual(sc.digest(sync['witness']),sc.digest(witness))
+    test.assertEqual(sync['witness'],snapshot(core,lambda db:authority_witness(core,db)))
+    for kind,table,sql in (
+        ('prefix','approvals.sqlite',"UPDATE events SET at=at+1 WHERE seq=(SELECT MIN(seq) FROM events)"),
+        ('policy','approvals.sqlite',"UPDATE owner_local_policy_v2_meta SET revision=revision+1"),
+        ('suffix','approvals.sqlite',"INSERT INTO events(request_id,at,state,detail) SELECT request_id,at,state,detail FROM events ORDER BY seq DESC LIMIT 1"),
+        ('receipt','native-git/workflow.sqlite',"UPDATE jobs SET result='{}'")):
+        drift=root/('drift-'+kind);shutil.copytree(gs/'private',drift)
+        with sqlite3.connect(drift/table) as db:db.execute(sql)
+        with test.assertRaises(Denied,msg=kind):derive(drift,sync)
+    print('LINKED_NATIVE_SYNC_AND_DRIFT_DENIAL_PASS',flush=True)
+    receipt=h.inspect_state(gs,github=True,native=True,**ident)
+    en=dict(sourceDigest=new_source,semantic=sem,semanticDigest=pin(sem),context=ctx,contextDigest=pin(ctx),authorityDigest=sc.digest(successor))
+    keys=root/'keys';keys.mkdir(mode=0o700)
+    for n,data in [('semantic-peer.key',b'j'*32),('planner.key',b'j'*32),('semantic-frame.key',b'k'*32)]:put(keys/n,data)
+    spec=dict(schema='fortis-first-enrollment-input-v2',reviewDigest=revpin,evidenceDigest=evpin,authorityWitness=witness,
+        companionDigest=companion,peerKeyDigest=sha(b'j'*32),frameKeyDigest=sha(b'k'*32),enrollment=en)
+    roots={k:root/k for k in ('state','registry','gateway','backup','validator','socket','delivery')}
+    for path in roots.values():path.mkdir(mode=0o700)
+    # Validator proof is real Git elsewhere; here bind exact fixture mount.
+    shutil.copytree(validator,roots['validator']/'validator.git')
+    roots['socket'].chmod(0o2710);roots['delivery'].chmod(0o2750)
+    root_pins={k:rootpin(v) for k,v in roots.items() if k!='delivery'};root_pins['evidence']=rootpin(roots['delivery'])
+    old_delivery=root/'old-delivery';old_delivery.mkdir(mode=0o2750)
+    inter=root/'interlock';latest=root/'latest'
+    for path in (inter,latest):path.mkdir(mode=0o755)
+    put(inter/'record.json',normal,0o444);put(latest/'record.json',mc.latest_projection(normal,committed=True,registry_digest=None),0o444)
+    old_nonce=gp['releaseNonce'];new_nonce=uid();old_id=old_nonce.replace('-','');new_id=new_nonce.replace('-','')
+    old_run='1'*32;new_run='2'*32;old_volume='fortis-github-pilot-state-'+old_run;new_volume='fortis-github-pilot-state-'+new_run
+    old_image='sha256:'+'1'*64;gimage='sha256:'+'a'*64;rimage='sha256:'+'b'*64
+    artifacts=dict(gateway=gimage[7:],registry=rimage[7:])
+    runtime=dict(runId=old_run,pilotId='1'*64,pilotName='old-gateway',stateVolume=old_volume,image=old_image,
+        registryReleaseNonce=old_nonce,registryProfileDigest=old_g_pin,registryReaderVolume='fortis-r7-registry-reader-'+old_id,
+        maintenanceGeneration=normal['generation'],registryDelivery=dict(latestPin=True,profileDigest=old_g_pin,
+            companionDigest=old_composition['companionDigest'],generation=normal['generation'],
+            sourceDelivery={**rootpin(old_delivery),'policyAuthorityDigest':core.authority.sha},
+            registryCheckpoint={'profileDigest':pins['successorProfileDigest']}))
+    source_record=root/'source.json';source_hash=put(source_record,dict(runtime=runtime,schema='fortis-extension-release-v1',phase='Complete',activated=True,probesPassed=True,bootstrapMaterials=dict(registryProfileDigest=old_r_pin),
+        bootstrapReceiver=dict(id='2'*64,profileDigest=old_r_pin,image='sha256:'+'2'*64,generation=normal['generation'])))
+    source=dict(path=str(source_record),hash=source_hash,runtime=runtime)
+    primary=root/'primary.json';put(primary,dict(sourceRecord=str(source_record),sourceHash=source_hash,runtime=runtime))
+    source_pointer=root/'current.json';put(source_pointer,dict(record=str(source_record)))
+    spec_path=root/'enrollment-input.json';input_hash=put(spec_path,spec)
+    spec={**spec,'deliverySync':sync}
+    auth=dict(schemaVersion=2,deliveryWitnessDigest=sc.digest(sync['witness']),attemptId=uid(),sourceRecordDigest=source_hash,targetNonce=new_nonce,targetGeneration='9'*64,
+        recordedAt=2002,normalDigest=sc.digest(normal),originalCheckpoint=checkpoint,gatewayReceiptDigest=sc.digest(receipt),
+        reviewDigest=revpin,evidenceDigest=evpin,authorityWitnessDigest=sc.digest(witness),
+        predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor))
+    def phase(**kw):
+        a=mc.validate_record(read(inter/'record.json'));b=read(latest/'record.json')
+        assert a['registryInstanceId']==kw['instance_id'] and a['scopeDigest']==kw['scope_digest'] and a['generation']==kw['generation']
+        assert b==mc.latest_projection(a,committed=True,registry_digest=b['registryDigest'])
+        return a,b
+    seed.side_effect=phase
+    def config(profile):
+        assert profile==old_r_pin
+        return cfg,old_r,pins
+    with ExitStack() as st:
+        from fortis_approvals.integrations.registry_contracts import transition_contract as tr
+        from fortis_approvals.r7_unified_server import _installed_policy_source_digest
+        import fortis_approvals.r7_unified_server as server
+        st.enter_context(patch.object(tr,'ENROLLMENT_BASE',baseline['sourceCursor']))
+        st.enter_context(patch.object(pt,'_verify_git',return_value=impact))
+        st.enter_context(patch.object(pt,'_retained_source_evidence',side_effect=retained))
+        st.enter_context(patch.object(boot,'_successor_inputs',side_effect=config))
+        st.enter_context(patch.object(boot,'STATE_PATH',original.path))
+        st.enter_context(patch.object(mount,'_check_owner_readonly_mount'))
+        st.enter_context(patch.object(pt,'_check_owner_readonly_mount'))
+        st.enter_context(patch.object(mount,'_exact_mountinfo',return_value=True))
+        st.enter_context(patch.object(mount,'GatewayRegistryUnixCandidateRead',side_effect=lambda **_:copy.copy(old_peer)))
+        st.enter_context(patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)))
+        st.enter_context(patch.object(server,'_installed_policy_source_digest',return_value=new_source))
+        request=pt.reviewed_enrollment_edge(evroot,cfg,lin.domain,review_digest=revpin,evidence_digest=evpin)
+        x=dict(schema='fortis-first-enrollment-check-v1',inputPath=str(spec_path),inputHash=input_hash.upper(),spec=spec,normal=normal,authorization=auth,
+            artifacts=artifacts,roots=root_pins,registryProfile=cfg,registryProfileDigest=old_r_pin,review=review,
+            requestDigest=sc.digest(request))
+        binding=dict(expandingCheck=x,sourceRecord=str(source_record),sourceHash=source_hash,sourceSha=o['mergeSha'],
+            confirmWorkerQuiescent=True,allowUncertainGrowth=False,acceptUnverifiedRestore=False,preserveApprovedRequest=False,
+            registryReleaseNonce=new_nonce,image=gimage,registryProfileDigest=old_g_pin)
+        check_path=root/'check.json'
+        check_hash=put(check_path,dict(schema='fortis-extension-image-check-v1',phase='Ready',binding=binding,sourceReceipt=receipt))
+        attempt_path=root/'attempt.json'
+        nr=dict(runId=new_run,pilotName='new-gateway',pilotId=None,image=gimage,stateVolume=new_volume,
+            registryReleaseNonce=new_nonce,registryProfileDigest=old_g_pin)
+        put(attempt_path,dict(schema='fortis-extension-release-v1',phase='Prepared',activated=False,probesPassed=False,
+            expandingHandover=True,source=source,runtime=nr,sourceReceipt=receipt,configurationDigest='4'*64,
+            bootstrapCheckRecord=str(check_path),bootstrapCheckHash=check_hash,
+            bootstrapOwnerGo=dict(schemaVersion=1,checkDigest=check_hash,sourceRecordDigest=source_hash,
+                attemptId=auth['attemptId'],targetGeneration=auth['targetGeneration'])))
+        pointer=root/'pointer.json';put(pointer,dict(schema=1,record=str(attempt_path)))
+        anchor=root/'maintenance-publication-v3.json'
+        put(anchor,dict(schema='fortis-successor-maintenance-publication-v2',state='Committed',sourceRecordHash=source_hash,
+            record=normal,digest=sc.digest(normal),registryDigest=None,previous=previous,previousRegistryDigest=prior_pin))
+        volumes={old_volume:gs,new_volume:gt,'fortis-r7-registry-reader-'+old_id:old_g,
+            'fortis-r7-registry-reader-'+new_id:roots['gateway'],'fortis-registry-state-e13b-'+old_id:original.path.parent,
+            'fortis-registry-config-e13b-'+old_id:old_r,'fortis-registry-state-e13b-'+new_id:roots['state'],
+            'fortis-registry-config-e13b-'+new_id:roots['registry'],'fortis-registry-enrollment-'+new_id:evroot,
+            'fortis-registry-next-keys-'+new_id:keys,'fortis-r7-registry-next-keys-'+new_id:keys,
+            'fortis-registry-bootstrap-backup-'+new_id:roots['backup'],'fortis-registry-source-'+new_id:roots['validator'],
+            'fortis-registry-read-'+new_id:roots['socket'],'fortis-registry-source-evidence-'+new_id:roots['delivery'],
+            'fortis-registry-read-'+old_id:roots['socket'],'fortis-registry-source-evidence-'+old_id:old_delivery,
+            'fortis-r7-maintenance-interlock-v3':inter,'fortis-r7-maintenance-anchor-v3':latest}
+        lost=set()
+        def publisher(value):
+            real=os.fstat
+            def owner(fd):
+                v=real(fd)
+                return SimpleNamespace(st_uid=0,st_mode=stat.S_IFDIR|0o555 if stat.S_ISDIR(v.st_mode) else v.st_mode,
+                    st_nlink=v.st_nlink,st_size=v.st_size,st_dev=v.st_dev,st_ino=v.st_ino)
+            with patch.object(os,'geteuid',return_value=0),patch.object(os,'fstat',side_effect=owner):
+                result=h.successor_interlock_publish(value,root=inter,latest_root=latest)
+            if value.get('cancellation') and value['mode'] in ('publish','commit') and value['mode'] not in lost:
+                lost.add(value['mode']);raise OSError('LINKED_LOST_'+value['mode'].upper())
+            return result
+        def rpc(msg):
+            kind=msg['kind']
+            if kind=='delivery':
+                from fortis_approvals.registry import protected_source_write as psw, semantic_unix_service as sus
+                from fortis_approvals.registry import local_candidate_read_service as entry
+                from fortis_approvals.extensions import successor_runtime as sr
+                from fortis_approvals.extensions.semantic_gateway import GatewayRegistrySemanticTransport
+                from fortis_approvals.integrations.registry_contracts import merge_evidence as me
+                from fortis_approvals.registry import release_event_journal as rej
+                is_new=msg['nonce']==new_nonce
+                assert msg['image']==(gimage if is_new else old_image) and msg['latest']
+                regroot=roots['registry'] if is_new else old_r
+                gwroot=roots['gateway'] if is_new else old_g
+                stored=read(regroot/'profile.json')
+                path=roots['state']/original.path.name if is_new else original.path
+                # Both containers see the same configured state path. Map
+                # that physical path to the correct isolated volume, without
+                # editing the sealed profile or its checked digest.
+                def journal(config_path,*args,**kw):
+                    assert str(config_path)==stored['registryStatePath']
+                    return ReleaseEventJournal(path,*args,**kw)
+                captured=[]
+                with ExitStack() as live:
+                    live.enter_context(patch.object(rej,'ReleaseEventJournal',side_effect=journal))
+                    live.enter_context(patch.object(psw,'SOURCE_MOUNT',roots['validator']))
+                    live.enter_context(patch.object(psw,'_check_owner_readonly_mount'))
+                    live.enter_context(patch.object(psw,'read_latest_interlock',side_effect=phase))
+                    live.enter_context(patch.object(sr,'read_latest_interlock',side_effect=phase))
+                    live.enter_context(patch.object(me,'MOUNT',roots['delivery'] if is_new else old_delivery))
+                    live.enter_context(patch.object(me,'check_directory'))
+                    live.enter_context(patch.object(sus,'_private_socket_dir'))
+                    live.enter_context(patch.object(entry,'_readonly_owner_runtime',return_value=regroot))
+                    live.enter_context(patch.object(entry.os,'statvfs',return_value=SimpleNamespace(f_flag=0)))
+                    live.enter_context(patch.object(sus.PrivateSemanticUnixService,'serve',lambda service:captured.append(service)))
+                    live.enter_context(patch.object(ir.InterlockReservations,'reserve',return_value=nullcontext(True)))
+                    print('LINKED_RECEIVER_SCOPE',[(r['subject']) for r in sem],lin.subjects,flush=True)
+                    entry.main(['--owner-config',str(regroot/'profile.json'),'--expected-profile-sha256',sc.digest(stored)])
+                    service=captured[0]
+                    pg=read(gwroot/'profile.json')
+                    def exchange(transport,frame,**kw):
+                        return sc.canonical(service.frames.dispatch(frame)).encode()+b'\n'
+                    live.enter_context(patch.object(GatewayRegistrySemanticTransport,'_exchange',exchange))
+                    live.enter_context(patch.object(mount,'_check_live_peer'))
+                    result=mount.reviewed_successor_delivery(expected_release_nonce=pg['releaseNonce'],
+                        expected_source_digest=pg['gatewaySourceDigest'],expected_interlock_digest=msg['digest'],
+                        incumbent_core=gs/'private/approvals.sqlite' if is_new else None,root=gwroot)
+                    if not is_new:
+                        old_code="""
+import json,sys
+from unittest.mock import patch
+from contextlib import nullcontext
+sys.path.insert(0,sys.argv[1])
+from fortis_approvals.integrations.registry_contracts.maintenance_contract import latest_startup
+from fortis_approvals.extensions.maintenance_gate import MaintenanceGate
+from fortis_approvals.extensions.maintenance_interlock_reader import InterlockReservations
+record,projection,holds=json.load(sys.stdin)
+latest_startup(record,projection,holds)
+gate=MaintenanceGate(instance_id=record['registryInstanceId'],scope_digest=record['scopeDigest'],
+ generation=record['generation'],read_interlock=lambda:(record,projection['interlockDigest']),
+ read_holds=lambda:holds,shared_reservations=InterlockReservations(),read_latest=lambda:(record,projection))
+with patch.object(InterlockReservations,'reserve',return_value=nullcontext(True)):
+ assert gate.verify_startup(release_active=True)==(record,holds,projection)
+print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
+"""
+                        old_checkout='/workspace/repo/Repos/fortis-approvals'
+                        assert subprocess.check_output(['git','-C',old_checkout,'rev-parse','HEAD'],text=True).strip()=='a15358777a5a240ebe570baab43e26e31d6f3a46'
+                        old_run=subprocess.run([sys.executable,'-I','-c',old_code,old_checkout],
+                            input=sc.canonical([read(inter/'record.json'),read(latest/'record.json'),service.frames.service.domain.maintenance_snapshot()]),text=True,capture_output=True)
+                        test.assertEqual(old_run.returncode,0,old_run.stderr)
+                        print(old_run.stdout.strip(),flush=True)
+                    return json.loads(sc.canonical(result))
+            if kind=='stage_core':
+                h.clone_state(gs,gt,github=True,native=True,**ident)
+                adapter=copy.copy(core.adapters['registry'])
+                candidate=CompositeUnifiedCore(gt/'private/approvals.sqlite',adapters={**core.adapters,'registry':adapter},
+                    policies=dict(core.policies),authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core.policy_version)
+                adapter.core=candidate;candidate.bind_maintenance(core._gate())
+                exp=ReviewedEnrollmentAddition(previous_context=old.context,previous_semantic=old.semantic,review=review,expected_digest=revpin)
+                sealed=read(roots['gateway']/'policy-history.json')
+                evidence=ReviewedHistoryEvidence(sealed,expected_digest=sc.digest(sealed))
+                actual_history=snapshot(candidate,lambda db:evidence.restore(candidate,db,current=core.authority,
+                    previous_scope=None,predecessor=None,prior_history=history))
+                candidate.install_reviewed(history=actual_history,enrollment=next_c,semantic_enrollment=next_s,
+                    choices=dict(core.authority.choices),scope_binding=successor['scope'],expected_predecessor_digest=core.authority.sha,
+                    expected_successor_digest=sc.digest(successor),expected_companion_digest=companion,transition=True,expansion=exp)
+                staged=snapshot(candidate,lambda db:evidence.verify_successor_storage(db,sc.digest(successor),release_active=False))
+                # Real second startup of the already-staged epoch, not another install.
+                adapter2=copy.copy(core.adapters['registry'])
+                reopened=CompositeUnifiedCore(gt/'private/approvals.sqlite',
+                    adapters={**core.adapters,'registry':adapter2},policies=dict(core.policies),
+                    authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core.policy_version)
+                adapter2.core=reopened;reopened.bind_maintenance(core._gate())
+                restored=snapshot(reopened,lambda db:evidence.restore(reopened,db,current=core.authority,
+                    previous_scope=None,predecessor=None,prior_history=history))
+                reopened.install_reviewed(history=restored,enrollment=next_c,semantic_enrollment=next_s,
+                    choices=dict(core.authority.choices),scope_binding=successor['scope'],
+                    expected_predecessor_digest=core.authority.sha,expected_successor_digest=sc.digest(successor),
+                    expected_companion_digest=companion,transition=True,expansion=exp)
+                test.assertEqual(snapshot(reopened,lambda db:evidence.verify_successor_storage(
+                    db,sc.digest(successor),release_active=False)),staged)
+                print('LINKED_STAGED_EPOCH_REOPEN_PASS',flush=True)
+                return h.inspect_state(gt,github=True,native=True,**ident)
+            if kind=='effect':
+                dbpath=gt/'private/github-receipts.sqlite'
+                saved=root/'fixture-before-effect.sqlite'
+                if msg['add']:
+                    shutil.copyfile(dbpath,saved)
+                    with sqlite3.connect(dbpath) as db:db.execute("INSERT INTO receipts VALUES ('extra','unexpected')")
+                else:
+                    # Restore the disposable fixture byte-for-byte, not just
+                    # logical rows (SQLite page headers also enter the receipt).
+                    shutil.copyfile(saved,dbpath)
+                return True
+            if kind=='retry_roots':
+                nonce=uid();suffix=nonce.replace('-','')
+                rr=root/'retry';rr.mkdir(mode=0o700)
+                new={k:rr/k for k in ('state','registry','gateway','backup','validator','socket','delivery')}
+                for d in new.values():d.mkdir(mode=0o700)
+                shutil.copytree(validator,new['validator']/'validator.git')
+                new['socket'].chmod(0o2710);new['delivery'].chmod(0o2750)
+                volumes.update({'fortis-r7-registry-reader-'+suffix:new['gateway'],
+                    'fortis-registry-state-e13b-'+suffix:new['state'],'fortis-registry-config-e13b-'+suffix:new['registry'],
+                    'fortis-registry-enrollment-'+suffix:evroot,'fortis-registry-next-keys-'+suffix:keys,
+                    'fortis-r7-registry-next-keys-'+suffix:keys,'fortis-registry-bootstrap-backup-'+suffix:new['backup'],
+                    'fortis-registry-source-'+suffix:new['validator'],'fortis-registry-read-'+suffix:new['socket'],
+                    'fortis-registry-source-evidence-'+suffix:new['delivery']})
+                return dict(nonce=nonce,volumes=list(volumes),check=str(rr/'check.json'),attempt=str(rr/'attempt.json'),
+                    sourceSha=o['mergeSha'],spec=str(spec_path),sourceDigest=new_source,registryProfile=old_r_pin)
+            if kind=='receipt':
+                assert msg['volume']==old_volume
+                return h.inspect_state(gs,github=True,native=True,**ident)
+            if kind=='verify_retry':
+                old_attempt=read(attempt_path)
+                second=read(Path(msg['attempt']))
+                assert old_attempt['phase']=='Returned'
+                before=old_attempt['bootstrapBegin']['first']['authorization'];after=second['bootstrapBegin']['first']['authorization']
+                test.assertEqual(after['edgeReceipt'],before['edgeReceipt'])
+                test.assertNotEqual(after['attemptId'],before['attemptId'])
+                test.assertNotEqual(after['targetGeneration'],before['targetGeneration'])
+                test.assertNotEqual(after['targetNonce'],before['targetNonce'])
+                test.assertEqual(after['originalCheckpoint'],before['originalCheckpoint'])
+                test.assertEqual(after['normalDigest'],old_attempt['expandingReturn']['digest'])
+                return True
+            args=msg['args'];value=json.loads(msg['input']);image=next(a for a in args if a.startswith('sha256:'))
+            code=base64.b64decode(args[-1].split("b64decode('")[1].split("'")[0]).decode()
+            mounts={};writable=set()
+            for i,a in enumerate(args):
+                if a=='--mount':
+                    fields=args[i+1].split(',');name=fields[1][7:];dest=fields[2][7:];mounts[dest]=volumes[name]
+                    if 'readonly' not in fields:writable.add(volumes[name])
+            if 'reviewed_successor_delivery' in code:
+                is_new=value['nonce']==new_nonce
+                assert image==(gimage if is_new else old_image)
+                assert mounts['/run/r7-registry-reader']==(roots['gateway'] if is_new else old_g)
+                assert mounts['/run/fortis-registry-source-evidence']==(roots['delivery'] if is_new else old_delivery)
+                assert mounts['/run/fortis-registry-read']==roots['socket']
+                assert mounts['/run/r7-maintenance']==inter and mounts['/run/r7-maintenance-anchor']==latest
+                assert not writable and not value['runningSource']
+                assert value['inspectIncumbent']==is_new
+                if is_new:assert mounts['/source']==gs
+                return rpc(dict(kind='delivery',nonce=value['nonce'],image=image,digest=value['interlockDigest'],latest=True))
+            if 'state_helpers.py' in code:
+                assert image==gimage
+                action=value['action']
+                if action=='successor_interlock_publish':return publisher(value)
+                if action=='expanding_cancel_plan':
+                    rec=mc.expanding_cancel_record(value['previous'],value['proof']);return dict(record=rec,digest=sc.digest(rec))
+                if action=='expanding_sync_readback':
+                    return h.expanding_sync_readback(value,source=mounts['/source'],**ident)
+                if action=='expanding_gateway_return':
+                    return h.expanding_gateway_return(value,source=mounts['/source'],target=mounts.get('/target',gt),**ident)
+                raise AssertionError(action)
+            with ExitStack() as local:
+                empty=mount.inspect_bootstrap_empty_profile_target
+                local.enter_context(patch.object(mount,'inspect_bootstrap_empty_profile_target',side_effect=lambda path=Path('/target'):empty(mounts[str(path)])))
+                from fortis_approvals.integrations.registry import read_contract as rc
+                pk=rc.private_planner_key
+                local.enter_context(patch.object(rc,'private_planner_key',side_effect=lambda path,*args:pk(keys/Path(path).name if Path(path).parent==Path('/run/fortis-registry-next-keys') else path,*args)))
+                local.enter_context(patch.object(os,'statvfs',side_effect=lambda p:SimpleNamespace(f_flag=0 if Path(p) in writable else os.ST_RDONLY)))
+                if value.get('role'):
+                    assert image==rimage
+                    pair=boot.expanding_pair_material;reg=boot.prepare_expanding_registry_material;inspect=boot.inspect_expanding_registry
+                    local.enter_context(patch.object(boot,'inspect_expanding_registry',side_effect=lambda *a,**kw:inspect(*a,**kw,evidence_root=evroot,key_root=keys)))
+                    local.enter_context(patch.object(boot,'expanding_pair_material',side_effect=lambda *a,**kw:pair(*a,**kw,target=mounts['/state-target'],evidence_root=evroot)))
+                    local.enter_context(patch.object(boot,'prepare_expanding_registry_material',side_effect=lambda *a,**kw:reg(*a,**kw,state_target=mounts['/state-target'],target=mounts['/target'],evidence_root=evroot,key_root=keys)))
+                    # Physical root identities only; the producer still
+                    # independently opens and hashes every sealed file.
+                    local.enter_context(patch.object(boot,'inspect_expanding_receiver_roots',side_effect=lambda cfg:{k:rootpin(mounts[dest]) for k,dest in (('validator','/run/fortis-registry-source'),('socket','/run/fortis-registry-read'),('evidence','/run/fortis-registry-source-evidence'))}))
+                else:
+                    assert image==gimage
+                    gw=mount.prepare_expanding_gateway_material
+                    local.enter_context(patch.object(mount,'prepare_expanding_gateway_material',side_effect=lambda **kw:gw(**{**kw,'incumbent_core':gs/'private/approvals.sqlite','root':old_g,'target':mounts['/target'],'key_root':keys})))
+                output=io.StringIO()
+                with patch.object(sys,'stdin',io.StringIO(msg['input'])),redirect_stdout(output):
+                    exec(compile(code,'<actual-controller-helper>','exec'),{})
+                return json.loads(output.getvalue())
+        fixture=dict(root=str(root),source=source,check=str(check_path),checkHash=check_hash,attempt=str(attempt_path),
+            pointer=str(pointer),primary=str(primary),sourcePointer=str(source_pointer),image=gimage,registryImage=rimage,oldRegistryImage='sha256:'+'2'*64,
+            oldNonce=old_nonce,newNonce=new_nonce,oldSourceDigest=gp['gatewaySourceDigest'],volumes=list(volumes),
+            sourceSha=merge,spec=str(spec_path),sourceDigest=new_source,registryProfile=old_r_pin,
+            oldRegistryVolume='fortis-registry-state-e13b-'+old_id,newRegistryVolume='fortis-registry-state-e13b-'+new_id)
+        f=root/'fixture.json';put(f,fixture)
+        script=Path(__file__).with_name('expanding_controller_fixture.ps1')
+        proc=subprocess.Popen([os.environ['FORTIS_EXPANDING_CONTROLLER_PWSH'],'-NoProfile','-File',str(script),str(f)],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,
+            env={**os.environ,'DOTNET_SYSTEM_GLOBALIZATION_INVARIANT':'1'})
+        output=[]
+        try:
+            for line in proc.stdout:
+                if not line.startswith('RPC:'):output.append(line);continue
+                try:result=rpc(json.loads(line[4:]));answer=dict(ok=True,output=result)
+                except Exception as exc:
+                    import traceback
+                    answer=dict(ok=False,error=str(exc));output.append(traceback.format_exc())
+                proc.stdin.write(json.dumps(answer,separators=(',',':'))+'\n');proc.stdin.flush()
+            code=proc.wait(timeout=10)
+            print(''.join(output))
+            test.assertEqual(code,0,''.join(output))
+        finally:
+            if proc.poll() is None:proc.kill();proc.wait()
+        test.assertEqual(lin.domain.snapshot(),baseline)
+        test.assertEqual(lost,{'publish','commit'})

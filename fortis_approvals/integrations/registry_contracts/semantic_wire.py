@@ -7,6 +7,11 @@ no arbitrary method/path/actor selection from public DTOs.
 import hashlib
 import hmac
 import re
+import uuid
+from dataclasses import dataclass
+from types import MappingProxyType
+from ...core import canonical, loads_strict, Denied
+from .semantic_contract import digest, need, uuid_id, validate_params, fields, hex_id, subject, subject_key
 from . import semantic_contract as sc
 from . import source_lineage_contract as lc
 
@@ -34,12 +39,19 @@ def request(value,*,instance,scope,generation):
         sc.need(type(body['operation']) is str and body['operation'] in sc.READ_METHODS)
         sc.validate_params(body['operation'],body['params'])
     elif act=='WRITE':
-        sc.fields(body,('operation','params','operationId','assertionSource','parentRequestId'))
+        sc.fields(body,('operation','params','operationId','assertionSource','parentRequestId')
+                  + (('group',) if 'group' in body else ()))
         sc.need(body['operation'] in ('begin_release','report_release_result'))
         sc.validate_params(body['operation'],body['params'])
         sc.uuid_id(body['operationId'])
         if body['parentRequestId'] is not None:sc.uuid_id(body['parentRequestId'])
         sc.need(body['assertionSource'] in ('OWNER_DIRECT','OWNER_TRANSCRIBED'))
+        if 'group' in body:
+            sc.need(body['operation']=='report_release_result' and body['parentRequestId'] is not None)
+            sc.fields(body['group'],('params','ordinal'))
+            sc.validate_params('report_release_results',body['group']['params'])
+            sc.need(type(body['group']['ordinal']) is int and
+                    0<=body['group']['ordinal']<len(body['group']['params']['items']))
     elif act=='BEGIN_GROUP':
         sc.fields(body,('params','operationIds','parentRequestId','assertionSource'))
         sc.validate_params('begin_release_group',body['params'])
@@ -107,3 +119,324 @@ def open_reply(key,req,frame):
             and hmac.compare_digest(frame['mac'],_tag(key,'registry-semantic-response-v2',body)),
             'SEMANTIC_WIRE_RESPONSE_DENIED')
     return body['result']
+
+
+# Shared finite scope and deterministic contextual step metadata.
+_COORDINATE_NAME=re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+_READ=frozenset(("registry",op) for op in sc.READ_METHODS)
+_WRITE=frozenset(("registry",op) for op in sc.WRITE_METHODS)|{("release","merge_and_register")}
+
+def _coordinate(value):
+    need(type(value) is tuple and len(value) in (3,4),"OWNER_POLICY_SCOPE_INVALID")
+    need(all(type(part) is str and _COORDINATE_NAME.fullmatch(part) for part in value),"OWNER_POLICY_COORDINATE_INVALID")
+    return value
+
+
+@dataclass(frozen=True)
+class Definition:
+    service: str
+    operation: str
+    version: int
+    children: tuple
+    expansion: str
+    protected_owner_gate: bool = False
+
+    def metadata(self):
+        return {
+            'service': self.service, 'operation': self.operation,
+            'version': self.version, 'operationKind': 'composite',
+            'children': [{'service': service, 'operation': operation, 'version': version}
+                         for service, operation, version in self.children],
+            'expansion': self.expansion,
+            'protectedOwnerGate': self.protected_owner_gate,
+        }
+
+    @property
+    def definition_digest(self):
+        return digest(self.metadata())
+
+
+# Only trusted source defines children. Initial policies belong to the
+# existing owner policy store; the protected merge gate is not autonomy.
+_DEFINITIONS = (
+    Definition('registry', 'begin_release_group', 1,
+               (('registry', 'begin_release', 1),), 'ordered_subjects'),
+    Definition('registry', 'report_release_results', 1,
+               (('registry', 'report_release_result', 1),), 'ordered_subjects'),
+    Definition('release', 'merge_and_register', 1,
+               (('github', 'merge_pull_request', 1),
+                ('registry', 'register_merge', 1)), 'bound_verified_outputs', True),
+)
+
+
+def definitions():
+    return _DEFINITIONS
+
+
+def definition(service, operation):
+    match = next((row for row in _DEFINITIONS
+                  if row.service == service and row.operation == operation), None)
+    need(match is not None, 'COMPOSITE_DEFINITION_UNKNOWN')
+    return match
+
+
+def expand_group(service, operation, parent_id, params):
+    """Deterministic planned step intents, never callable child permissions.
+
+    Merge output bindings need a separate reviewed implementation. No
+    fallback expansion for unsupported recipes or caller-supplied workflows.
+    """
+    uuid_id(parent_id)
+    recipe = definition(service, operation)
+    need(recipe.expansion == 'ordered_subjects', 'COMPOSITE_EXPANSION_UNSUPPORTED')
+    parsed = validate_params(operation, params)
+    child_service, child_operation, child_version = recipe.children[0]
+    params_digest = digest(parsed)
+    steps = []
+    for ordinal, item in enumerate(parsed['items']):
+        payload_digest = digest(item)
+        binding = {
+            'parentId': parent_id, 'definitionDigest': recipe.definition_digest,
+            'ordinal': ordinal, 'paramsDigest': params_digest,
+            'service': child_service,
+            'operation': child_operation, 'version': child_version,
+            'payloadDigest': payload_digest,
+        }
+        step_id = str(uuid.uuid5(uuid.UUID(parent_id), digest(binding)))
+        steps.append({**binding, 'stepId': step_id, 'params': item})
+    return {
+        'parentId': parent_id, 'definitionDigest': recipe.definition_digest,
+        'paramsDigest': params_digest, 'steps': steps,
+    }
+
+
+def expand_composite(service, operation, parent_id, params):
+    if (service,operation)!=('release','merge_and_register'):
+        return expand_group(service,operation,parent_id,params)
+    from .source_lineage_contract import merge_expansion
+    result=merge_expansion(parent_id,params)
+    need(result['definitionDigest']==definition(service,operation).definition_digest,
+         'COMPOSITE_DEFINITION_CHANGED')
+    return result
+
+
+_GROUP_CHILD = MappingProxyType({
+    'begin_release_group': 'begin_release',
+    'report_release_results': 'report_release_result',
+})
+
+
+@dataclass(frozen=True)
+class ContextGrant:
+    actor: str
+    parent_operation: str
+    parent_target: str
+    child_target: str
+    repository: str
+    target_id: str
+    environment: str
+    definition_digest: str
+
+    def record(self):
+        parent = _coordinate((self.actor, 'registry', self.parent_operation, self.parent_target))
+        need(self.parent_operation in _GROUP_CHILD, 'COMPOSITE_CONTEXT_RECIPE_DENIED')
+        child = _coordinate((self.actor, 'registry',
+                             _GROUP_CHILD[self.parent_operation], self.child_target))
+        item = {'repository': self.repository, 'targetId': self.target_id,
+                'environment': self.environment}
+        subject(item)
+        need(self.definition_digest == definition('registry', self.parent_operation).definition_digest,
+             'COMPOSITE_CONTEXT_DEFINITION_CHANGED')
+        return {'parent': list(parent), 'child': list(child), 'subject': item,
+                'definitionDigest': self.definition_digest}
+
+
+@dataclass(frozen=True)
+class MergeContextGrant:
+    actor: str
+    parent_target: str
+    child_service: str
+    child_operation: str
+    child_target: str
+    repository: str
+    definition_digest: str
+
+    def record(self):
+        from .semantic_contract import repository
+        recipe=definition('release','merge_and_register')
+        repository(self.repository)
+        need((self.child_service,self.child_operation,1) in recipe.children and
+             self.definition_digest==recipe.definition_digest,'MERGE_CONTEXT_RECIPE_DENIED')
+        parent=_coordinate((self.actor,'release','merge_and_register',self.parent_target))
+        child=_coordinate((self.actor,self.child_service,self.child_operation,self.child_target))
+        return {'parent':list(parent),'child':list(child),'repository':self.repository,
+                'definitionDigest':self.definition_digest}
+
+
+def _grant_key(row):
+    if 'subject' in row:
+        return (tuple(row['parent']),subject_key(row['subject']))
+    return (tuple(row['parent']),(row['repository'],row['child'][1],row['child'][2]))
+
+
+class ContextEnrollment:
+    """Immutable, exact finite relation; never an actor wildcard or policy."""
+
+    def __init__(self, grants, *, source_digest, expected_digest):
+        hex_id(source_digest, 64)
+        hex_id(expected_digest, 64)
+        need(type(grants) is tuple and 0 < len(grants) <= 1000
+             and all(type(g) in (ContextGrant, MergeContextGrant) for g in grants), 'COMPOSITE_CONTEXT_GRANTS_INVALID')
+        rows = [g.record() for g in grants]
+        keys = [_grant_key(r) for r in rows]
+        need(len(keys) == len(set(keys)), 'COMPOSITE_CONTEXT_DUPLICATE')
+        value = {'schemaVersion': 1, 'sourceDigest': source_digest,
+                 'grants': sorted(rows, key=canonical)}
+        need(digest(value) == expected_digest, 'COMPOSITE_CONTEXT_PIN_MISMATCH')
+        self._value = canonical(value)
+        self._digest = expected_digest
+        self._rows = MappingProxyType({key: canonical(row) for key, row in zip(keys, rows)})
+
+    @classmethod
+    def from_reviewed_rows(cls, rows, *, source_digest, expected_digest):
+        need(type(rows) is list and 0 < len(rows) <= 1000, 'COMPOSITE_CONTEXT_GRANTS_INVALID')
+        grants = []
+        for row in rows:
+            fields(row, ('parent', 'child', 'definitionDigest',
+                         'subject' if type(row) is dict and 'subject' in row else 'repository'))
+            parent, child = row['parent'], row['child']
+            need(type(parent) is list and len(parent) == 4
+                 and type(child) is list and len(child) == 4,
+                 'COMPOSITE_CONTEXT_GRANTS_INVALID')
+            if 'subject' in row:
+                item = row['subject']
+                subject(item)
+                grant = ContextGrant(parent[0], parent[2], parent[3], child[3],
+                                     item['repository'], item['targetId'], item['environment'],
+                                     row['definitionDigest'])
+            else:
+                grant = MergeContextGrant(parent[0], parent[3], child[1], child[2], child[3],
+                                          row['repository'], row['definitionDigest'])
+            need(grant.record() == row, 'COMPOSITE_CONTEXT_GRANTS_INVALID')
+            grants.append(grant)
+        return cls(tuple(grants), source_digest=source_digest, expected_digest=expected_digest)
+
+    @property
+    def sha(self):
+        return self._digest
+
+    def metadata(self):
+        return loads_strict(self._value)
+
+    def match(self, actor, parent_target, step):
+        # The trusted expansion defines the child, not a caller-controlled op.
+        fields(step, ('parentId', 'definitionDigest', 'ordinal', 'paramsDigest',
+                      'service', 'operation', 'version', 'payloadDigest', 'stepId', 'params'))
+        if (step.get('service'),step.get('operation')) in (
+                ('github','merge_pull_request'),('registry','register_merge')):
+            from .source_lineage_contract import proposal
+            p=proposal(step['params']['proposal'])
+            expansion=expand_composite('release','merge_and_register',step['parentId'],p)
+            ordinal=step['ordinal']
+            need(type(ordinal) is int and 0<=ordinal<2 and expansion['steps'][ordinal]==step,
+                 'MERGE_CONTEXT_PAYLOAD_CHANGED')
+            coord=_coordinate((actor,'release','merge_and_register',parent_target))
+            raw=self._rows.get((coord,(p['repository'],step['service'],step['operation'])))
+            need(raw is not None,'MERGE_CONTEXT_SCOPE_DENIED')
+            row=loads_strict(raw)
+            need(row['repository']==p['repository'] and row['definitionDigest']==step['definitionDigest'],
+                 'MERGE_CONTEXT_SCOPE_DENIED')
+            return row
+        need(step.get('service') == 'registry'
+             and type(step.get('operation')) is str
+             and type(step.get('version')) is int and step['version'] == 1,
+             'COMPOSITE_CONTEXT_STEP_DENIED')
+        op = next((p for p, c in _GROUP_CHILD.items() if c == step['operation']), None)
+        need(op is not None, 'COMPOSITE_CONTEXT_RECIPE_DENIED')
+        params = validate_params(step['operation'], step['params'])
+        need(digest(params) == step['payloadDigest'], 'COMPOSITE_CONTEXT_PAYLOAD_CHANGED')
+        coord = _coordinate((actor, 'registry', op, parent_target))
+        raw = self._rows.get((coord, subject_key(params['subject'])))
+        need(raw is not None, 'COMPOSITE_CONTEXT_SCOPE_DENIED')
+        row = loads_strict(raw)
+        # Exact enrolled subject spelling is retained (no aliases).
+        need(row['subject'] == params['subject']
+             and row['definitionDigest'] == step['definitionDigest'],
+             'COMPOSITE_CONTEXT_SCOPE_DENIED')
+        return row
+
+
+class SemanticEnrollment:
+    def __init__(self,rows,*,source_digest,expected_digest):
+        sc.hex_id(source_digest,64);sc.hex_id(expected_digest,64)
+        sc.need(type(rows) is list and 0<len(rows)<=2000)
+        clean=[]
+        for row in rows:
+            sc.fields(row,('actor','service','operation','target','subject'))
+            coord=_coordinate(tuple(row[k] for k in ('actor','service','operation','target')))
+            action=coord[1:3]
+            sc.need(action in _READ|_WRITE|{('github','list_pull_requests')})
+            subject=row['subject']
+            if set(subject)=={'repository'}:
+                sc.repository(subject['repository'])
+            else:
+                sc.subject(subject)
+            if action==('github','list_pull_requests'):
+                sc.need(set(subject)=={'repository'} and coord[3]==subject['repository'].split('/')[1])
+            clean.append(sc.loads_strict(sc.canonical(row)))
+        clean.sort(key=sc.canonical)
+        sc.need(len({sc.canonical(r) for r in clean})==len(clean))
+        self._raw=sc.canonical({'schemaVersion':1,'sourceDigest':source_digest,'grants':clean})
+        sc.need(sc.digest(sc.loads_strict(self._raw))==expected_digest,'SEMANTIC_SCOPE_PIN_CHANGED')
+        self.sha=expected_digest
+        self._keys=frozenset(sc.canonical(r) for r in clean)
+
+    def metadata(self):
+        return sc.loads_strict(self._raw)
+
+    def coordinates(self):
+        return {tuple(r[k] for k in ('actor','service','operation','target'))
+                for r in self.metadata()['grants']}
+
+    def allows(self,actor,service,operation,target,subject):
+        value={'actor':actor,'service':service,'operation':operation,'target':target,'subject':subject}
+        return sc.canonical(value) in self._keys
+
+
+def registry_enrollment(value, *, authority, repository, target, internal_actor):
+    """Exact protected projection of the SAME enrolled authority, not policy.
+    The private peer authenticates the Gateway; the Gateway owns current
+    Core approval/credential checks. Registry independently enforces scope.
+    """
+    sc.fields(value,('sourceDigest','semantic','semanticDigest','context','contextDigest',
+                     'authorityDigest','edge'))
+    sc.need(value['authorityDigest']==authority,'SEMANTIC_ENROLLMENT_AUTHORITY_CHANGED')
+    sc.hex_id(authority,64)
+    semantic=SemanticEnrollment(value['semantic'],source_digest=value['sourceDigest'],
+                                expected_digest=value['semanticDigest'])
+    context=ContextEnrollment.from_reviewed_rows(value['context'],source_digest=value['sourceDigest'],
+                                                 expected_digest=value['contextDigest'])
+    for row in semantic.metadata()['grants']:
+        sc.need(row['actor']!=internal_actor and row['subject']['repository']==repository
+                and (row['service']!='registry' or row['target']==target),
+                'SEMANTIC_ENROLLMENT_SCOPE_CHANGED')
+    for row in context.metadata()['grants']:
+        sc.need(row['parent'][0]!=internal_actor and row['parent'][3]==target
+                and row.get('repository',row.get('subject',{}).get('repository'))==repository,
+                'SEMANTIC_ENROLLMENT_SCOPE_CHANGED')
+    edge=value['edge']
+    sc.fields(edge,('reviewDigest','evidenceDigest','sourceReceipt','predecessorAuthorityDigest'))
+    for k in ('reviewDigest','evidenceDigest','predecessorAuthorityDigest'):
+        sc.hex_id(edge[k],64)
+    receipt=edge['sourceReceipt']
+    sc.fields(receipt,('schemaVersion','instanceId','operationId','sourceRevision','sourceCursor',
+                       'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
+    sc.uuid_id(receipt['instanceId']);sc.hex_id(receipt['sourceCursor'],40)
+    for k in ('eventDigest','requestDigest'):sc.hex_id(receipt[k],64)
+    sc.need(receipt['schemaVersion']==4 and receipt['integrityModel']=='LOCAL_EVENT_CHAIN_ONLY'
+            and receipt.get('kind')=='OWNER_REVIEWED_ENROLLMENT_EDGE'
+            and receipt.get('sourceRevision')==12 and receipt.get('deploymentAuthorized') is False
+            and edge['predecessorAuthorityDigest']!=authority,
+            'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    sc.uuid_id(receipt['operationId'])
+    return semantic,context

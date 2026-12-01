@@ -9,7 +9,7 @@ async function api(path,body=null,secured=false){
  if(body!==null){headers['Content-Type']='application/json';if(secured)headers['X-Fortis-CSRF']=csrf;}
  const response=await fetch(path,{method:body===null?'GET':'POST',headers,credentials:'same-origin',cache:'no-store',
   ...(body===null?{}:{body:JSON.stringify(body)})});
- const data=await response.json();if(!response.ok){const error=new Error(data.error||`HTTP ${response.status}`);error.httpStatus=response.status;throw error;}
+ const data=await response.json();if(!response.ok){const error=new Error(data.error||`HTTP ${response.status}`);error.httpStatus=response.status;error.preEffect=data.preEffect===true;error.requestId=data.requestId;throw error;}
  return data;
 }
 const decode=text=>Uint8Array.from(atob(text.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
@@ -1211,10 +1211,18 @@ $('registry-refresh').onclick=action(loadRegistryFunctional);
 // Live semantic panel: no mock data, no calculated deployment status.
 const semanticPrefix='/v1/owner/registry/semantic';
 let semanticCaps=null,semanticRows=[],semanticSelected=new Map(),semanticBusy=false,semanticEpoch=0;
-let semanticCursor=null,semanticView='list_components',semanticUnknown=null,semanticCatalog=null;
+let semanticCursor=null,semanticView='list_components',semanticUnknown=null,semanticCatalog=null,semanticListed=false,semanticPagePin=null;
 const semanticPendingReads=new Map();
+let semanticChecks=[],semanticRowActions=[];
+let semanticDraft=null,semanticPreview=null,semanticHistoryEpoch=0;
+function closeSemanticDraft(){
+ semanticDraft=null;semanticPreview=null;
+ $('semantic-report-form').hidden=true;
+ $('semantic-report-items').replaceChildren();$('semantic-draft-preview').replaceChildren();
+ $('semantic-submit-preview').hidden=true;$('semantic-report-confirm').hidden=false;
+}
 function resetSemanticRegistry(){
- semanticEpoch++;semanticCaps=null;semanticRows=[];semanticSelected.clear();semanticCursor=null;semanticPendingReads.clear();
+ semanticEpoch++;semanticHistoryEpoch++;semanticCaps=null;semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPendingReads.clear();semanticCatalog=null;semanticPagePin=null;semanticListed=false;closeSemanticDraft();semanticSummary();
  $('semantic-registry-tab').hidden=true;$('semantic-registry-rows').replaceChildren();
  $('semantic-registry-result').textContent='';$('semantic-report-form').hidden=true;
  $('semantic-discovery-status').replaceChildren();$('semantic-discovery-status').hidden=true;
@@ -1224,10 +1232,16 @@ function semanticControls(){
  const ready=!!semanticCaps&&!semanticBusy&&!semanticUnknown&&semanticSelected.size>0;
  const rows=[...semanticSelected.values()];
  $('semantic-plan').disabled=!ready||rows.some(r=>!r.desired);
- $('semantic-begin').disabled=!ready||rows.some(r=>!r.desired||r.activeAttempt||r.incidentStatus);
+ $('semantic-begin').disabled=!ready||rows.some(r=>!r.desired||r.activeAttempt||r.incidentStatus||r.maintenanceProfile?.beginRequired||r.maintenanceProfile?.stateFreeze);
+ $('semantic-begin').title=rows.some(r=>r.maintenanceProfile?.beginRequired||r.maintenanceProfile?.stateFreeze)?'Обязательное окно открывается защищённым контроллером выпуска.':'';
  $('semantic-report').disabled=!ready||rows.some(r=>r.incidentStatus);
  $('semantic-readback').hidden=!semanticUnknown;
+ $('semantic-select-all').disabled=!semanticCaps||semanticBusy||!semanticListed;
+ $('semantic-clear-selection').disabled=!semanticSelected.size;
+ $('semantic-selection-count').textContent='Выбрано: '+semanticSelected.size;
  $('semantic-next').hidden=!semanticCursor;$('semantic-next').disabled=semanticBusy;
+ $('semantic-board').disabled=semanticBusy;$('semantic-active').disabled=semanticBusy;
+ for(const {button,row,report} of semanticRowActions)button.disabled=!semanticCaps||semanticBusy||!!semanticUnknown||!semanticCanDraft(row,report);
 }
 function semanticRequest(operation,params,service='registry'){
  return {requestId:crypto.randomUUID(),service,operation,target:semanticCaps.target,params,reason:'Owner Portal'};
@@ -1286,20 +1300,50 @@ function semanticMaintenance(parent,profile,digest){
  for(const note of profile.notes)semanticText(details,'p',note);
  if(/^[0-9a-f]{64}$/.test(digest??''))details.append(line('Версия ограничений',digest));
 }
+function semanticUnknownRow(row){
+ return !['QUEUED','DEPLOYED','IN_PROGRESS'].includes(row.planningState)||!!row.incidentStatus;
+}
+function semanticActionable(row){
+ return row.deployable&&(row.planningState!=='DEPLOYED'||!!row.incidentStatus||!!row.activeAttempt||
+  !!row.outstandingActions?.length);
+}
+function semanticVisibleRows(){
+ const filter=$('semantic-filter').value;
+ return semanticView==='list_active_releases'?semanticRows:semanticRows.filter(row=>
+  filter==='all'||(filter==='unknown'?semanticUnknownRow(row):semanticActionable(row)));
+}
+function semanticSummary(){
+ const box=$('semantic-registry-summary');box.replaceChildren();
+ if(!semanticListed){semanticText(box,'p','Сводка недоступна · UNKNOWN');return;}
+ const board=semanticView==='list_components';
+ const counts=[['Загружено',semanticRows.length],
+  ['Активные окна',semanticRows.filter(r=>r.activeAttempt).length]];
+ if(board)counts.push(['Требуют действий',semanticRows.filter(semanticActionable).length],
+  ['Сообщено владельцем',semanticRows.filter(r=>r.ownerReported?.outcome==='REPORTED_COMPLETE').length],
+  ['UNKNOWN / блокеры',semanticRows.filter(semanticUnknownRow).length]);
+ for(const [label,count] of counts){const card=semanticText(box,'div','');semanticText(card,'strong',count);semanticText(card,'span',label);}
+ semanticText(box,'p',semanticCursor?'Загружена часть доступного списка.':'Загружен доступный список.').className='muted';
+}
+function semanticCanDraft(row,report){
+ return row.deployable&&!row.incidentStatus&&(report||!!row.desired&&!row.activeAttempt&&!row.maintenanceProfile?.beginRequired&&!row.maintenanceProfile?.stateFreeze);
+}
+function semanticSubjectKey(subject){return JSON.stringify([subject.repository,subject.targetId,subject.environment]);}
 function semanticRender(){
- const box=$('semantic-registry-rows');box.replaceChildren();semanticSelected.clear();
+ const box=$('semantic-registry-rows');box.replaceChildren();semanticChecks=[];semanticRowActions=[];closeSemanticDraft();
  const table=document.createElement('table');table.className='semantic-table';box.append(table);
  const head=table.createTHead().insertRow();
  for(const h of ['Выбор','Компонент','Installed','Desired','Owner Reported','Состояние','Действия'])semanticText(head,'th',h);
- const filter=$('semantic-filter').value;
- const rows=semanticView==='list_active_releases'?semanticRows:semanticRows.filter(row=>{
-  const unknown=['UNKNOWN','PLANNED_UNVERIFIED'].includes(row.planningState);
-  return filter==='all'||(filter==='unknown'?unknown:!unknown&&row.planningState!=='DEPLOYED');
- });
+ semanticSummary();
+ const rows=semanticVisibleRows();
  for(const row of rows){
   const tr=table.insertRow(),cell=tr.insertCell(),check=document.createElement('input');check.type='checkbox';
-  check.disabled=!row.deployable;cell.append(check);
-  const k=JSON.stringify(row.subject);check.onchange=()=>{if(check.checked)semanticSelected.set(k,row);else semanticSelected.delete(k);semanticControls();};
+  const k=semanticSubjectKey(row.subject);
+  check.disabled=!row.deployable||!!row.incidentStatus;check.checked=semanticSelected.has(k);cell.append(check);semanticChecks.push(check);
+  check.onchange=()=>{closeSemanticDraft();if(check.checked){
+   if(!semanticSelected.has(k)&&semanticSelected.size>=20){check.checked=false;semanticControls();return;}
+   semanticSelected.set(k,row);
+  }else semanticSelected.delete(k);semanticControls();};
+  tr.onclick=event=>{if(event.target?.closest?.('button,a,input,label,select,textarea,summary,details')||check.disabled||semanticBusy)return;check.checked=!check.checked;check.onchange();};
   const link=document.createElement('button');link.type='button';link.textContent=row.subject.targetId+' · '+row.subject.environment;
   const component=tr.insertCell();component.append(link);link.onclick=action(()=>semanticHistory(row));
   semanticMaintenance(component,row.maintenanceProfile,row.restrictionDigest);
@@ -1315,11 +1359,25 @@ function semanticRender(){
    prLink.target='_blank';prLink.rel='noopener noreferrer';
   }
   const reported=semanticText(tr,'td',row.ownerReported?.outcome??'UNKNOWN');
-  if(row.ownerReported)semanticText(reported,'p',row.ownerReported.actor+' · '+semanticDate(row.ownerReported.observedAt));
+  if(row.ownerReported){
+   semanticText(reported,'p',row.ownerReported.source?.sourceSha??'Источник UNKNOWN');
+   semanticText(reported,'p',row.ownerReported.actor+' · '+semanticDate(row.ownerReported.observedAt));
+  }
   const planning={QUEUED:'Ожидает релиза',DEPLOYED:'Установлен',IN_PROGRESS:'Релиз идёт',
    FAILED:'Ошибка релиза',PLANNED_UNVERIFIED:'Источник требует проверки',UNKNOWN:'Неизвестно'};
-  semanticText(tr,'td',(planning[row.planningState]??'Неизвестно')+(row.activeAttempt?' · активное окно':''));
-  semanticText(tr,'td',(row.outstandingActions??[]).join(', ')||'—');
+  const current=semanticText(tr,'td',(planning[row.planningState]??'Неизвестно')+(row.activeAttempt?' · активное окно':''));
+  if(row.activeAttempt){
+   current.append(line('Окно',row.activeAttempt.attemptId),
+                  line('Источник окна',row.activeAttempt.verifiedSource?.sourceSha??row.activeAttempt.source?.sourceSha??'UNKNOWN'));
+   if(row.activeAttempt.result)current.append(line('Сообщение',row.activeAttempt.result));
+   if(row.activeAttempt.maintenance?.beginRequired)semanticText(current,'p','Hold снимается только защищённым подтверждением.');
+  }
+  const actions=semanticText(tr,'td',(row.outstandingActions??[]).join(', ')||'—');
+  for(const [report,label] of [[false,'Начать'],[true,'Отчёт']]){
+   const button=semanticText(actions,'button',label);button.type='button';
+   if(!report&&(row.maintenanceProfile?.beginRequired||row.maintenanceProfile?.stateFreeze))button.title='Обязательное окно открывает защищённый контроллер выпуска.';
+   button.onclick=action(()=>semanticOpenDraft(report,[row]));semanticRowActions.push({button,row,report});
+  }
  }
  semanticControls();
 }
@@ -1338,31 +1396,59 @@ async function semanticRead(operation,params){
 }
 async function semanticList(append=false){
  if(!semanticCaps||semanticBusy)return;
- const session=csrf,epoch=++semanticEpoch;semanticBusy=true;semanticControls();
- if(!append){semanticRows=[];semanticCursor=null;semanticSelected.clear();$('semantic-registry-rows').replaceChildren();}
+ const session=csrf,epoch=++semanticEpoch;semanticHistoryEpoch++;closeSemanticDraft();semanticBusy=true;semanticControls();
+ if(!append){semanticRows=[];semanticCursor=null;semanticPagePin=null;semanticListed=false;semanticSelected.clear();semanticRowActions=[];$('semantic-registry-rows').replaceChildren();semanticSummary();}
  try{
   const data=await semanticRead(semanticView,{repository:semanticCaps.repository,page:{limit:20,cursor:append?semanticCursor:null}});
   if(csrf!==session||epoch!==semanticEpoch)return;
-  semanticRows.push(...data.data.items);semanticCursor=data.data.nextCursor;semanticCatalog=data.catalogSha256;
+  const pin=JSON.stringify([data.instanceId,data.snapshotRevision,data.eventDigest,data.sourceRevision,data.sourceCursor,data.catalogSha256]);
+  if(append&&(pin!==semanticPagePin||!data.instanceId||!Number.isSafeInteger(data.snapshotRevision)||!data.eventDigest))throw Error('Снимок Registry изменился; обновите список.');
+  const existing=new Set(semanticRows.map(row=>semanticSubjectKey(row.subject)));
+  for(const row of data.data.items){const key=semanticSubjectKey(row.subject);if(existing.has(key))throw Error('Повтор компонента в снимке Registry.');existing.add(key);}
+  semanticPagePin=pin;
+  semanticRows.push(...data.data.items);semanticCursor=data.data.nextCursor;semanticCatalog=data.catalogSha256;semanticListed=true;
   $('semantic-registry-status').textContent='Ревизия '+data.snapshotRevision+' · '+(data.runtimeAdmissionAllowed?'':'локальная проекция, допуск не подтверждён');
   semanticRender();
- }catch(err){if(csrf===session&&epoch===semanticEpoch){semanticRows=[];semanticSelected.clear();semanticCursor=null;
+ }catch(err){if(csrf===session&&epoch===semanticEpoch){semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPagePin=null;semanticListed=false;semanticSummary();
   $('semantic-registry-rows').replaceChildren();$('semantic-registry-status').textContent=err.message+' · состояние неизвестно';}}
  finally{semanticBusy=false;semanticControls();}
 }
 async function semanticHistory(row){
- $('semantic-registry-result').textContent='';
- const data=await semanticRead('list_history',{subject:row.subject,page:{limit:20,cursor:null}});
- const box=$('semantic-registry-result');
- for(const row of data.data.items){
-  const event=row.event,receipt=row.receipt;
-  const description=event.number?'PR #'+event.number+' · '+event.sourceSha:
-   [event.kind,event.params?.outcome,event.actor].filter(Boolean).join(' · ');
-  box.append(line(semanticDate(event.params?.observedAt??receipt.recordedAt),description));
-  if(event.params?.evidenceDigests?.length)box.append(line('Свидетельства',event.params.evidenceDigests.join(', ')));
+ const box=$('semantic-registry-result');box.replaceChildren();
+ const epoch=++semanticHistoryEpoch,session=csrf;
+ const current=()=>epoch===semanticHistoryEpoch&&csrf===session;
+ const component=await semanticRead('get_component',{subject:row.subject});
+ if(!current())return;
+ semanticText(box,'h3',row.subject.targetId+' · '+row.subject.environment);
+ const c=component.data;
+ box.append(line('Installed',c.installed?.source?.sourceSha??'UNKNOWN'),
+  line('Desired',c.desired?.source?.sourceSha??'UNKNOWN'),
+  line('Owner Reported',c.ownerReported?.source?.sourceSha??'UNKNOWN'));
+ semanticMaintenance(box,c.maintenanceProfile,c.restrictionDigest);
+ semanticText(box,'h4','История компонента');
+ let historyDigest=null;
+ async function page(cursor){
+  const data=await semanticRead('list_history',{subject:row.subject,page:{limit:20,cursor}});
+  if(!current())return;
+  if(historyDigest!==null&&historyDigest!==data.eventDigest)throw Error('История изменилась. Откройте компонент заново.');
+  historyDigest=data.eventDigest;
+  for(const entry of data.data.items){
+   const event=entry.event,receipt=entry.receipt;
+   const description=event.number?'PR #'+event.number+' · '+event.sourceSha:
+    [event.kind,event.params?.outcome,event.actor].filter(Boolean).join(' · ');
+   box.append(line(semanticDate(event.params?.observedAt??receipt.recordedAt),description));
+   if(receipt.operationId)box.append(line('Операция',receipt.operationId));
+   if(event.params?.source?.sourceSha)box.append(line('Источник',event.params.source.sourceSha));
+   if(event.params?.evidenceDigests?.length)box.append(line('Свидетельства',event.params.evidenceDigests.join(', ')));
+  }
+  if(!cursor&&!data.data.items.length)semanticText(box,'p','Записей пока нет.');
+  if(!data.data.complete&&data.data.nextCursor){
+   const next=semanticText(box,'button','Следующая страница истории');next.type='button';
+   next.onclick=action(async()=>{if(!current()||next.disabled)return;next.disabled=true;
+    try{await page(data.data.nextCursor);next.hidden=true;}catch(err){next.disabled=false;throw err;}});
+  }
  }
- if(!data.data.items.length)box.textContent='Записей пока нет.';
- if(!data.data.complete)box.append(line('История','Показаны первые '+data.data.items.length+' записей'));
+ await page(null);
 }
 function semanticItems(){
  return [...semanticSelected.values()].sort((a,b)=>{
@@ -1371,26 +1457,114 @@ function semanticItems(){
 }
 function semanticGuard(row){return {subject:row.subject,source:row.desired?.source??null,
  expected:{targetRevision:row.targetRevision,desiredRecordId:row.desired?.recordId??null,catalogSha256:semanticCatalog}};}
-function semanticActualSource(){
- if($('semantic-source-unknown').checked){
-  if(!['initial','external'].includes($('semantic-context').value)||$('semantic-outcome').value!=='UNKNOWN')throw Error('Неизвестный источник допустим только для initial/external и UNKNOWN.');
-  return null;
+function semanticField(parent,label,tag='input',options=null){
+ const wrap=document.createElement('label'),input=document.createElement(tag);wrap.append(document.createTextNode(label+' '),input);
+ if(options){for(const [value,title] of options){const option=semanticText(input,'option',title);option.value=value;}input.value=options[0][0];}
+ else input.autocomplete='off';
+ parent.append(wrap);return input;
+}
+function semanticOpenDraft(report,rows=semanticItems()){
+ if(semanticBusy||semanticUnknown||!semanticCaps)return;
+ if(!rows.length||rows.length>20)throw Error('Выберите от 1 до 20 компонентов.');
+ if(!report&&rows.some(r=>r.maintenanceProfile?.beginRequired||r.maintenanceProfile?.stateFreeze))throw Error('Обязательное окно открывается защищённым контроллером выпуска.');
+ if(rows.some(r=>r.incidentStatus||!r.deployable)||(!report&&rows.some(r=>!r.desired||r.activeAttempt)))throw Error('Выбранный компонент недоступен для этого действия.');
+ closeSemanticDraft();
+ const box=$('semantic-report-items'),entries=[];
+ $('semantic-draft-title').textContent=report?'Регистрация результатов':'Начало релиза';
+ $('semantic-draft-note').textContent=report?'Укажите отдельный результат и фактический источник каждого компонента. Сообщение не является техническим Installed и не снимает обязательный hold.':'Источник и ограничения фиксируются для каждого компонента. Заявка не запускает установку.';
+ for(const row of rows){
+  const fieldset=document.createElement('fieldset');box.append(fieldset);
+  semanticText(fieldset,'legend',row.subject.targetId+' · '+row.subject.environment);
+  const guard=semanticGuard(row),active=row.activeAttempt??null;
+  const entry={guard,active,fields:null};entries.push(entry);
+  if(!report){
+   fieldset.append(line('Desired',guard.source.sourceSha));
+   semanticMaintenance(fieldset,row.maintenanceProfile,row.restrictionDigest);
+   continue;
+  }
+  const context=semanticField(fieldset,'Контекст','select',active?[['release','Активное окно']]:[
+   ['release','Результат релиза'],['initial','Исходное наблюдение'],['external','Текущее внешнее наблюдение'],
+   ['historical','Историческая запись'],['rollback','Rollback']]);
+  const outcome=semanticField(fieldset,'Результат','select',[
+   ['','Выберите результат'],['REPORTED_COMPLETE','Выполнено (сообщение)'],['REPORTED_FAILED','Ошибка'],['UNKNOWN','Неизвестно']]);
+  const releaseSource=active?.verifiedSource??active?.source??guard.source;
+  fieldset.append(line(active?'Источник окна':'Источник release',releaseSource?.sourceSha??'UNKNOWN'));
+  if(active)fieldset.append(line('Окно',active.attemptId));
+  const actual=document.createElement('div');actual.className='semantic-actual-source';actual.hidden=true;fieldset.append(actual);
+  const unknown=semanticField(actual,'Источник неизвестен');unknown.type='checkbox';
+  const known=[['','Указать точные SHA вручную']];
+  const candidates=[row.installed?.source,row.ownerReported?.source,guard.source].filter(Boolean);
+  for(const candidate of candidates){if(!known.some(([key])=>key===JSON.stringify(candidate)))known.push([JSON.stringify(candidate),candidate.sourceSha+' · '+(candidate.artifactSha256??'artifact UNKNOWN')]);}
+  const choice=semanticField(actual,'Известный источник','select',known);
+  const sourceSha=semanticField(actual,'Source SHA'),catalogCommitSha=semanticField(actual,'Catalog commit SHA'),
+   catalogSha256=semanticField(actual,'Catalog SHA256'),artifactSha256=semanticField(actual,'Artifact SHA256');
+  sourceSha.maxLength=40;catalogCommitSha.maxLength=40;catalogSha256.maxLength=64;artifactSha256.maxLength=64;
+  choice.onchange=()=>{if(!choice.value)return;const value=JSON.parse(choice.value);
+   for(const [key,input] of Object.entries({sourceSha,catalogCommitSha,catalogSha256,artifactSha256}))input.value=value[key]??'';
+   unknown.checked=false;};
+  context.onchange=()=>{actual.hidden=context.value==='release';};
+  const observed=semanticField(fieldset,'Время наблюдения');observed.type='datetime-local';
+  const evidence=semanticField(fieldset,'SHA256 свидетельств','textarea');evidence.maxLength=1100;
+  const assertion=semanticField(fieldset,'Сообщение владельца','textarea');assertion.maxLength=2000;
+  entry.fields={context,outcome,unknown,sourceSha,catalogCommitSha,catalogSha256,artifactSha256,observed,evidence,assertion,releaseSource};
  }
- const source={sourceSha:$('semantic-source-sha').value.trim(),catalogCommitSha:$('semantic-catalog-commit').value.trim(),
- catalogSha256:$('semantic-catalog-sha').value.trim(),artifactSha256:$('semantic-artifact-sha').value.trim()||null};
- if(!/^[a-f0-9]{40}$/.test(source.sourceSha)||!/^[a-f0-9]{40}$/.test(source.catalogCommitSha)||!/^[a-f0-9]{64}$/.test(source.catalogSha256)||
- (source.artifactSha256!==null&&!/^[a-f0-9]{64}$/.test(source.artifactSha256)))throw Error('Укажите точные фактические SHA.');
- return source;
+ semanticDraft={report,entries,session:csrf,epoch:semanticEpoch};
+ $('semantic-report-form').hidden=false;
+ if(!report)semanticPreparePreview();
+}
+function semanticReportItem(entry){
+ const f=entry.fields,context=f.context.value,outcome=f.outcome.value;
+ if(!['REPORTED_COMPLETE','REPORTED_FAILED','UNKNOWN'].includes(outcome))throw Error('Выберите результат каждого компонента.');
+ let source=f.releaseSource;
+ if(context!=='release'){
+  if(f.unknown.checked){
+   if(!['initial','external'].includes(context)||outcome!=='UNKNOWN')throw Error('Неизвестный источник допустим только для initial/external и UNKNOWN.');
+   source=null;
+  }else{
+   source={sourceSha:f.sourceSha.value.trim(),catalogCommitSha:f.catalogCommitSha.value.trim(),
+    catalogSha256:f.catalogSha256.value.trim(),artifactSha256:f.artifactSha256.value.trim()||null};
+   if(!/^[a-f0-9]{40}$/.test(source.sourceSha)||!/^[a-f0-9]{40}$/.test(source.catalogCommitSha)||
+      !/^[a-f0-9]{64}$/.test(source.catalogSha256)||(source.artifactSha256!==null&&!/^[a-f0-9]{64}$/.test(source.artifactSha256)))throw Error('Укажите точные фактические SHA каждого компонента.');
+  }
+ }else if(!source)throw Error('Нет точного источника релиза.');
+ const time=f.observed.value,observedAt=time?Math.floor(new Date(time).getTime()/1000):null;
+ const evidenceDigests=[...new Set(f.evidence.value.trim().split(/[\s,]+/).filter(Boolean))].sort();
+ if((time&&(!Number.isSafeInteger(observedAt)||observedAt<0))||evidenceDigests.length>16||
+    evidenceDigests.some(d=>!/^[a-f0-9]{64}$/.test(d)))throw Error('Проверьте время и SHA256 свидетельств.');
+ const assertion=f.assertion.value.trim();
+ if(!assertion||assertion.length>2000)throw Error('Укажите сообщение для каждого компонента.');
+ return {...entry.guard,source,attemptId:context==='release'?entry.active?.attemptId??null:null,
+  context,outcome,assertion,observedAt,evidenceDigests};
+}
+function semanticPreparePreview(){
+ const draft=semanticDraft;
+ if(!draft||draft.session!==csrf||draft.epoch!==semanticEpoch||semanticBusy||semanticUnknown)throw Error('Данные изменились. Подготовьте действие заново.');
+ const items=draft.entries.map(e=>draft.report?semanticReportItem(e):e.guard);
+ const operation=draft.report?(items.length===1?'report_release_result':'report_release_results'):
+  (items.length===1?'begin_release':'begin_release_group');
+ semanticPreview={operation,params:JSON.parse(JSON.stringify(items.length===1?items[0]:{items})),draft};
+ const box=$('semantic-draft-preview');box.replaceChildren();
+ semanticText(box,'h4','Точная заявка · '+operation);
+ for(const item of items){
+  semanticText(box,'p',item.subject.targetId+' · '+(item.source?.sourceSha??'UNKNOWN')+
+   (draft.report?' · '+item.context+' · '+item.outcome:''));
+  if(draft.report)box.append(line('Сообщение',item.assertion),line('Окно',item.attemptId??'—'));
+ }
+ semanticText(box,'p','До отправки эффектов нет. Сервер повторно проверит scope, policy, источник и ревизии.');
+ $('semantic-submit-preview').hidden=false;
 }
 async function semanticPlan(){
- $('semantic-registry-result').textContent='';
+ const epoch=++semanticHistoryEpoch,session=csrf;
+ $('semantic-registry-result').replaceChildren();
  const data=await semanticRead('plan_batch',{items:semanticItems().map(r=>({subject:r.subject,source:r.desired.source}))});
+ if(epoch!==semanticHistoryEpoch||session!==csrf)return;
  const plan=data.data,box=$('semantic-registry-result');
  const status={PLAN_READY:'План рассчитан',STALE:'Исходники изменились',BLOCKED:'Есть ограничения',UNKNOWN:'Не хватает подтверждений'};
  semanticText(box,'h3',status[plan.status]??plan.status);
  if(plan.order.length)box.append(line('Порядок релиза',plan.order.map(s=>s.targetId+' · '+s.environment).join(' → ')));
  for(const target of plan.targets){
   semanticText(box,'h4',target.subject.targetId+' · '+target.subject.environment);
+  box.append(line('Источник',target.source.sourceSha),line('Artifact',target.source.artifactSha256??'UNKNOWN'));
   if(target.outstandingActions.length)box.append(line('Действия',target.outstandingActions.join(', ')));
   const procedure=semanticText(box,'p','Процедура ');
   if(/^docs\/[A-Za-z0-9_./-]+\.md(?:#[a-z0-9-]+)?$/.test(target.procedure)
@@ -1402,67 +1576,75 @@ async function semanticPlan(){
   box.append(line('Проверки',target.verification.join(', ')));
   semanticMaintenance(box,target.maintenance,target.restrictionDigest);
  }
- for(const group of plan.buildGroups)
-  box.append(line('Сборка',group.identity.buildUnitId+' · '+group.artifactState+' · '+
-   group.subjects.map(s=>s.targetId).join(', ')));
+ for(const group of plan.buildGroups){
+  box.append(line('Сборка',group.identity.buildUnitId+' · '+group.artifactState+' · '+group.subjects.map(s=>s.targetId).join(', ')));
+  if(group.affectedUnselected?.length)box.append(line('Затронуты вне выбора',group.affectedUnselected.map(s=>s.targetId+' · '+s.environment).join(', ')));
+ }
  for(const conflict of plan.windowConflicts)
   box.append(line('Раздельные окна',conflict.subjects.map(s=>s.targetId).join(', ')));
  for(const check of plan.checks){
-  if(!['PASS','NOT_APPLICABLE'].includes(check.status))
-   box.append(line(check.subject?.targetId??'Проверка',check.code+' · '+check.status));
+  box.append(line(check.subject?.targetId??'Проверка',check.code+' · '+check.status));
  }
+ semanticText(box,'p','План — только чтение; не является разрешением на установку.');
 }
-async function semanticSubmit(report){
- if(semanticBusy||semanticUnknown)return;
- const context=$('semantic-context').value;
- const time=report?$('semantic-observed-at').value:'';
- const observedAt=time?Math.floor(new Date(time).getTime()/1000):null;
- const evidenceDigests=report?[...new Set($('semantic-evidence').value.trim().split(/[\s,]+/).filter(Boolean))].sort():[];
- if((time&&(!Number.isSafeInteger(observedAt)||observedAt<0))||evidenceDigests.length>16||
-    evidenceDigests.some(digest=>!/^[a-f0-9]{64}$/.test(digest)))throw Error('Проверьте время и SHA256 свидетельств.');
- if(report&&context!=='release'&&semanticSelected.size!==1)throw Error('Для фактического внешнего источника выберите один компонент.');
- const items=semanticItems().map(r=>{
-  const p=semanticGuard(r);if(!report)return p;
-  const source=context==='release'?(r.activeAttempt?.verifiedSource??r.activeAttempt?.source??p.source):semanticActualSource();
-  if(context==='release'&&!source)throw Error('Нет точного источника релиза.');
-  if(context!=='release'&&r.activeAttempt&&context!=='historical')throw Error('Сначала разберите активное окно.');
-  return {...p,source,attemptId:context==='release'?r.activeAttempt?.attemptId??null:null,
-   context,outcome:$('semantic-outcome').value,
-   assertion:$('semantic-assertion').value,observedAt,evidenceDigests};
- });
- if(!items.length||items.length>20)throw Error('Выберите от 1 до 20 компонентов.');
- if(report&&!$('semantic-assertion').value.trim())throw Error('Укажите результат владельца.');
- const op=report?(items.length===1?'report_release_result':'report_release_results'):(items.length===1?'begin_release':'begin_release_group');
- const q=semanticRequest(op,items.length===1?items[0]:{items});semanticBusy=true;semanticControls();
+async function semanticSubmit(){
+ const preview=semanticPreview,draft=semanticDraft;
+ if(!preview||preview.draft!==draft||draft.session!==csrf||draft.epoch!==semanticEpoch||semanticBusy||semanticUnknown)
+  throw Error('Предпросмотр устарел. Подготовьте действие заново.');
+ const current=draft.entries.map(e=>draft.report?semanticReportItem(e):e.guard);
+ if(JSON.stringify(current.length===1?current[0]:{items:current})!==JSON.stringify(preview.params)){
+  semanticPreview=null;$('semantic-submit-preview').hidden=true;
+  throw Error('Данные формы изменились. Повторите предпросмотр.');
+ }
+ const q=semanticRequest(preview.operation,preview.params);
+ semanticBusy=true;semanticControls();$('semantic-submit-preview').disabled=true;
  try{
   const out=await api(semanticPrefix+'/submit',q,true);
   $('semantic-registry-result').textContent=out.state+' · '+out.requestId;
   if(out.state==='UNCERTAIN'||out.state==='DISPATCHED')semanticUnknown=out.requestId;
-  $('semantic-report-form').hidden=true;await refresh();
- }catch(err){semanticUnknown=q.requestId;$('semantic-registry-result').textContent='Не подтверждено: '+q.requestId+' · '+err.message+' · проверьте исходную заявку. Новый UUID не создаётся.';}
- finally{semanticBusy=false;semanticControls();}
- await semanticList();
+  closeSemanticDraft();
+ }catch(err){
+  const rejected=err.preEffect===true&&err.requestId===q.requestId&&[403,409].includes(err.httpStatus);
+  if(!rejected)semanticUnknown=q.requestId;
+  $('semantic-registry-result').textContent=(rejected?'Отклонено до эффекта: ':'Не подтверждено: ')+q.requestId+' · '+err.message+
+   (rejected?' · исправьте причину, затем подготовьте новое действие.':' · проверьте исходную заявку. Новый UUID не создаётся.');
+  closeSemanticDraft();
+ }finally{semanticBusy=false;$('semantic-submit-preview').disabled=false;semanticControls();}
+ // Failure of a subsequent refresh is not failure of an acknowledged submit.
+ await refresh();await semanticList();
 }
 $('semantic-registry-tab').onclick=action(async()=>{switchWorkspaceTab('semantic-registry');await semanticList();});
-$('semantic-board').onclick=action(async()=>{semanticView='list_components';await semanticList();});
-$('semantic-active').onclick=action(async()=>{semanticView='list_active_releases';await semanticList();});
+$('semantic-board').onclick=action(async()=>{if(semanticBusy)return;semanticView='list_components';await semanticList();});
+$('semantic-active').onclick=action(async()=>{if(semanticBusy)return;semanticView='list_active_releases';await semanticList();});
 $('semantic-filter').onchange=()=>semanticRender();
+$('semantic-select-all').onclick=action(()=>{
+ const allowed=semanticChecks.filter(check=>!check.disabled);
+ if(semanticSelected.size+allowed.filter(check=>!check.checked).length>20)throw Error('Выберите не более 20 компонентов.');
+ for(const check of allowed){if(!check.checked){check.checked=true;check.onchange();}}
+});
+$('semantic-clear-selection').onclick=()=>{semanticSelected.clear();for(const check of semanticChecks)check.checked=false;closeSemanticDraft();semanticControls();};
 $('semantic-next').onclick=action(()=>semanticList(true));
 $('semantic-maintenance').onclick=action(async()=>{
+ const epoch=++semanticHistoryEpoch,session=csrf;
  const box=$('semantic-registry-result');box.replaceChildren();
  const response=await semanticRead('get_maintenance_status',{repository:semanticCaps.repository});
+ if(epoch!==semanticHistoryEpoch||session!==csrf)return;
  const status=response.data;
  box.append(line('Состояние',status.status),line('State Freeze',status.stateFreeze===null?'Неизвестно':status.stateFreeze?'Активен':'Нет'));
+ if(status.holds===null||status.blockedOperations===null)semanticText(box,'p','Полные ограничения недоступны. Это не отсутствие блокировок.');
+ else if(!status.holds.length)semanticText(box,'p','Активные окна в подтверждённом scope отсутствуют.');
  for(const op of status.blockedOperations??[])box.append(line('Заблокировано',op.service+'.'+op.operation));
  for(const hold of status.holds??[]){
   semanticText(box,'h4',hold.subject.targetId+' · '+hold.subject.environment);
-  for(const note of hold.maintenance.notes)semanticText(box,'p',note);
+  box.append(line('Окно',hold.attemptId),line('Источник',hold.source.sourceSha));
+  semanticMaintenance(box,hold.maintenance,null);
  }
 });
 $('semantic-plan').onclick=action(semanticPlan);
-$('semantic-begin').onclick=action(()=>semanticSubmit(false));
-$('semantic-report').onclick=()=>{$('semantic-report-form').hidden=false;};
-$('semantic-context').onchange=()=>{$('semantic-actual-source').hidden=$('semantic-context').value==='release';};
+$('semantic-begin').onclick=action(()=>semanticOpenDraft(false));
+$('semantic-report').onclick=action(()=>semanticOpenDraft(true));
+$('semantic-draft-cancel').onclick=closeSemanticDraft;
+$('semantic-submit-preview').onclick=action(semanticSubmit);
 $('semantic-readback').onclick=action(async()=>{
  const ident=semanticUnknown;if(!ident)return;
  const row=await api('/v1/owner/requests/'+ident);
@@ -1470,7 +1652,7 @@ $('semantic-readback').onclick=action(async()=>{
  if(!['UNCERTAIN','DISPATCHED','APPROVED','PENDING'].includes(row.state)){semanticUnknown=null;await semanticList();}
  semanticControls();
 });
-$('semantic-report-confirm').onclick=action(()=>semanticSubmit(true));
+$('semantic-report-confirm').onclick=action(semanticPreparePreview);
 
 const paletteTokens=[['primary','Primary · основная кнопка'],['primary-text','Текст Primary'],['accent','Акцент'],['page','Общий фон'],['surface','Карточки и поля'],['text','Основной текст'],['muted','Вторичный текст'],['border','Границы'],['soft','Вторичный фон'],['selection','Выбранная строка'],['selection-border','Граница выбора'],['link','Ссылки'],['ok','Успех'],['warn','Предупреждение'],['bad','Ошибка'],['open-bg','Фон Open'],['closed-bg','Фон Merged'],['closed-text','Текст Merged'],['focus','Фокус клавиатуры']];
 const paletteDefaults={light:{'primary':'#356b50','primary-text':'#ffffff','accent':'#355f8b','page':'#f4f6f8','surface':'#fbfcfd','text':'#293442','muted':'#586677','border':'#d9e0e7','soft':'#eef2f6','selection':'#eaf1f8','selection-border':'#8ca9c8','link':'#315d89','ok':'#326849','warn':'#80571e','bad':'#a13d42','open-bg':'#e5eee7','closed-bg':'#ede9f2','closed-text':'#705781','focus':'#3b73a6'},dark:{'primary':'#36694e','primary-text':'#ffffff','accent':'#8aafcf','page':'#171c23','surface':'#1e252e','text':'#d5dde6','muted':'#a3afbf','border':'#37414e','soft':'#272f3a','selection':'#283b4c','selection-border':'#6587a7','link':'#9cbddd','ok':'#9bc5a8','warn':'#dfba80','bad':'#e1a1a1','open-bg':'#293e33','closed-bg':'#382e45','closed-text':'#c8b3db','focus':'#9cbddd'}};

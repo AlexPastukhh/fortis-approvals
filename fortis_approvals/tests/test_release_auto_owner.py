@@ -59,6 +59,45 @@ def run_read(fake):
 
 
 class AutoOwnerSourceTests(unittest.TestCase):
+    def test_ordinary_preparation_controller_adapter(self):
+        import os
+        import subprocess
+        pwsh=os.getenv('FORTIS_ORDINARY_PREPARATION_PWSH')
+        if not pwsh:self.skipTest('explicit isolated PowerShell fixture required')
+        result=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+            str(ROOT/'fortis_approvals/tests/ordinary_preparation_fixture.ps1')],
+            cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertIn('ORDINARY_PREPARE_DTO_MOUNTS_SEQUENCE_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARE_ROOT_ALIAS_PREWRITE_PASS',result.stdout)
+
+    def test_expanding_retains_incumbent_optional_owner_mounts(self):
+        admission=SOURCE.split('function Read-EnrollmentAdmission {',1)[1].split('\nfunction ',1)[0]
+        preview=SOURCE.split('function Read-ExpandingPremergeInput {',1)[1].split('\nfunction ',1)[0]
+        self.assertIn("if($PublisherVolume){$Mounts['/run/r7-publisher-activation']=$PublisherVolume}",admission)
+        self.assertIn("if($MachineVolume){$Mounts['/run/r7-machine-powershell']=$MachineVolume}",admission)
+        self.assertIn("(publisher_profile is not None)==p['publisherMounted']",admission)
+        self.assertIn("(machine_shell is not None)==p['machineMounted']",admission)
+        self.assertIn('(Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)',preview)
+        self.assertIn('(Image-MachinePowerShell-Preflight -ImageId $script:Image) -cne (Read-MachinePowerShellDigest $Source.runtime)',preview)
+        self.assertIn('$EnablePublisherMount -or $script:PublisherActivationVolume -cne (Read-PublisherActivationVolume $SourceForOwnerShell.runtime)',SOURCE)
+        self.assertIn('$RegistryCrashRecovery -or $PreserveApprovedRequest -or $EnablePublisherMount -or',SOURCE)
+        self.assertNotIn('RELEASE_EXPANDING_PUBLISHER_ACTIVE',SOURCE)
+
+    def test_successful_expanding_delivery_uses_paired_post_lifecycle(self):
+        primary=(ROOT/'fortis_approvals/deploy/Primary-Gateway.ps1').read_text()
+        post=primary.split('function Read-BootstrapPostContext {',1)[1].split('\nfunction ',1)[0]
+        promote=primary.split('function Promote-BootstrapPair {',1)[1].split('\nfunction ',1)[0]
+        resume=SOURCE.split('function Resume-Target {',1)[1].split('\nfunction ',1)[0]
+        for function in (post,promote):
+            self.assertIn("$Intent.ContainsKey('expanding')" if function==post else "$Context.intent.ContainsKey('expanding')",function)
+        self.assertIn('$Context.intent.check.binding.primaryPointerHash',promote)
+        self.assertIn('Read-BootstrapReceiver $Intent',resume)
+        self.assertIn('Assert-PairedFrozenSource $Intent',resume)
+        self.assertIn('Invoke-PairedReadOnlyFrozenProbe',resume)
+        self.assertIn('STAGED_TARGET_FROZEN',resume)
+        self.assertIn('primaryPointerHash=$PrimaryHash',SOURCE)
+
     def test_auto_check_reuses_protected_config_and_exact_scopes(self):
         for marker in (
             '[switch]$Auto','RELEASE_AUTO_MANUAL_ARGUMENTS_DENIED',
@@ -133,7 +172,26 @@ class AutoOwnerSourceTests(unittest.TestCase):
                         dispatch.index('Invoke-BootstrapPreparedTransition'))
         resume=SOURCE.split('\nfunction Resume-Target {',1)[1].split('\nfunction ',1)[0]
         self.assertIn('Assert-NativeRepoRead',resume)
-        self.assertIn("'probe-frozen'",resume)
+        self.assertIn('Invoke-PairedReadOnlyFrozenProbe $C $P $ProbeInput',resume)
+        helper=SOURCE.split('\nfunction Invoke-PairedReadOnlyFrozenProbe {',1)[1].split('\nfunction ',1)[0]
+        self.assertIn('from fortis_approvals.extensions.cli import frozen_probe',helper)
+        self.assertIn('readonly,volume-nocopy',helper)
+        self.assertIn("'container:'+$C.Id",helper)
+        self.assertLess(resume.index('Invoke-PairedReadOnlyFrozenProbe'),resume.index("Step 'ACTIVATE'"))
+
+    def test_paired_upstream_probe_precedes_nonce_record_and_stop(self):
+        dispatch=SOURCE[ SOURCE.index("Step 'SOURCE_STATE_PREFLIGHT_COMPLETE'"): ]
+        self.assertLess(dispatch.index('Assert-OrdinaryUpstreamBeforeStop $Source'),
+                        dispatch.index('Protect-Directory $Directory'))
+        self.assertLess(dispatch.index('Protect-Directory $Directory'),
+                        dispatch.index('Save-OrdinaryPreparedAttempt $Source'))
+        self.assertLess(dispatch.index('Save-OrdinaryPreparedAttempt $Source'),
+                        dispatch.index('Invoke-BootstrapPreparedTransition'))
+        helper=SOURCE.split('\nfunction Assert-OrdinaryUpstreamBeforeStop {',1)[1].split('\nfunction ',1)[0]
+        self.assertIn('PRESTOP_READ_PROBES_PASS',helper)
+        self.assertIn('PRESTOP_ALREADY_STOPPED_NO_PROBE',helper)
+        self.assertIn('Same-Json (Read-SuccessorPublication $Source).anchor $Publication',helper)
+        self.assertNotIn('Save-',helper)
 
     def test_successor_publication_keeps_pending_intent_until_exact_readback(self):
         publish=SOURCE.split('\nfunction Publish-SuccessorInterlock {',1)[1].split(

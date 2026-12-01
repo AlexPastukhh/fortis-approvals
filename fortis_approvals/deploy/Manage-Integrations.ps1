@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1. Owner-only review controller; tokens never enter argv.
 [CmdletBinding()]
 param(
-    [ValidateSet('Apply','Credential','Check','Return','Backup','Promote','SelfTest','RegistrySourceDigest','BackupCleanup','ReleaseStateCleanup')][string]$Action='Check',
+    [ValidateSet('Apply','Credential','Check','Return','Backup','Promote','SelfTest','RegistrySourceDigest','ReadEnrollmentAdmission','PreviewEnrollment','PrepareOrdinary','BackupCleanup','ReleaseStateCleanup')][string]$Action='Check',
     [string]$Config='', [string]$Image='', [string]$SourceSha='', [string]$CheckedImageRecord='', [string]$CurrentRecord='',
     [string]$AttemptRecord='', [string]$CredentialName='', [switch]$Rotate,
     [string]$EmergencyRescueImage='', [string]$EmergencyRescueArchiveSha256='',
@@ -17,12 +17,17 @@ param(
     [string]$CorrectiveRegistryImage='', [string]$CorrectiveRegistryProfileSha256='',
     [switch]$Bootstrap289, [string]$BootstrapRegistryImage='', [string]$BootstrapRegistryProfileSha256='',
     [string]$BootstrapReviewSha256='', [string]$BootstrapEvidenceSha256='', [string]$BootstrapReviewProofRecord='',
-    [string]$SuccessorRegistryImage='', [string]$SuccessorRegistryProfileSha256=''
+    [string]$SuccessorRegistryImage='', [string]$SuccessorRegistryProfileSha256='', [string]$ExpandingEnrollmentRecord='',
+    [string]$EnrollmentPreviewRecord='', [string]$EnrollmentPreviewSha256='',
+    [string]$OrdinaryPeerKeySha256='', [string]$OrdinaryFrameKeySha256='',
+    [string]$IncumbentAdmissionRecord='', [string]$IncumbentAdmissionSha256=''
 )
 $script:ReleaseClock=[Diagnostics.Stopwatch]::StartNew()
 $script:RegistryDelivery=$null
 $script:CorrectivePair=$null
 $script:BootstrapPair=$null
+$script:ExpandingCheck=$null
+$script:ExpandingReceipt=$null
 $ForwardParameters=@{}+ $PSBoundParameters
 . (Join-Path $PSScriptRoot 'Run-GitHub-Pilot-E2E.ps1') -Mode Functions
 # Windows PowerShell 5.1 only. Strict JSON DTO for Gateway release records.
@@ -972,7 +977,16 @@ function State-Helper {
     $SeedInterlock=$Payload.action -ceq 'successor_interlock_seed'
     $BeginIntent=$Payload.action -ceq 'successor_begin_intent'
     $LatestPublication=$PublishInterlock -and $Payload -is [Collections.IDictionary] -and $Payload.Contains('latest')
-    if($SeedInterlock){
+    if($Payload.action -cin @('expanding_gateway_return','expanding_sync_readback')){
+        $Count=if($Payload.action -ceq 'expanding_gateway_return' -and $Payload.targetPresent){4}else{2}
+        if($Root -or $Mounts.Count -ne $Count -or
+           $Mounts[1] -cnotmatch '^type=volume,source=fortis-github-pilot-state-[0-9a-f]{32},target=/source,readonly,volume-nocopy$' -or
+           ($Count -eq 4 -and $Mounts[3] -cnotmatch '^type=volume,source=fortis-github-pilot-state-[0-9a-f]{32},target=/target,readonly,volume-nocopy$')){
+            throw 'RELEASE_EXPANDING_RETURN_MOUNT_INVALID'
+        }
+    }elseif($Payload.action -ceq 'expanding_cancel_plan'){
+        if($Root -or $Mounts.Count){throw 'RELEASE_EXPANDING_RETURN_MOUNT_INVALID'}
+    }elseif($SeedInterlock){
         if(-not $Root -or $Mounts.Count -ne 6 -or
            $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock,target=/run/r7-maintenance-source,readonly,volume-nocopy' -or
            $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy' -or
@@ -1024,12 +1038,12 @@ function State-Helper {
         # inspect + byte-preserved copy/fsync + before/after hash over native
         # artifacts (1.8 GiB observed). Finite 30m only for protected clone.
         $Native['WaitTimeoutMs']=1800000
-    } elseif($Payload.action -cin @('inspect','uncertain_growth_snapshot','uncertain_growth_review','successor_freeze_inspect','successor_freeze_apply_verify')){
+    } elseif($Payload.action -cin @('inspect','uncertain_growth_snapshot','uncertain_growth_review','successor_freeze_inspect','successor_freeze_apply_verify','expanding_gateway_return','expanding_sync_readback')){
         # SQLite integrity_check plus SHA256 of every retained artifact. The
         # general Docker/PowerShell helper limit remains 120s elsewhere.
         $Native['WaitTimeoutMs']=900000
     }
-    $TimedAction=$Payload.action -cin @('inspect','clone','uncertain_growth_snapshot','uncertain_growth_review','successor_freeze_inspect','successor_freeze_apply_verify')
+    $TimedAction=$Payload.action -cin @('inspect','clone','uncertain_growth_snapshot','uncertain_growth_review','successor_freeze_inspect','successor_freeze_apply_verify','expanding_gateway_return','expanding_sync_readback')
     if($TimedAction){Write-ReleaseTiming ('HELPER_'+$Payload.action.ToUpperInvariant()+'_BEGIN')}
     try {
         $Output=Private-Process ($Arguments+$Mounts+@('--entrypoint','python',$script:Image,'-I','-B','-c',$Wrapper)) (ConvertTo-Json -InputObject $Payload -Depth 25 -Compress) @Native
@@ -1456,6 +1470,9 @@ function Read-BootstrapFrozenIntent {
     # attempt pointer, never mutable arguments or a fresh synthetic GO.
     $Attempt=Read-Private $script:RecordPath
     $Check=Read-Private $CheckPath
+    if($Attempt.PSObject.Properties['expandingHandover']){
+        return (Read-ExpandingFrozenIntent $Source $CheckPath $CheckHash $Attempt $Check -Returning:$Returning -Runtime:$Runtime)
+    }
     if($Attempt.PSObject.Properties['ordinaryHandover']){
         return (Read-OrdinaryFrozenIntent $Source $CheckPath $CheckHash $Attempt $Check -Returning:$Returning -Runtime:$Runtime)
     }
@@ -1567,6 +1584,54 @@ function Read-OrdinaryFrozenIntent {
     return @{attempt=$Attempt;check=$Check;pair=$Pair;go=$Go;ordinary=@{
         intent=$Context.intent;begin=$Context.begin;check=$Check.maintenanceSeal;sourceReceipt=$Check.sourceReceipt;stop=$Stop}
         context=$Context}
+}
+
+
+function Assert-OrdinaryUpstreamBeforeStop {
+    param($Source,$Check,$Stop,$Target,[switch]$Expanding)
+    $Rows=Read-OrdinarySuccessorSource $Source -PublicationRecovery
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    $Allowed=if($Expanding){@('NORMAL')}else{@('CHECK_SEALED','APPLY_STOP')}
+    if($Publication.state -cne 'Committed' -or
+       $Publication.record.phase -cnotin $Allowed -or
+       ($Expanding -and (-not $Check.binding.expandingCheck -or
+         -not (Same-ExpandingJson $Publication.record $Check.binding.expandingCheck.normal) -or
+         $Publication.digest -cne $Check.binding.expandingCheck.authorization.normalDigest -or
+         $null -ne $Publication.registryDigest)) -or
+       $Check.binding.image -cne $Target.image -or
+       $Check.binding.configurationDigest -cne $Target.configurationDigest -or
+       $Check.binding.vaultVolume -cne $Target.vaultVolume -or
+       $Stop.targetImageId -cne $Target.image){
+        throw 'RELEASE_PRESTOP_PROBE_SCOPE'
+    }
+    if($Rows.gateway.State.Status -ceq 'exited'){
+        # A previous physically stopped source is a recovery path, not a
+        # fresh upstream PASS. Do not start it merely for this probe.
+        if($Expanding -or $Publication.record.phase -cne 'APPLY_STOP'){throw 'RELEASE_PRESTOP_PROBE_SCOPE'}
+        Write-Host 'FORTIS_RELEASE_PRESTOP_ALREADY_STOPPED_NO_PROBE'
+        return
+    }
+    if($Rows.registry.State.Status -cne 'running' -or $Rows.gateway.State.Status -cne 'running'){
+        throw 'RELEASE_PRESTOP_PROBE_SCOPE'
+    }
+    $P=$Source.runtime
+    $Release=Read-Private $Source.path
+    $Original=@(foreach($Item in (ConvertFrom-Json -InputObject $Release.probes)){$Item})
+    $Requested=@(foreach($Item in (ConvertFrom-Json -InputObject $Target.probes)){$Item})
+    if(-not (Same-Json $Original $Requested)){throw 'RELEASE_FROZEN_PROBE_SET_CHANGED'}
+    $InputText=ConvertTo-Json -Compress -Depth 20 @{
+        configurationDigest=$Target.configurationDigest;interlockDigest=$Publication.digest
+        profileDigest=$P.registryProfileDigest;probes=$Requested}
+    $Pins=@{nonce=$P.releaseNonce;sourceDigest=(Image-Registry-Source-Digest -ImageId $P.image)
+        profileDigest=$P.registryProfileDigest;configurationDigest=$Release.configurationDigest;configuration=$P.extensionsConfig}
+    Step 'PRESTOP_UPSTREAM_READ'
+    $Before=@{source=$Pins;target=$Target}
+    if($Expanding){$Before['normalDigest']=$Publication.digest}
+    $Probe=Invoke-PairedReadOnlyFrozenProbe $Rows.gateway $P $InputText -BeforeStop $Before
+    if($Probe.status -cne 'PRESTOP_READ_PROBES_PASS' -or $Probe.count -ne $Requested.Count -or
+       -not (Same-Json (Read-SuccessorPublication $Source).anchor $Publication)){
+        throw 'RELEASE_PRESTOP_PROBE_UNCONFIRMED'
+    }
 }
 
 function Save-OrdinaryPreparedAttempt {
@@ -1758,7 +1823,12 @@ function Invoke-BootstrapPreparedTransition {
     # the existing Gateway controller must consume the returned delivery.
     $Source=$script:R.source;$Path=$script:R.bootstrapCheckRecord;$Hash=$script:R.bootstrapCheckHash
     $Sealed=$null
-    if(-not $script:R.PSObject.Properties['bootstrapMaterials']){
+    if($script:R.PSObject.Properties['expandingHandover']){
+        if(-not $script:R.PSObject.Properties['bootstrapReceiver']){
+            $Material=Prepare-ExpandingFrozenPair $Source $Path $Hash
+            $Sealed=$Material
+        }else{$Material=$script:R.bootstrapMaterials}
+    }elseif(-not $script:R.PSObject.Properties['bootstrapMaterials']){
         Stop-BootstrapSourcePair $Source $Path $Hash
         if(-not $script:R.PSObject.Properties['ordinaryHandover']){
             $null=Invoke-BootstrapFrozenPair $Source $Path $Hash
@@ -1840,7 +1910,7 @@ function Publish-BootstrapFrozenPhases {
 
 function Assert-PairedFrozenSource {
     param($Intent,$Source,[string[]]$CandidateIds=@())
-    if($Intent.ContainsKey('ordinary')){
+    if($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding')){
         $null=Read-OrdinarySuccessorSource $Source -Frozen -CandidateIds $CandidateIds
     }else{$null=Read-BootstrapSeedSource $Source}
 }
@@ -2077,7 +2147,7 @@ function Read-BootstrapReceiver {
         $Allowed+=@($GatewayId)
     }
     Assert-CorrectiveTargetHolders $P.registryReleaseNonce $Allowed -PreparedProfiles
-    if($Intent.ContainsKey('ordinary')){
+    if($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding')){
         if($Returning){
             $Original=Read-Private $Intent.attempt.source.path
             $Allowed+=@($Intent.attempt.source.runtime.pilotId,$Original.bootstrapReceiver.id)
@@ -2093,7 +2163,7 @@ function Start-BootstrapReceiver {
     if(-not $M -or -not $B -or $M.generation -cne $Intent.go.targetGeneration -or
        -not (Same-Json $M.handoff $B.phasePlan.handoff)){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_FINAL_MATERIAL_CHANGED'}
     Assert-Release-Production
-    if(-not $Intent.ContainsKey('ordinary')){$null=Read-BootstrapSeedSource $Source}
+    if(-not ($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding'))){$null=Read-BootstrapSeedSource $Source}
     $Publication=(Read-SuccessorPublication $Source).anchor
     $Stop=$B.phasePlan.records[3];$Next=$B.phasePlan.records[4]
     if($Publication.registryDigest -cne $B.registryDigest -or
@@ -2111,7 +2181,8 @@ function Start-BootstrapReceiver {
         # writer or holder. Re-entry must re-read both roots instead.
         if($Sealed){
             if(-not (Same-Json $Sealed $M)){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_FINAL_MATERIAL_CHANGED'}
-        } else {$null=Seal-BootstrapFinalProfiles $Source $CheckPath $CheckHash}
+        } elseif($Intent.ContainsKey('expanding')){$null=Seal-ExpandingFinalProfiles $Source $CheckPath $CheckHash}
+        else {$null=Seal-BootstrapFinalProfiles $Source $CheckPath $CheckHash}
         $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash
         $Saved=[pscustomobject][ordered]@{name=('fortis-registry-successor-'+$P.registryReleaseNonce.Replace('-',''))
             image=$Intent.pair.registryImage;profileDigest=$M.registryProfileDigest;generation=$M.generation
@@ -2121,7 +2192,7 @@ function Start-BootstrapReceiver {
         $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash
     }
     $C=Read-BootstrapReceiver $Intent
-    if($Intent.ContainsKey('ordinary')){
+    if($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding')){
         $Ids=if($C){@($C.Id)}else{@()}
         Assert-PairedFrozenSource $Intent $Source -CandidateIds $Ids
     }
@@ -2186,6 +2257,11 @@ function Start-BootstrapReceiver {
     Assert-OnlyWriter $Source.runtime.stateVolume
     $Delivery=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Digest -LatestPin -IncumbentVolume $Source.runtime.stateVolume -ExpectedExisting $Intent.pair.checked.gateway.companion
     $Checkpoint=$Delivery.registryCheckpoint;$Checked=$Intent.pair.checked.registry.checkpoint
+    if($Intent.ContainsKey('expanding') -and
+       ($Delivery.sourceDelivery.device -ne $Intent.expanding.roots.evidence.device -or
+        $Delivery.sourceDelivery.inode -ne $Intent.expanding.roots.evidence.inode)){
+        throw 'RELEASE_EXPANDING_RECEIVER_ROOT_CHANGED'
+    }
     if($Delivery.profileDigest -cne $M.gatewayProfileDigest -or
        $Delivery.generation -cne $M.generation -or $Delivery.maintenancePhase -cne 'STAGED_TARGET_FROZEN' -or
        $Delivery.sourceDelivery.policyAuthorityDigest -cne $Intent.pair.checked.registry.binding.authorityDigest -or
@@ -2221,7 +2297,7 @@ function Assert-BootstrapNoReceiver {
     # This Return is only for the pre-receiver boundary. Never guess a
     # candidate identity after a lost create/start ACK, or discard a marker.
     Assert-CorrectiveTargetHolders $P.registryReleaseNonce @() -PreparedProfiles
-    if($Intent.ContainsKey('ordinary')){
+    if($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding')){
         $Source=$Intent.attempt.source;$Original=Read-Private $Source.path
         Assert-ReleaseVolumeHolders @($P.stateVolume) @() 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
         Assert-OperationalMaintenanceHolders $Source @($Source.runtime.pilotId,$Original.bootstrapReceiver.id) 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_REQUIRES_REVIEW'
@@ -2488,8 +2564,9 @@ function Return-BootstrapPreparedPair {
     $Source=$script:R.source
     $Intent=Read-BootstrapFrozenIntent $Source $script:R.bootstrapCheckRecord $script:R.bootstrapCheckHash -Returning
     Assert-Release-Production
-    $Ordinary=$Intent.ContainsKey('ordinary')
-    if(-not $Ordinary){
+    $Ordinary=$Intent.ContainsKey('ordinary');$Expanding=$Intent.ContainsKey('expanding')
+    if($Expanding){Assert-CorrectiveGateAbsent $Intent.attempt.runtime}
+    if(-not ($Ordinary -or $Expanding)){
     $null=Read-BootstrapSeedSource $Source -Transition
     $Original=(Read-Private $Source.path).correctivePair
     $Gateway=Container $Source.runtime.pilotId
@@ -2505,10 +2582,10 @@ function Return-BootstrapPreparedPair {
     $GatewayId=if($Candidate){$Candidate.Id}else{''}
     $Receiver=$null
     if($Intent.attempt.PSObject.Properties['bootstrapReceiver']){
-        if($Ordinary){$Receiver=Read-BootstrapReceiver $Intent -GatewayId $GatewayId -Returning}
+        if($Ordinary -or $Expanding){$Receiver=Read-BootstrapReceiver $Intent -GatewayId $GatewayId -Returning}
         else{$Receiver=Read-BootstrapReceiver $Intent -GatewayId $GatewayId}
     }
-    if($Ordinary){
+    if($Ordinary -or $Expanding){
         $Ids=@($GatewayId);if($Receiver){$Ids+=@($Receiver.Id)}
         $Rows=Read-OrdinarySuccessorSource $Source -PublicationRecovery -CandidateIds $Ids
         $Gateway=$Rows.gateway;$Registry=$Rows.registry
@@ -2533,7 +2610,9 @@ function Return-BootstrapPreparedPair {
         }
         if($Receiver.State.Status -cnotin @('created','exited')){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'}
     } else {Assert-BootstrapNoReceiver $Intent -Returning}
-    if($Ordinary){
+    if($Expanding){
+        Restore-ExpandingSourcePair $Intent $Rows $Candidate $Receiver
+    }elseif($Ordinary){
         Restore-OrdinarySourcePair $Intent $Rows $Ids
     }elseif($Intent.attempt.phase -ceq 'Returned'){
         # A lost final record ACK needs readback, not a second Return
@@ -2575,7 +2654,7 @@ function Return-BootstrapPreparedPair {
     }
     Assert-Release-Production
     if($Receiver){
-        $Retained=if($Ordinary){Read-BootstrapReceiver $Intent -GatewayId $GatewayId -Returning}
+        $Retained=if($Ordinary -or $Expanding){Read-BootstrapReceiver $Intent -GatewayId $GatewayId -Returning}
             else{Read-BootstrapReceiver $Intent -GatewayId $GatewayId}
         if($Retained.Id -cne $Receiver.Id -or $Retained.State.Status -cnotin @('created','exited')){
             throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'
@@ -2590,7 +2669,8 @@ function Return-BootstrapPreparedPair {
     # bootstrap; exact review/resolution is required, not blind re-seed.
     $script:R=Read-Private $script:RecordPath
     if($script:R.phase -cne 'Returned'){$script:R.phase='Returned';Save -FlushToDisk}
-    if($Ordinary){Write-Host 'FORTIS_SUCCESSOR_ORDINARY_RETURNED_RECOVERY_HOLD'}
+    if($Expanding){Write-Host 'FORTIS_SUCCESSOR_EXPANDING_RETURNED_ORIGINAL_NORMAL'}
+    elseif($Ordinary){Write-Host 'FORTIS_SUCCESSOR_ORDINARY_RETURNED_RECOVERY_HOLD'}
     else{Write-Host 'FORTIS_SUCCESSOR_BOOTSTRAP_RETURNED_SOURCE_ONLY'}
 }
 
@@ -2792,7 +2872,14 @@ function Assert-BootstrapGatewayLifecycleSelfTest {
             switch($Command[0]){
                 'gate-status' {return @{active=$Fixture.gate;configurationDigest=$Digest}}
                 'catalog' {return @{configurationDigest=$Digest;operations=@()}}
-                'probe-frozen' {
+                'activate' {
+                    if(-not $Root -or -not $script:R.probesPassed -or $Fixture.gate){throw 'FIXTURE_ACTIVATION_ORDER'}
+                    $Fixture.events.Add('activate');$Fixture.gate=$true;throw 'FIXTURE_ACTIVATION_ACK_LOST'}
+                default {throw 'FIXTURE_CLI_COMMAND'}
+            }}
+        function Invoke-PairedReadOnlyFrozenProbe {param($C,$P,$InputText)
+            if($C.Id -cne $Gid -or $Fixture.rows[$Gid].State.Status -cne 'running'){
+                throw 'FIXTURE_CLI_ID'}
                     $ProbeArgs=ConvertFrom-Json -InputObject $InputText
                     if($ProbeArgs.interlockDigest -cne $Delivery.sourceDelivery.interlockDigest -or
                        $ProbeArgs.profileDigest -cne $Delivery.profileDigest -or $ProbeArgs.configurationDigest -cne $Digest -or
@@ -2800,12 +2887,7 @@ function Assert-BootstrapGatewayLifecycleSelfTest {
                         throw 'FIXTURE_FROZEN_PROBE_INPUT'}
                     if($Fixture.failProbe){throw 'FIXTURE_PROBE_FAILED'}
                     return @{status='READ_PROBES_PASS';count=$Fixture.expectedProbes.Count}
-                }
-                'activate' {
-                    if(-not $Root -or -not $script:R.probesPassed -or $Fixture.gate){throw 'FIXTURE_ACTIVATION_ORDER'}
-                    $Fixture.events.Add('activate');$Fixture.gate=$true;throw 'FIXTURE_ACTIVATION_ACK_LOST'}
-                default {throw 'FIXTURE_CLI_COMMAND'}
-            }}
+        }
         function Repo-JSON {param($Code)
             if($Code -match 'list_branches'){return @{nativeCapabilities=$true;githubRead=$true}}
             return @{configurationDigest=$Digest}
@@ -3896,7 +3978,7 @@ function Assert-SuccessorRuntimeDeliverySelfTest {
     Write-Host 'FORTIS_SUCCESSOR_RUNTIME_DELIVERY_SELFTEST_PASS'
 }
 function Publish-SuccessorLatestInterlock {
-    param($Source,$Next,$Loaded,$RegistryDigest)
+    param($Source,$Next,$Loaded,$RegistryDigest,$Cancellation=$null)
     # The caller owns the existing exclusive controller lock and has
     # independently verified the exact phase/hold evidence. The second
     # volume is only a projection, never the authoritative host record.
@@ -3906,6 +3988,24 @@ function Publish-SuccessorLatestInterlock {
         throw 'RELEASE_SUCCESSOR_LATEST_PIN_INVALID'
     }
     $AlreadyCommitted=($Anchor.state -ceq 'Committed' -and (Same-Json $Anchor.record $Next))
+    # A cancellation is carried only in the protected host intent. The
+    # projection and the old Registry/Gateway NORMAL record are unchanged.
+    # Reconciliation of the exact Pending/Committed transition retains the
+    # proof; the next ordinary publication never inherits it.
+    $SavedCancellation=if($Anchor -is [Collections.IDictionary]){$Anchor['cancellation']}
+        else{$Field=$Anchor.PSObject.Properties['cancellation'];if($Field){$Field.Value}}
+    if($AlreadyCommitted -or $Anchor.state -ceq 'Pending'){
+        if($Cancellation -and (-not $SavedCancellation -or -not (Same-Json $SavedCancellation $Cancellation))){
+            throw 'RELEASE_SUCCESSOR_PUBLICATION_INTENT_CHANGED'
+        }
+        $Cancellation=$SavedCancellation
+    }
+    if($Cancellation -and ($Next.phase -cne 'NORMAL' -or $null -ne $RegistryDigest -or
+        $Cancellation.authorization.sourceRecordDigest -cne $Source.hash.ToLowerInvariant())){
+        throw 'RELEASE_SUCCESSOR_PUBLICATION_INTENT_CHANGED'
+    }
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
     if($AlreadyCommitted){
         if($Anchor.registryDigest -cne $RegistryDigest -or $null -eq $Anchor.previous){
             throw 'RELEASE_SUCCESSOR_PUBLICATION_INTENT_CHANGED'
@@ -3927,15 +4027,28 @@ function Publish-SuccessorLatestInterlock {
                     throw 'RELEASE_SUCCESSOR_PUBLICATION_UNCONFIRMED'
                 }
             }
-            Write-Private $Loaded.path ([ordered]@{schema=$Anchor.schema;state='Pending';sourceRecordHash=$Source.hash
+            $Pending=[ordered]@{schema=$Anchor.schema;state='Pending';sourceRecordHash=$Source.hash
                 record=$Previous;digest=$Anchor.digest;registryDigest=$PriorRegistryDigest;next=$Next
-                nextRegistryDigest=$RegistryDigest}) -FlushToDisk
+                nextRegistryDigest=$RegistryDigest}
+            if($Cancellation){
+                # Reject a malformed or unrelated exceptional transition
+                # before persisting the host Pending intent. This uses the
+                # real helper's read-only compare and transition validation.
+                $Probe=State-Helper @{action='successor_interlock_publish';mode='readback';previous=$Previous;next=$Next
+                    latest=@{previousRegistryDigest=$PriorRegistryDigest;nextRegistryDigest=$RegistryDigest}
+                    cancellation=$Cancellation} $Mounts -Root
+                if($Probe.position -cne 'PREVIOUS' -or $Probe.digest -cne $Anchor.digest -or
+                   $Probe.latest.state -cne 'Committed' -or $Probe.latest.interlockDigest -cne $Anchor.digest){
+                    throw 'RELEASE_SUCCESSOR_PUBLICATION_UNCONFIRMED'
+                }
+                $Pending['cancellation']=$Cancellation
+            }
+            Write-Private $Loaded.path $Pending -FlushToDisk
         }
     }
-    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,volume-nocopy',
-        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
     $Payload=@{action='successor_interlock_publish';mode='readback';previous=$Previous;next=$Next
         latest=@{previousRegistryDigest=$PriorRegistryDigest;nextRegistryDigest=$RegistryDigest}}
+    if($Cancellation){$Payload['cancellation']=$Cancellation}
     $Actual=State-Helper $Payload $Mounts -Root
     if($Actual.position -ceq 'PREVIOUS' -and -not $AlreadyCommitted -and
        $Actual.digest -ceq $Anchor.digest -and $Actual.phase -ceq $Previous.phase){
@@ -3956,6 +4069,7 @@ function Publish-SuccessorLatestInterlock {
         $Committed=[ordered]@{schema=$Anchor.schema;state='Committed';sourceRecordHash=$Source.hash
             record=$Next;digest=$Actual.digest;registryDigest=$RegistryDigest;previous=$Previous
             previousRegistryDigest=$PriorRegistryDigest}
+        if($Cancellation){$Committed['cancellation']=$Cancellation}
         Write-Private $Loaded.path $Committed -FlushToDisk
         if(-not (Same-Json (Read-Private $Loaded.path) $Committed)){throw 'RELEASE_SUCCESSOR_PUBLICATION_UNCONFIRMED'}
     }
@@ -4047,13 +4161,14 @@ function Assert-SuccessorLatestPublicationSelfTest {
 }
 
 function Publish-SuccessorInterlock {
-    param($Source,$Next,$RegistryDigest=$null)
+    param($Source,$Next,$RegistryDigest=$null,$Cancellation=$null)
     # The existing owner controller lock and phase admission cover this call.
     $Loaded=Read-SuccessorPublication $Source
     $Anchor=$Loaded.anchor
     if($Anchor.schema -ceq 'fortis-successor-maintenance-publication-v2'){
-        return (Publish-SuccessorLatestInterlock $Source $Next $Loaded $RegistryDigest)
+        return (Publish-SuccessorLatestInterlock $Source $Next $Loaded $RegistryDigest $Cancellation)
     }
+    if($Cancellation){throw 'RELEASE_SUCCESSOR_PUBLICATION_INTENT_CHANGED'}
     $AlreadyCommitted=($Anchor.state -ceq 'Committed' -and (Same-Json $Anchor.record $Next))
     if($AlreadyCommitted){
         $Previous=$Anchor.previous
@@ -4130,6 +4245,15 @@ function Assert-SuccessorPublicationSelfTest {
 }
 function Read-SuccessorMaintenanceContext {
     param($Source)
+    if($ExpandingEnrollmentRecord){
+        $A=(Read-SuccessorPublication $Source).anchor
+        if($Action -cnotin @('Check','Apply') -or $A.state -cne 'Committed' -or
+           $A.record.phase -cne 'NORMAL' -or $A.record.generation -cne $Source.runtime.maintenanceGeneration -or
+           (Test-Path -LiteralPath (Join-Path $ReleaseBase ('maintenance-'+$Source.runtime.runId+'.json')))){
+            throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+        }
+        return
+    }
     if($Bootstrap289){
         # The static #289 source cannot acknowledge operational DRAINING.
         # The one protected bootstrap uses physical exclusion before seed;
@@ -5662,6 +5786,1139 @@ function Read-OrdinarySuccessorSource {
     return @{gateway=$G;registry=$R;receiver=$Receiver}
 }
 
+# First expansion only: existing protected Check/Apply/Return, not the
+# ordinary live begin route. New roots must already be owner-provisioned.
+function Invoke-ExpandingRegistryHelper {
+    param($Source,$Spec,$Authorization,$Normal,$Artifacts,$Roots,
+          [ValidateSet('Check','State','Registry','Preview')][string]$Role,$First=$null,[switch]$VerifyOnly,$Receipt=$null)
+    $OldId=$Source.runtime.registryReleaseNonce.Replace('-','')
+    $Id=$Authorization.targetNonce.Replace('-','')
+    $ImageId='sha256:'+$Artifacts.registry
+    $OldState='fortis-registry-state-e13b-'+$OldId
+    $OldConfig='fortis-registry-config-e13b-'+$OldId
+    $State='fortis-registry-state-e13b-'+$Id
+    $Config='fortis-registry-config-e13b-'+$Id
+    $Evidence=if($Role -ceq 'Preview'){'fortis-registry-enrollment-preview-'+$Id}else{'fortis-registry-enrollment-'+$Id}
+    $Keys='fortis-registry-next-keys-'+$Id
+    $Reserve='fortis-registry-bootstrap-backup-'+$Id
+    $Validator='fortis-registry-source-'+$Id
+    $Socket='fortis-registry-read-'+$Id
+    $DeliveryEvidence='fortis-registry-source-evidence-'+$Id
+    $Mounts=@(
+        "type=volume,source=$OldState,target=/run/fortis-registry-state,readonly,volume-nocopy",
+        "type=volume,source=$OldConfig,target=/run/fortis-registry-runtime,readonly,volume-nocopy",
+        "type=volume,source=$Evidence,target=/run/fortis-registry-enrollment,readonly,volume-nocopy",
+        "type=volume,source=$Validator,target=/run/fortis-registry-source,readonly,volume-nocopy",
+        "type=volume,source=$Keys,target=/run/fortis-registry-next-keys,readonly,volume-nocopy",
+        'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+    $Access=if($Role -ceq 'State' -and -not $VerifyOnly){''}else{',readonly'}
+    $Mounts+=@("type=volume,source=$State,target=/state-target,volume-nocopy$Access")
+    if($Role -cne 'State'){
+        $Access=if($Role -ceq 'Registry' -and -not $VerifyOnly){''}else{',readonly'}
+        $Mounts+=@("type=volume,source=$Config,target=/target,volume-nocopy$Access")
+    }
+    if($Role -cin @('Check','Preview')){$Mounts+=@("type=volume,source=$Reserve,target=/reserve,readonly,volume-nocopy")}
+    if($Role -cne 'State'){$Mounts+=@(
+        "type=volume,source=$Socket,target=/run/fortis-registry-read,readonly,volume-nocopy",
+        "type=volume,source=$DeliveryEvidence,target=/run/fortis-registry-source-evidence,readonly,volume-nocopy")}
+    foreach($Mount in $Mounts){Assert-Volume (($Mount -split ',')[1].Substring(7))}
+    foreach($V in @($State,$Config,$Evidence,$Keys,$Reserve,$Validator,$Socket,$DeliveryEvidence)){Assert-Volume $V;Assert-OnlyWriter $V}
+    Assert-ReleaseVolumeHolders @($Evidence,$Keys,$Reserve) @() 'RELEASE_EXPANDING_MATERIAL_HOLDER_CHANGED'
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only',
+        '--user','20002:20002','--cap-drop','ALL','--security-opt','no-new-privileges:true',
+        '--pids-limit','32','--memory','1024m',
+        '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=640m,uid=20002,gid=20002,mode=0700')
+    foreach($Mount in $Mounts){$Args+=@('--mount',$Mount)}
+    $Args+=@($ImageId)
+    $OldProfile=(Read-Private $Source.path).bootstrapReceiver.profileDigest
+    $Payload=@{role=$Role;spec=$Spec;authorization=$Authorization;normal=$Normal;artifacts=$Artifacts
+        roots=$Roots;first=$First;verifyOnly=[bool]$VerifyOnly;profile=$OldProfile;sourceReceipt=$Receipt}
+    $Code=@'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.registry.owner_functional_v1_bootstrap import (
+    preview_expanding_registry,inspect_expanding_registry,expanding_pair_material,prepare_expanding_registry_material,inspect_expanding_receiver_roots)
+from fortis_approvals.r7_registry_reader_mount import inspect_bootstrap_empty_profile_target
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+p=json.load(sys.stdin);s=p['spec'];a=p['authorization']
+if p['role'] in ('Check','Preview'):
+    if p['role']=='Preview':
+        r=preview_expanding_registry(p['profile'],normal=p['normal'],spec=s,gateway=p['first'])
+    else:
+        r=inspect_expanding_registry(p['profile'],normal=p['normal'],
+        review_digest=s['reviewDigest'],evidence_digest=s['evidenceDigest'],
+        source_sha=a['sourceSha'],gateway_receipt=p['sourceReceipt'],
+        peer_key_digest=s['peerKeyDigest'],frame_key_digest=s['frameKeyDigest'])
+    r['roots']={'registry':inspect_bootstrap_empty_profile_target(),
+                'state':inspect_bootstrap_empty_profile_target(Path('/state-target')),
+                'backup':inspect_bootstrap_empty_profile_target(Path('/reserve')),
+                **inspect_expanding_receiver_roots(r['profile'])}
+elif p['role']=='State':
+    r=expanding_pair_material(p['profile'],authorization=a,normal=p['normal'],
+        artifacts=p['artifacts'],expected_target=p['roots']['state'],verify_only=p['verifyOnly'])
+else:
+    f=p['first'];auth=f['authorization']
+    enrollment={**s['enrollment'],'edge':{'reviewDigest':auth['reviewDigest'],
+        'evidenceDigest':auth['evidenceDigest'],'sourceReceipt':auth['edgeReceipt'],
+        'predecessorAuthorityDigest':auth['predecessorAuthorityDigest']}}
+    r=prepare_expanding_registry_material(p['profile'],first=f,enrollment=enrollment,
+        peer_key_digest=s['peerKeyDigest'],frame_key_digest=s['frameKeyDigest'],
+        expected_state=p['roots']['state'],expected_target=p['roots']['registry'],
+        verify_only=p['verifyOnly'])
+    sc.need(inspect_expanding_receiver_roots(r['profile'])=={k:p['roots'][k] for k in ('validator','socket','evidence')},
+            'SOURCE_EXPANDING_RECEIVER_ROOT_CHANGED')
+print(json.dumps(r,sort_keys=True,separators=(',',':')))
+'@
+    return (ConvertFrom-BoundedPrivateJson (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload -Scope paired-input)))
+}
+function Invoke-ExpandingGatewayMaterial {
+    param($Source,$Spec,$Authorization,$Registry,$Roots,$Artifacts,$First=$null,[switch]$Check,[switch]$VerifyOnly,[switch]$Preview)
+    $Id=$Authorization.targetNonce.Replace('-','')
+    $Reader='fortis-r7-registry-reader-'+$Id
+    $Keys='fortis-r7-registry-next-keys-'+$Id
+    $Access=if($Check -or $VerifyOnly -or $Preview){',readonly'}else{''}
+    $Mounts=@("type=volume,source=$Reader,target=/target,volume-nocopy$Access",
+        "type=volume,source=$Keys,target=/run/fortis-registry-next-keys,readonly,volume-nocopy")
+    if(-not $Check){
+        $Mounts+=@(('type=volume,source='+$Source.runtime.registryReaderVolume+',target=/run/r7-registry-reader,readonly,volume-nocopy'),
+            ('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly,volume-nocopy'),
+            'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+            'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+    }
+    foreach($Mount in $Mounts){Assert-Volume (($Mount -split ',')[1].Substring(7))}
+    Assert-OnlyWriter $Reader
+    Assert-ReleaseVolumeHolders @($Keys) @() 'RELEASE_EXPANDING_MATERIAL_HOLDER_CHANGED'
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only',
+        '--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true',
+        '--pids-limit','32','--memory','512m')
+    foreach($Mount in $Mounts){$Args+=@('--mount',$Mount)}
+    $Args+=@('sha256:'+$Artifacts.gateway)
+    $Payload=@{spec=$Spec;authorization=$Authorization;registry=$Registry;roots=$Roots;first=$First
+        oldNonce=$Source.runtime.registryReleaseNonce;oldProfileDigest=$Source.runtime.registryProfileDigest
+        oldSourceDigest=(Image-Registry-Source-Digest -ImageId $Source.runtime.image)
+        check=[bool]$Check;preview=[bool]$Preview;verifyOnly=[bool]$VerifyOnly}
+    $Code=@'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.r7_unified_server import _installed_policy_source_digest
+from fortis_approvals.r7_registry_reader_mount import (
+    inspect_bootstrap_empty_profile_target,preview_expanding_gateway_authority,prepare_expanding_gateway_material,_check_owner_readonly_mount)
+from fortis_approvals.integrations.registry.read_contract import private_planner_key
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+from fortis_approvals.extensions.composite_authority import ContextEnrollment
+from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+p=json.load(sys.stdin);s=p['spec'];en=s['enrollment'];actual=_installed_policy_source_digest()
+sc.need(actual==en['sourceDigest'],'R7_REGISTRY_EXPANDING_IMAGE_CHANGED')
+if p['check'] or p['preview']:
+    key=Path('/run/fortis-registry-next-keys');_check_owner_readonly_mount(key)
+    private_planner_key(key/'planner.key',s['peerKeyDigest'])
+    private_planner_key(key/'semantic-frame.key',s['frameKeyDigest'])
+    SemanticEnrollment(en['semantic'],source_digest=actual,expected_digest=en['semanticDigest'])
+    ContextEnrollment.from_reviewed_rows(en['context'],source_digest=actual,expected_digest=en['contextDigest'])
+    r={'root':inspect_bootstrap_empty_profile_target()}
+    if p['preview']:
+        r.update(preview_expanding_gateway_authority(incumbent_nonce=p['oldNonce'],
+            incumbent_source_digest=p['oldSourceDigest'],incumbent_profile_digest=p['oldProfileDigest'],
+            incumbent_admission=s['incumbentAdmission'],enrollment=en,new_source_digest=actual,
+            incumbent_core=Path('/source/private/approvals.sqlite'),normal=p['first']))
+else:
+    reg=p['registry']
+    r=prepare_expanding_gateway_material(incumbent_nonce=p['oldNonce'],
+        incumbent_source_digest=p['oldSourceDigest'],incumbent_profile_digest=p['oldProfileDigest'],
+        incumbent_registry=reg['incumbentProfile'],incumbent_registry_digest=reg['incumbentProfileDigest'],
+        registry_profile=reg['profile'],registry_profile_digest=reg['profileDigest'],
+        first=p['first'],review=reg['review'],authority_witness=s['authorityWitness'],
+        companion_digest=s['companionDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),
+        new_source_digest=actual,verify_only=p['verifyOnly'],expected_target=p['roots']['gateway'],
+        delivery_sync=s.get('deliverySync'))
+print(json.dumps(r,sort_keys=True,separators=(',',':')))
+'@
+    return (ConvertFrom-BoundedPrivateJson (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload)))
+}
+function Read-ExpandingGatewayReturnProof {
+    param($Source,$Spec,$Auth,$Receipt,$Runtime=$null,[switch]$RequireTarget)
+    $TargetPresent=$false
+    $Mounts=@('--mount',('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly,volume-nocopy'))
+    if($Runtime){
+        $TargetPresent=@((Docker-Text @('volume','ls','--format','{{.Name}}')) -split '\r?\n') -ccontains $Runtime.stateVolume
+        if($RequireTarget -and -not $TargetPresent){throw 'RELEASE_EXPANDING_RETURN_TARGET_MISSING'}
+        if($TargetPresent){
+            Assert-Volume $Runtime.stateVolume;Assert-OnlyWriter $Runtime.stateVolume
+            $Mounts+=@('--mount',('type=volume,source='+$Runtime.stateVolume+',target=/target,readonly,volume-nocopy'))
+        }
+    }
+    $Payload=@{action='expanding_gateway_return';authorization=$Auth;authorityWitness=$Spec.authorityWitness
+        companionDigest=$Spec.companionDigest;configurationDigest=$(if($Runtime){$script:R.configurationDigest}else{'0'*64})
+        targetPresent=[bool]$TargetPresent;preserveUncertainIds=@(foreach($Id in $Receipt.summary.uncertainRequestIds){$Id})
+        preserveClaimedIds=@(foreach($Id in $Receipt.summary.native.preservedClaimedIds){$Id})}
+    if($Auth.schemaVersion -eq 2){$Payload.deliverySync=$Spec.deliverySync}
+    return (State-Helper $Payload $Mounts)
+}
+# The expanding route compares JSON object values, not member insertion
+# order: protected PowerShell DTOs and canonical Python receipts may differ
+# in order. Retain all existing bounds and exact scalar/array comparisons.
+function Sort-ExpandingTree {
+    param($Tree)
+    if($Tree -is [Collections.IDictionary]){
+        [string[]]$Keys=@($Tree.psbase.Keys)
+        [Array]::Sort($Keys,[StringComparer]::Ordinal)
+        $Map=[Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal)
+        foreach($Key in $Keys){$Map.Add($Key,(Sort-ExpandingTree $Tree[$Key]))}
+        return ,$Map
+    }
+    if($Tree -is [array]){
+        $Rows=@(foreach($Row in $Tree){ ,(Sort-ExpandingTree $Row) })
+        return ,$Rows
+    }
+    return ,$Tree
+}
+function Same-ExpandingJson {
+    param($A,$B,[string]$Scope='root')
+    $Left=Sort-ExpandingTree (Get-BoundedReleaseTree $A $Scope)
+    $Right=Sort-ExpandingTree (Get-BoundedReleaseTree $B $Scope)
+    return (Compare-BoundedReleaseTree $Left $Right ([Diagnostics.Stopwatch]::StartNew()))
+}
+function Save-ExpandingPreparedAttempt {
+    param($Source,$Report)
+    $Path=[IO.Path]::GetFullPath($CheckedImageRecord)
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $Check=Read-Private $Path;$X=$Check.binding.expandingCheck;$Auth=$X.authorization
+    if($script:R.phase -cne 'Prepared' -or $script:R.activated -or $script:R.probesPassed -or
+       $script:R.runtime.pilotId -or -not $X -or
+       -not (Same-ExpandingJson $X $script:ExpandingCheck) -or
+       $Auth.sourceRecordDigest -cne $Source.hash.ToLowerInvariant()){
+        throw 'RELEASE_EXPANDING_INTENT_CHANGED'
+    }
+    $Confirm='APPLY EXPANDING '+$Hash.ToLowerInvariant()
+    if((Read-Host ('Type '+$Confirm)) -cne $Confirm){throw 'RELEASE_EXPANDING_OWNER_GO_REQUIRED'}
+    $Fresh=Read-ExpandingCompatibility $Source $X
+    $Receipt=Verify-Checked-Image $Source $Report -ReturnReceipt
+    if(-not (Same-ExpandingJson $Fresh $X) -or
+       -not (Same-Json $Receipt $Check.sourceReceipt -Scope receipt) -or
+       -not (Same-Json $Receipt $script:ExpandingReceipt -Scope receipt) -or
+       (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Hash){
+        throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
+    }
+    $script:R['expandingHandover']=$true
+    $script:R['bootstrapCheckRecord']=$Path;$script:R['bootstrapCheckHash']=$Hash
+    $script:R['bootstrapOwnerGo']=[ordered]@{schemaVersion=1;checkDigest=$Hash.ToLowerInvariant()
+        sourceRecordDigest=$Auth.sourceRecordDigest;attemptId=$Auth.attemptId;targetGeneration=$Auth.targetGeneration}
+    $script:R.sourceReceipt=$Receipt
+    Assert-BootstrapNoReceiver @{attempt=$script:R;expanding=$X}
+    Assert-Release-Production
+    Save -FlushToDisk
+    if(-not (Same-ExpandingJson (Read-Private $script:RecordPath) $script:R)){throw 'RELEASE_EXPANDING_INTENT_CHANGED'}
+    Write-Private $AttemptPointer @{schema=1;record=$script:RecordPath} -FlushToDisk
+    $null=Read-BootstrapFrozenIntent $Source $Path $Hash
+    $script:R=Read-Private $script:RecordPath
+}
+
+# Read the exact #298 compiled admission without installing authority or starting
+# a listener. The original image compiles in tmpfs; actual Core is mounted RO.
+function Read-EnrollmentAdmission {
+    param($Source)
+    $P=$Source.runtime
+    $Rows=Read-OrdinarySuccessorSource $Source
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    if($P.image -cne 'sha256:944cdd191e92b34828be81a68b92f2003056bd98e5f31503c36eb52aa56d8be4' -or
+       $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
+       $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL'){
+        throw 'RELEASE_ADMISSION_SOURCE_CHANGED'
+    }
+    $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Publication
+    if($Live.registryCheckpoint.sourceRevision -ne 11 -or
+       $Live.registryCheckpoint.sourceCursor -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
+       $Live.sourceDelivery.policyAuthorityDigest -cne 'bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'){
+        throw 'RELEASE_ADMISSION_SOURCE_CHANGED'
+    }
+    $Before=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
+    $Environment=[ordered]@{}
+    foreach($Line in $Rows.gateway.Config.Env){
+        $Parts=$Line.Split('=',2)
+        if($Parts[0].StartsWith('FORTIS_',[StringComparison]::Ordinal)){
+            if($Parts.Count -ne 2 -or $Environment.Contains($Parts[0])){throw 'RELEASE_ADMISSION_ENV_CHANGED'}
+            $Environment[$Parts[0]]=$Parts[1]
+        }
+    }
+    $PublisherVolume=Read-PublisherActivationVolume $P
+    $MachineVolume=Read-MachinePowerShellVolume $P
+    $Mounts=[ordered]@{
+        '/incumbent'=$P.stateVolume;'/run/r7-registry-reader'=$P.registryReaderVolume
+        '/run/fortis-secrets'=$P.vaultVolume
+        '/run/r7-maintenance'='fortis-r7-maintenance-interlock-v3';'/run/r7-maintenance-anchor'='fortis-r7-maintenance-anchor-v3'
+    }
+    # Source admission already checked the exact protected mount digests.
+    if($PublisherVolume){$Mounts['/run/r7-publisher-activation']=$PublisherVolume}
+    if($MachineVolume){$Mounts['/run/r7-machine-powershell']=$MachineVolume}
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
+        '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','768m',
+        '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700')
+    foreach($Destination in $Mounts.Keys){
+        $V=$Mounts[$Destination]
+        if(-not $V){throw 'RELEASE_ADMISSION_MOUNT_CHANGED'}
+        Assert-Volume $V
+        $Args+=@('--mount',('type=volume,source='+$V+',target='+$Destination+',readonly,volume-nocopy'))
+    }
+    $Args+=@($P.image)
+    $Code=@'
+import json,os,sqlite3,sys,tempfile
+from pathlib import Path
+from contextlib import closing
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals import r7_unified_server as server, r7_registry_reader_mount as mounts
+from fortis_approvals.extensions.composite_successor import ReviewedRegistrySuccessor
+from fortis_approvals.extensions.owner_policy_engine_v2 import PolicyAdmission
+from fortis_approvals.extensions.composite_preservation import inspect_companion
+from fortis_approvals.extensions.maintenance_interlock_reader import InterlockReservations,read_latest_interlock
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc,maintenance_contract as mc
+from fortis_approvals.integrations.registry_contracts.maintenance_seal import require_quiescent_companion
+from fortis_approvals.integrations.github.gateway.functional_review_runtime import initialize_functional_state
+from fortis_approvals.integrations.github.gateway.transport import GitHubHTTPTransport
+from fortis_approvals.r7_unified_candidate import _fresh_r7_state
+
+def forbid(*args,**kwargs):
+    raise RuntimeError('ADMISSION_REPLAY_NETWORK_DENIED')
+
+def project(current,context,semantic,history,expected):
+    # Same preimage and finite first-addition relation as t4_prepare_core.
+    base={k:v if type(v) is str else 'CONDITIONAL' for k,v in current.baseline.items()}
+    choices={k:sorted(v) for k,v in current.choices.items()}
+    def dto(scope):
+        return {'baseline':[[list(k),v] for k,v in sorted(base.items(),key=lambda row:repr(row[0]))],
+                'choices':[[list(k),v] for k,v in sorted(choices.items())],'scope':scope}
+    prior=dto(current.scope_binding)
+    sc.need(not {'compositeContext','semanticScope'}&current.scope_binding.keys(),'ADMISSION_REPLAY_PREDECESSOR_CHANGED')
+    sc.need(sc.digest(prior)==current.sha==history['policy']['authorityDigest'] and
+            sc.digest(prior['choices'])==history['choicesDigest'],'ADMISSION_REPLAY_PREDECESSOR_CHANGED')
+    coords=semantic.coordinates() | {tuple(row[key]) for row in context.metadata()['grants'] for key in ('parent','child')}
+    sc.need(not any(k in base and k[1:3]!=('github','list_pull_requests') for k in semantic.coordinates()),
+            'ADMISSION_REPLAY_LEGACY_COORDINATE_CHANGED')
+    for k in coords-set(base):
+        base[k]='DENY';choices[k]=['ALLOW','ASK','DENY']
+    sc.need(coords<=set(choices),'ADMISSION_REPLAY_COORDINATES_CHANGED')
+    result=dto({**current.scope_binding,'compositeContext':context.sha,'semanticScope':semantic.sha})
+    sc.need(sc.digest(result)==expected,'ADMISSION_REPLAY_SUCCESSOR_CHANGED')
+    return result
+
+class ReplayComplete(Exception):pass
+
+def compile_admission(reader,history,expected,*,region,organizations,project_key,github_pilot,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,owner_ready):
+    result={}
+    def capture(self,*,core,portal,incumbent_choices,incumbent_scope,**kwargs):
+        owner_ready(portal.auth.owner)
+        current=PolicyAdmission(core,incumbent_choices,scope_binding=incumbent_scope)
+        result['admission']=project(current,self.context,self.semantic,history['witness'],expected)
+        raise ReplayComplete()
+    original_startup=ReviewedRegistrySuccessor.verify_startup
+    original_install=ReviewedRegistrySuccessor.install
+    try:
+        ReviewedRegistrySuccessor.verify_startup=lambda *a,**k:None
+        ReviewedRegistrySuccessor.install=capture
+        with tempfile.TemporaryDirectory(prefix='admission-replay-') as directory:
+            root=Path(directory);_fresh_r7_state(root)
+            initialize_functional_state(root,reader._functional_config.value['collectorInstanceId'])
+            opt=server._owner_release_unified_policy(extensions,release_nonce,forbid)
+            sc.need(opt is not None and opt.allow_all_method_policy_upgrade,'ADMISSION_REPLAY_MODE_CHANGED')
+            successor=reader._successor_config.compose(reader,state=root,project_key=project_key,github_pilot=github_pilot,credential_generation=forbid)
+            origin,host=server.runtime_endpoints()
+            server.build_r7_unified_candidate(state=root,owner_origin=origin,ingress_host=host,
+                ingress_grant='admission-replay-offline-placeholder-0001',sonar_transport=server.SonarHTTPTransport(region=region,bearer_token='offline-replay-placeholder'),
+                organizations=organizations,region=region,project_keys=(project_key,),github_pilot=github_pilot,
+                github_transport=GitHubHTTPTransport('T4_Offline_Replay_Placeholder_000000000'),
+                extensions=extensions,publisher_profile=publisher_profile,publisher_grant=publisher_grant,machine_shell=machine_shell,
+                registry_candidate_reader=reader,reviewed_registry_successor=successor,unified_policy_source_opt_in=opt)
+    except ReplayComplete:pass
+    finally:
+        ReviewedRegistrySuccessor.verify_startup=original_startup
+        ReviewedRegistrySuccessor.install=original_install
+    sc.need('admission' in result,'ADMISSION_REPLAY_COMPILE_INCOMPLETE')
+    return result['admission']
+
+def main():
+    p=sc.loads_strict(sys.stdin.buffer.read(262145))
+    sc.need(os.getresuid()==(10001,)*3 and os.getresgid()==(10001,)*3 and os.statvfs('/').f_flag & os.ST_RDONLY,
+            'ADMISSION_REPLAY_PROCESS_SCOPE')
+    source='a4063674e5ec10ad35fa8345e81a4d527901762dd59502aaf030fbea49b6d8d9'
+    expected='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'
+    sc.need(server._installed_policy_source_digest()==source,'ADMISSION_REPLAY_IMAGE_CHANGED')
+    mounts._check_owner_readonly_mount(Path('/incumbent'))
+    loaded=mounts._load_sealed_registry_reader(mounts.MOUNT,p['nonce'],source)
+    sc.need(loaded is not None and loaded[2]==p['profileDigest'],'ADMISSION_REPLAY_PROFILE_CHANGED')
+    reader,profile,_=loaded
+    composition=sc.loads_strict(reader._successor_config._raw)
+    history=sc.loads_strict(reader._policy_history._raw)
+    sc.need(composition['successorDigest']==expected and composition['transition'] is False and
+            'enrollmentEdge' not in composition and history['schemaVersion']==1,'ADMISSION_REPLAY_SCOPE_CHANGED')
+    env=p['environment']
+    sc.need(type(env) is dict and len(env)<=60 and all(k.startswith('FORTIS_') and type(v) is str and len(v)<=65536 for k,v in env.items()),'ADMISSION_REPLAY_ENV_CHANGED')
+    for k in list(os.environ):
+        if k.startswith('FORTIS_'):del os.environ[k]
+    os.environ.update(env)
+    def phase():
+        actual,projection=read_latest_interlock(instance_id=profile['instanceId'],scope_digest=profile['scopeDigest'],generation=profile['semanticGeneration'])
+        sc.need(actual==p['normal'] and actual['phase']=='NORMAL' and projection==mc.latest_projection(actual,committed=True,registry_digest=None),'ADMISSION_REPLAY_PHASE_CHANGED')
+    def stored():
+        with closing(sqlite3.connect('file:/incumbent/private/approvals.sqlite?mode=ro',uri=True)) as db:
+            db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            witness=reader._policy_history.verify_successor_storage(db,expected)
+            companion=inspect_companion(db);require_quiescent_companion(companion)
+        return witness,sc.digest(companion)
+    def owner_ready(owner):
+        with closing(sqlite3.connect('file:/incumbent/private/owner.sqlite?mode=ro',uri=True)) as db:
+            db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            sc.need(db.execute("SELECT value FROM config WHERE setting='owner'").fetchall()==[(owner,)]
+                    and db.execute('SELECT 1 FROM credentials WHERE active=1 LIMIT 1').fetchone() is not None,
+                    'ADMISSION_REPLAY_OWNER_CHANGED')
+    result={}
+    def replay(*,region,organizations,project_key,github_pilot,analysis_review,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,registry_candidate_reader,**unused):
+        sc.need(registry_candidate_reader is reader and release_nonce==p['nonce'] and analysis_review is None and github_pilot is not None and github_pilot.ci_reads and github_pilot.native_worktree and (publisher_profile is not None)==p['publisherMounted'] and (machine_shell is not None)==p['machineMounted'],'ADMISSION_REPLAY_RUNTIME_CHANGED')
+        result['incumbentAdmission']=compile_admission(reader,history,expected,region=region,organizations=organizations,
+            project_key=project_key,github_pilot=github_pilot,extensions=extensions,release_nonce=release_nonce,
+            publisher_profile=publisher_profile,publisher_grant=publisher_grant,machine_shell=machine_shell,owner_ready=owner_ready)
+        raise ReplayComplete()
+    # These overrides exist only in this disposable networkless process.
+    # Independent protected host peer readback remains mandatory.
+    def load(*,expected_release_nonce,expected_source_digest):
+        sc.need(expected_release_nonce==p['nonce'] and expected_source_digest==source,'ADMISSION_REPLAY_PROFILE_CHANGED')
+        return reader
+    def audit(event,args):
+        if event in ('socket.connect','socket.bind','socket.getaddrinfo'):forbid()
+    sys.addaudithook(audit)
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'ADMISSION_REPLAY_BUSY');phase();before=stored()
+        mounts.load_owner_registry_reader=load
+        server.create_servers=replay;sys.argv=['r7_unified_server']
+        try:server.main()
+        except ReplayComplete:pass
+        sc.need(bool(result) and stored()==before,'ADMISSION_REPLAY_STORAGE_CHANGED')
+        phase()
+    result.update(result='INCUMBENT_ADMISSION_READ_ONLY',authorityWitness={**before[0],'choicesDigest':sc.digest(result['incumbentAdmission']['choices'])},companionDigest=before[1],deploymentAuthorized=False)
+    print(sc.canonical(result))
+if __name__=='__main__':main()
+'@
+    $Read=(Python-Code $Args $Code (ConvertTo-BoundedReleaseJson @{nonce=$P.registryReleaseNonce
+        profileDigest=$P.registryProfileDigest;normal=$Publication.record;environment=$Environment
+        publisherMounted=[bool]$PublisherVolume;machineMounted=[bool]$MachineVolume}))|ConvertFrom-Json
+    $After=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
+    if($Read.result -cne 'INCUMBENT_ADMISSION_READ_ONLY' -or $Read.deploymentAuthorized -ne $false -or
+       $Read.authorityWitness.policy.authorityDigest -cne $Live.sourceDelivery.policyAuthorityDigest -or
+       -not (Same-ExpandingJson $Before $After -Scope receipt) -or
+       -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Publication)){
+        throw 'RELEASE_ADMISSION_READBACK_CHANGED'
+    }
+    $null=Read-OrdinarySuccessorSource $Source
+    $LiveAfter=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $LiveAfter $P.registryDelivery $Publication
+    if(-not (Same-ExpandingJson $Live.registryCheckpoint $LiveAfter.registryCheckpoint)){throw 'RELEASE_ADMISSION_READBACK_CHANGED'}
+    return [ordered]@{schema='fortis-incumbent-admission-readback-v1';sourceRecordDigest=$Source.hash.ToLowerInvariant()
+        normalDigest=$Publication.digest;checkpoint=$Live.registryCheckpoint;incumbentAdmission=$Read.incumbentAdmission
+        authorityWitness=$Read.authorityWitness;companionDigest=$Read.companionDigest;deploymentAuthorized=$false}
+}
+
+# Passive owner input route. No approval, phase transition or provisioning.
+function Read-ExpandingPremergeInput {
+    param($Source)
+    $Rows=Read-OrdinarySuccessorSource $Source
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    $Old=@(Docker-Json @('image','inspect',$Source.runtime.image))[0]
+    $NewR=@(Docker-Json @('image','inspect',$SuccessorRegistryImage))[0]
+    $NewG=@(Docker-Json @('image','inspect',$script:Image))[0]
+    if($Old.Config.Labels.'org.opencontainers.image.revision' -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
+       $Rows.receiver.profileDigest -cne $SuccessorRegistryProfileSha256 -or
+       $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
+       $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL' -or
+       $Publication.record.generation -cne $Source.runtime.maintenanceGeneration -or
+       $NewR.Id -cne $SuccessorRegistryImage -or $NewG.Id -cne $script:Image -or
+       $NewR.Config.User -cne '20002:20002' -or
+       $NewR.Os -cne 'linux' -or $NewR.Architecture -cne 'amd64' -or
+       $NewG.Os -cne 'linux' -or $NewG.Architecture -cne 'amd64' -or
+       $NewR.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
+       $NewG.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
+       @($NewR.Config.Entrypoint|Where-Object{$_}).Count -or @($NewG.Config.Entrypoint|Where-Object{$_}).Count){
+        throw 'RELEASE_EXPANDING_PREMERGE_IMAGE_CHANGED'
+    }
+    # Retain already-admitted identities; never enable a new one.
+    # Verify candidate mount readers against incumbent digests before merge.
+    if((Read-PublisherActivationVolume $Source.runtime) -and
+       (Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)){
+        throw 'RELEASE_PUBLISHER_SOURCE_MATERIAL_CHANGED'
+    }
+    if((Read-MachinePowerShellVolume $Source.runtime) -and
+       (Image-MachinePowerShell-Preflight -ImageId $script:Image) -cne (Read-MachinePowerShellDigest $Source.runtime)){
+        throw 'RELEASE_MACHINE_POWERSHELL_SOURCE_MATERIAL_CHANGED'
+    }
+    $Path=[IO.Path]::GetFullPath($EnrollmentPreviewRecord)
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $Spec=Read-Private $Path
+    if($Hash -ine $EnrollmentPreviewSha256 -or $Spec.schema -cne 'fortis-first-enrollment-preview-v1' -or
+       $Spec.proposal.headSha -cne $SourceSha -or $Spec.proposal.baseSha -cne $Old.Config.Labels.'org.opencontainers.image.revision' -or
+       $Spec.enrollment.sourceDigest -cne (Image-Registry-Source-Digest -ImageId $script:Image)){
+        throw 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
+    }
+    $AdmissionPath=[IO.Path]::GetFullPath($IncumbentAdmissionRecord)
+    $AdmissionHash=(Get-FileHash -LiteralPath $AdmissionPath -Algorithm SHA256).Hash
+    $Admission=Read-Private $AdmissionPath
+    if($AdmissionHash -ine $IncumbentAdmissionSha256 -or $Admission.schema -cne 'fortis-incumbent-admission-readback-v1' -or
+       $Admission.deploymentAuthorized -ne $false -or $Admission.sourceRecordDigest -ine $Source.hash -or
+       $Admission.normalDigest -cne $Publication.digest -or $Spec.PSObject.Properties['incumbentAdmission']){
+        throw 'RELEASE_ADMISSION_RECORD_CHANGED'
+    }
+    $Spec | Add-Member -NotePropertyName incumbentAdmission -NotePropertyValue $Admission.incumbentAdmission
+    $Nonce=$RegistryReleaseNonce
+    if($Nonce -ceq $Source.runtime.registryReleaseNonce){throw 'RELEASE_EXPANDING_PREMERGE_NONCE_REUSED'}
+    Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
+    Assert-NativeRepoRead
+    $Receipt=Receipt $Source.runtime.stateVolume -Exact -ExactClaimed -ExactApproved
+    $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
+    $Auth=@{targetNonce=$Nonce;sourceSha=$SourceSha}
+    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec $Auth $null $null $Artifacts -First $Publication.record -Preview
+    $Registry=Invoke-ExpandingRegistryHelper $Source $Spec $Auth $Publication.record $Artifacts $null Preview -First $Gateway
+    $Roots=@{gateway=$Gateway.root;registry=$Registry.roots.registry;state=$Registry.roots.state;backup=$Registry.roots.backup
+        validator=$Registry.roots.validator;socket=$Registry.roots.socket;evidence=$Registry.roots.evidence}
+    $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
+    if(@($Identities|Select-Object -Unique).Count -ne $Roots.Count){throw 'RELEASE_EXPANDING_ROOT_ALIAS'}
+    $Live=Image-RegistrySuccessor-Preflight -ImageId $Source.runtime.image -ReleaseNonce $Source.runtime.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $Live $Source.runtime.registryDelivery $Publication
+    foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
+        if($Live.registryCheckpoint.$Field -cne $Registry.reviewContent.checkpoint.$Field){throw 'RELEASE_EXPANDING_CHECKPOINT_CHANGED'}
+    }
+    $After=Receipt $Source.runtime.stateVolume -Exact -ExactClaimed -ExactApproved
+    if($Registry.result -cne 'ENROLLMENT_REVIEW_CONTENT_ONLY' -or $Registry.deploymentAuthorized -ne $false -or
+       $Gateway.deploymentAuthorized -ne $false -or $Live.sourceDelivery.policyAuthorityDigest -cne $Gateway.predecessorAuthorityDigest -or
+       -not (Same-ExpandingJson $Admission.authorityWitness $Gateway.authorityWitness) -or
+       $Admission.companionDigest -cne $Gateway.companionDigest -or
+       (Get-FileHash -LiteralPath $AdmissionPath -Algorithm SHA256).Hash -ine $AdmissionHash -or
+       -not (Same-ExpandingJson $Receipt $After -Scope receipt) -or
+       (Get-FileHash -LiteralPath $Source.path -Algorithm SHA256).Hash -ine $Source.hash -or
+       (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Hash -or
+       -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Publication)){
+        throw 'RELEASE_EXPANDING_PREMERGE_SOURCE_CHANGED'
+    }
+    $null=Read-OrdinarySuccessorSource $Source
+    return [ordered]@{schema='fortis-first-enrollment-preview-readback-v1';inputHash=$Hash.ToLowerInvariant()
+        sourceRecordDigest=$Source.hash.ToLowerInvariant();normalDigest=$Publication.digest;admissionRecordHash=$AdmissionHash.ToLowerInvariant();artifacts=$Artifacts;roots=$Roots
+        targetNonce=$Nonce;reviewContent=$Registry.reviewContent;reviewContentDigest=$Registry.reviewContentDigest
+        authorityWitness=$Gateway.authorityWitness;companionDigest=$Gateway.companionDigest;enrollment=$Gateway.enrollment
+        peerKeyDigest=$Spec.peerKeyDigest;frameKeyDigest=$Spec.frameKeyDigest;deploymentAuthorized=$false}
+}
+
+function Read-ExpandingCompatibility {
+    param($Source,$Stored=$null)
+    $Rows=Read-OrdinarySuccessorSource $Source
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    $OldImage=@(Docker-Json @('image','inspect',$Source.runtime.image))[0]
+    $NewR=@(Docker-Json @('image','inspect',$SuccessorRegistryImage))[0]
+    $NewG=@(Docker-Json @('image','inspect',$script:Image))[0]
+    if($OldImage.Config.Labels.'org.opencontainers.image.revision' -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
+       $Rows.receiver.profileDigest -cne $SuccessorRegistryProfileSha256 -or
+       $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
+       $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL' -or
+       $Publication.record.generation -cne $Source.runtime.maintenanceGeneration -or
+       $NewR.Id -cne $SuccessorRegistryImage -or $NewR.Config.User -cne '20002:20002' -or
+       $NewR.Os -cne 'linux' -or $NewR.Architecture -cne 'amd64' -or
+       $NewR.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
+       $NewG.Id -cne $script:Image -or @($NewR.Config.Entrypoint|Where-Object{$_}).Count -or
+       @($NewG.Config.Entrypoint|Where-Object{$_}).Count){
+        throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
+    }
+    $Path=[IO.Path]::GetFullPath($ExpandingEnrollmentRecord)
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $Spec=Read-Private $Path
+    if($Spec.schema -cne 'fortis-first-enrollment-input-v2' -or $Spec.PSObject.Properties['deliverySync'] -or
+       $Spec.reviewDigest -cnotmatch '^[0-9a-f]{64}$' -or $Spec.evidenceDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Spec.companionDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Spec.peerKeyDigest -cnotmatch '^[0-9a-f]{64}$' -or $Spec.frameKeyDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Spec.enrollment.sourceDigest -cne $script:RegistryGatewaySourceDigest){
+        throw 'RELEASE_EXPANDING_REVIEW_INPUT_CHANGED'
+    }
+    $Nonce=$script:RegistryBoundReleaseNonce
+    Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
+    Assert-NativeRepoRead
+    $Receipt=Receipt $Source.runtime.stateVolume -Exact:$script:PreserveUncertainExact -ExactClaimed:$script:PreserveClaimedExact -ExactApproved:$script:PreserveApprovedExact
+    $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
+    $Registry=Invoke-ExpandingRegistryHelper $Source $Spec @{targetNonce=$Nonce;sourceSha=$SourceSha} $Publication.record $Artifacts $null Check -Receipt $Receipt
+    $Review=$Registry.review
+    # The Registry has independently verified the original owner review and
+    # actual merge evidence. Derive the exact delivery witness, not a caller
+    # supplied replacement premerge witness.
+    $Sync=State-Helper @{action='expanding_sync_readback';binding=$Registry.syncBinding
+        authorityWitness=$Spec.authorityWitness;gatewayReceiptDigest=$Registry.gatewayReceiptDigest
+        preserveUncertainIds=@(foreach($Id in $Receipt.summary.uncertainRequestIds){$Id})
+        preserveClaimedIds=@(foreach($Id in $Receipt.summary.native.preservedClaimedIds){$Id})} @(
+        '--mount',('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly,volume-nocopy'))
+    if($Sync.deliveryWitnessDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       -not (Same-ExpandingJson $Sync.deliverySync.binding $Registry.syncBinding) -or
+       $Registry.syncBinding.mergeSha -cne $SourceSha){throw 'RELEASE_EXPANDING_SYNC_CHANGED'}
+    $Spec|Add-Member -NotePropertyName deliverySync -NotePropertyValue $Sync.deliverySync
+    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec @{targetNonce=$Nonce} $null $null $Artifacts -Check
+    $Roots=@{gateway=$Gateway.root;registry=$Registry.roots.registry;state=$Registry.roots.state;backup=$Registry.roots.backup
+        validator=$Registry.roots.validator;socket=$Registry.roots.socket;evidence=$Registry.roots.evidence}
+    $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
+    if(@($Identities|Select-Object -Unique).Count -ne $Roots.Count){throw 'RELEASE_EXPANDING_ROOT_ALIAS'}
+    $Auth=@{schemaVersion=2;attemptId=$(if($Stored){$Stored.authorization.attemptId}else{[Guid]::NewGuid().ToString('D')})
+        sourceRecordDigest=$Source.hash.ToLowerInvariant();targetNonce=$Nonce
+        targetGeneration=$(if($Stored){$Stored.authorization.targetGeneration}else{(Sha256-Utf8 ([Guid]::NewGuid().ToString('D')+[Guid]::NewGuid().ToString('D'))).ToLowerInvariant()})
+        recordedAt=$(if($Stored){$Stored.authorization.recordedAt}else{[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()})
+        normalDigest=$Publication.digest;originalCheckpoint=$Registry.checkpoint;gatewayReceiptDigest=$Registry.gatewayReceiptDigest
+        reviewDigest=$Spec.reviewDigest;evidenceDigest=$Spec.evidenceDigest
+        authorityWitnessDigest=$Review.authorityWitnessDigest;deliveryWitnessDigest=$Sync.deliveryWitnessDigest;predecessorAuthorityDigest=$Review.predecessorAuthorityDigest
+        successorAuthorityDigest=$Review.successorAuthorityDigest}
+    if($Review.contextDigest -cne $Spec.enrollment.contextDigest -or $Review.semanticDigest -cne $Spec.enrollment.semanticDigest -or
+       $Review.successorAuthorityDigest -cne $Spec.enrollment.authorityDigest -or $Registry.deploymentAuthorized -ne $false){
+        throw 'RELEASE_EXPANDING_REVIEW_INPUT_CHANGED'
+    }
+    $Proof=Read-ExpandingGatewayReturnProof $Source $Spec $Auth $Receipt
+    $Live=Image-RegistrySuccessor-Preflight -ImageId $Source.runtime.image -ReleaseNonce $Source.runtime.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $Live $Source.runtime.registryDelivery $Publication
+    foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
+        if($Live.registryCheckpoint.$Field -cne $Registry.checkpoint.$Field){throw 'RELEASE_EXPANDING_CHECKPOINT_CHANGED'}
+    }
+    if($Live.sourceDelivery.policyAuthorityDigest -cne $Auth.predecessorAuthorityDigest -or
+       $Proof.originalReceiptDigest -cne $Auth.gatewayReceiptDigest -or
+       $Proof.deliveryWitnessDigest -cne $Auth.deliveryWitnessDigest -or
+       (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -cne $Hash -or
+       -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Publication)){
+        throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
+    }
+    $Result=[ordered]@{schema='fortis-first-enrollment-check-v1';inputPath=$Path;inputHash=$Hash;spec=$Spec
+        normal=$Publication.record;authorization=$Auth;artifacts=$Artifacts;roots=$Roots
+        registryProfile=$Registry.profile;registryProfileDigest=$Registry.profileDigest;review=$Review
+        requestDigest=$Registry.requestDigest}
+    if($Stored -and -not (Same-ExpandingJson $Stored $Result)){throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'}
+    $script:ExpandingReceipt=$Receipt
+    return $Result
+}
+
+function Read-ExpandingFrozenIntent {
+    param($Source,$CheckPath,$CheckHash,$Attempt,$Check,[switch]$Returning,[switch]$Runtime)
+    $X=$Check.binding.expandingCheck;$Auth=$X.authorization;$Go=$Attempt.bootstrapOwnerGo
+    $Allowed=if($Returning){@('Prepared','Created','Staged','Returned')}elseif($Runtime){@('Created','Staged','Complete')}else{@('Prepared')}
+    if(-not $X -or $X.schema -cne 'fortis-first-enrollment-check-v1' -or
+       $Attempt.schema -cne 'fortis-extension-release-v1' -or $Attempt.phase -cnotin $Allowed -or
+       $Attempt.expandingHandover -ne $true -or (-not $Returning -and $Attempt.PSObject.Properties['expandingReturn']) -or
+       (-not $Runtime -and $Attempt.activated -ne $false) -or
+       $Attempt.source.path -cne $Source.path -or $Attempt.source.hash -ine $Source.hash -or
+       $Attempt.bootstrapCheckRecord -cne $CheckPath -or $Attempt.bootstrapCheckHash -ine $CheckHash -or
+       (Read-Private $AttemptPointer).record -cne $script:RecordPath -or
+       (Get-FileHash -LiteralPath $CheckPath -Algorithm SHA256).Hash -ine $CheckHash -or
+       (Get-FileHash -LiteralPath $Source.path -Algorithm SHA256).Hash -ine $Source.hash -or
+       $Check.schema -cne 'fortis-extension-image-check-v1' -or $Check.phase -cne 'Ready' -or
+       $Check.binding.sourceRecord -cne $Source.path -or $Check.binding.sourceHash -ine $Source.hash -or
+       $Check.binding.confirmWorkerQuiescent -ne $true -or $Check.binding.allowUncertainGrowth -ne $false -or
+       $Check.binding.acceptUnverifiedRestore -ne $false -or $Check.binding.preserveApprovedRequest -or
+       $Check.binding.registryReleaseNonce -cne $Auth.targetNonce -or
+       $Attempt.runtime.registryReleaseNonce -cne $Auth.targetNonce -or
+       $Attempt.runtime.image -cne ('sha256:'+$X.artifacts.gateway) -or
+       $Check.binding.image -cne $Attempt.runtime.image -or
+       $Auth.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+       $Go.schemaVersion -ne 1 -or $Go.checkDigest -cne $CheckHash.ToLowerInvariant() -or
+       $Go.sourceRecordDigest -cne $Auth.sourceRecordDigest -or $Go.attemptId -cne $Auth.attemptId -or
+       $Go.targetGeneration -cne $Auth.targetGeneration -or
+       -not (Same-ExpandingJson $Attempt.sourceReceipt $Check.sourceReceipt -Scope receipt)){
+        throw 'RELEASE_EXPANDING_INTENT_CHANGED'
+    }
+    $B=$Attempt.PSObject.Properties['bootstrapBegin']
+    $First=$null;$Companion=$null;$Checkpoint=$null
+    if($B){
+        $First=$B.Value.first
+        if(-not $First -or $First.deploymentAuthorized -ne $false -or
+           $First.authorization.edgeReceipt.requestDigest -cne $X.requestDigest -or
+           $First.authorization.edgeReceipt.sourceCursor -cne $Check.binding.sourceSha -or
+           -not (Same-ExpandingJson $First.normal $X.normal) -or
+           -not (Same-ExpandingJson $First.phasePlan $B.Value.phasePlan) -or
+           -not (Same-ExpandingJson $First.begin.holdSnapshot $B.Value.holdSnapshot) -or
+           -not (Same-ExpandingJson $First.pair $B.Value.pair) -or
+           $First.phasePlan.registryDigest -cne $B.Value.registryDigest){
+            throw 'RELEASE_EXPANDING_BEGIN_CHANGED'
+        }
+        $WithoutEdge=Copy-BoundedReleaseJson $First.authorization
+        $WithoutEdge.PSObject.Properties.Remove('edgeReceipt')
+        # Both values were validated against the same independently read
+        # review. Compare keys independently of JSON object ordering.
+        foreach($Field in $Auth.PSObject.Properties.Name){
+            if(-not (Same-ExpandingJson $WithoutEdge.$Field $Auth.$Field)){throw 'RELEASE_EXPANDING_BEGIN_CHANGED'}
+        }
+        if(@($WithoutEdge.PSObject.Properties).Count -ne @($Auth.PSObject.Properties).Count){throw 'RELEASE_EXPANDING_BEGIN_CHANGED'}
+        $Checkpoint=$First.pair.checkpoint
+    }
+    $M=$Attempt.PSObject.Properties['bootstrapMaterials']
+    if($M){
+        if(-not $B -or -not (Same-ExpandingJson $M.Value.handoff $First.phasePlan.handoff) -or
+           $M.Value.generation -cne $Auth.targetGeneration -or -not $Attempt.expandingCompanion){
+            throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'
+        }
+        $Companion=$Attempt.expandingCompanion
+    }
+    if($Attempt.runtime.PSObject.Properties['registryDelivery']){
+        if(-not $M -or -not (Same-ExpandingJson $Attempt.runtime.registryDelivery $Attempt.bootstrapDelivery) -or
+           $Attempt.runtime.maintenanceGeneration -cne $Auth.targetGeneration -or
+           $Attempt.runtime.registryProfileDigest -cne $M.Value.gatewayProfileDigest){
+            throw 'RELEASE_EXPANDING_RECEIVER_CHANGED'
+        }
+    }elseif($Runtime -or $Attempt.phase -cin @('Created','Staged','Complete') -or
+            $Attempt.runtime.registryProfileDigest -cne $Check.binding.registryProfileDigest){
+        throw 'RELEASE_EXPANDING_RECEIVER_CHANGED'
+    }
+    return @{attempt=$Attempt;check=$Check;go=$Go;expanding=$X;first=$First
+        pair=@{registryImage=('sha256:'+$X.artifacts.registry);backupRoot=$X.roots.backup
+            checked=@{registry=@{checkpoint=$Checkpoint;binding=@{authorityDigest=$Auth.successorAuthorityDigest}}
+                gateway=@{companion=$Companion}}}}
+}
+
+function Read-ExpandingStoppedPair {
+    param($Intent,$Source,[switch]$Write)
+    $X=$Intent.expanding
+    $Args=@($Source,$X.spec,$X.authorization,$X.normal,$X.artifacts,$X.roots,'State')
+    $Written=$null
+    if($Write -and -not $Intent.first){
+        try {$Written=Invoke-ExpandingRegistryHelper @Args}
+        catch {Write-Warning 'RELEASE_EXPANDING_BEGIN_READBACK'}
+    }
+    $Actual=Invoke-ExpandingRegistryHelper @Args -VerifyOnly
+    if(($Written -and -not (Same-ExpandingJson $Written $Actual)) -or
+       ($Intent.first -and -not (Same-ExpandingJson $Intent.first $Actual)) -or
+       $Actual.deploymentAuthorized -ne $false -or
+       $Actual.authorization.edgeReceipt.requestDigest -cne $X.requestDigest -or
+       $Actual.authorization.edgeReceipt.sourceCursor -cne $Intent.check.binding.sourceSha -or
+       -not (Same-ExpandingJson $Actual.normal $X.normal)){
+        throw 'RELEASE_EXPANDING_BEGIN_CHANGED'
+    }
+    return $Actual
+}
+
+function Seal-ExpandingFinalProfiles {
+    param($Source,$CheckPath,$CheckHash)
+    $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash
+    $X=$Intent.expanding;$First=$Intent.first
+    if(-not $First){throw 'RELEASE_EXPANDING_BEGIN_CHANGED'}
+    Assert-PairedFrozenSource $Intent $Source
+    Assert-BootstrapNoReceiver $Intent
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    $Saved=$Intent.attempt.PSObject.Properties['bootstrapMaterials']
+    if($Publication.state -cne 'Committed' -or
+       (-not $Saved -and -not (Same-ExpandingJson $Publication.record $X.normal))){
+        throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+    }
+    $RArgs=@($Source,$X.spec,$X.authorization,$X.normal,$X.artifacts,$X.roots,'Registry',$First)
+    $W=$null
+    if(-not $Saved){
+        try {$W=Invoke-ExpandingRegistryHelper @RArgs}catch{Write-Warning 'RELEASE_EXPANDING_REGISTRY_SEAL_READBACK'}
+    }
+    $Registry=Invoke-ExpandingRegistryHelper @RArgs -VerifyOnly
+    if(($W -and -not (Same-ExpandingJson $W $Registry)) -or $Registry.deploymentAuthorized -ne $false -or
+       $Registry.result -cne 'EXPANDING_REGISTRY_FINAL_MATERIAL_ONLY' -or
+       $Registry.profileDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Registry.fileHashes.'profile.json' -cne $Registry.profileDigest){
+        throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'
+    }
+    $GatewayRegistry=@{incumbentProfile=$X.registryProfile;incumbentProfileDigest=$X.registryProfileDigest
+        profile=$Registry.profile;profileDigest=$Registry.profileDigest;review=$X.review}
+    $GArgs=@($Source,$X.spec,$X.authorization,$GatewayRegistry,$X.roots,$X.artifacts,$First)
+    $W=$null
+    if(-not $Saved){
+        try {$W=Invoke-ExpandingGatewayMaterial @GArgs}catch{Write-Warning 'RELEASE_EXPANDING_GATEWAY_SEAL_READBACK'}
+    }
+    $Gateway=Invoke-ExpandingGatewayMaterial @GArgs -VerifyOnly
+    if(($W -and -not (Same-ExpandingJson $W $Gateway)) -or $Gateway.deploymentAuthorized -ne $false -or
+       $Gateway.result -cne 'EXPANDING_GATEWAY_FINAL_MATERIAL_ONLY' -or
+       $Gateway.registryProfileDigest -cne $Registry.profileDigest -or
+       $Gateway.fileHashes.'profile.json' -cne $Gateway.profileDigest -or
+       $Gateway.profileDigest -cnotmatch '^[0-9a-f]{64}$' -or -not $Gateway.companion){
+        throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'
+    }
+    Assert-PairedFrozenSource $Intent $Source
+    Assert-BootstrapNoReceiver $Intent
+    if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Publication)){throw 'RELEASE_EXPANDING_PHASE_CHANGED'}
+    $Material=[ordered]@{gatewayProfileDigest=$Gateway.profileDigest;registryProfileDigest=$Registry.profileDigest
+        generation=$X.authorization.targetGeneration;handoff=$First.phasePlan.handoff
+        gatewayHashes=$Gateway.fileHashes;registryHashes=$Registry.fileHashes}
+    if($Saved){
+        if(-not (Same-ExpandingJson $Saved.Value $Material) -or -not (Same-ExpandingJson $Intent.attempt.expandingCompanion $Gateway.companion)){
+            throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'
+        }
+    }else{
+        $Intent.attempt|Add-Member -NotePropertyName bootstrapMaterials -NotePropertyValue $Material
+        $Intent.attempt|Add-Member -NotePropertyName expandingCompanion -NotePropertyValue $Gateway.companion
+        $script:R=$Intent.attempt;Save -FlushToDisk
+    }
+    $script:R=Read-Private $script:RecordPath
+    if(-not (Same-ExpandingJson $script:R.bootstrapMaterials $Material)){throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'}
+    return $Material
+}
+
+function Publish-ExpandingFrozenPhases {
+    param($Source,$CheckPath,$CheckHash)
+    $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash
+    $First=$Intent.first;$X=$Intent.expanding
+    if(-not $First -or -not $Intent.attempt.bootstrapMaterials){throw 'RELEASE_EXPANDING_MATERIAL_CHANGED'}
+    Assert-PairedFrozenSource $Intent $Source
+    Assert-BootstrapNoReceiver $Intent
+    $Actual=Read-ExpandingStoppedPair $Intent $Source
+    $Records=@($X.normal)+@($Actual.phasePlan.records)
+    $Pin=$Actual.phasePlan.registryDigest
+    $Anchor=(Read-SuccessorPublication $Source).anchor
+    $Index=$Anchor.record.sequence-$X.normal.sequence
+    if($Index -lt 0 -or $Index -gt 4 -or -not (Same-ExpandingJson $Anchor.record $Records[$Index]) -or
+       $Anchor.digest -cne $Records[$Index+1].previousDigest -or
+       ($Index -eq 0 -and $null -ne $Anchor.registryDigest) -or
+       ($Index -gt 0 -and $Anchor.registryDigest -cne $Pin) -or
+       ($Anchor.state -ceq 'Pending' -and ($Index -ge 4 -or
+         -not (Same-ExpandingJson $Anchor.next $Records[$Index+1]) -or $Anchor.nextRegistryDigest -cne $Pin))){
+        throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+    }
+    if($Index -eq 4){$null=Publish-SuccessorInterlock $Source $Records[4] $Pin}
+    else{
+        for($N=$Index+1;$N -le 4;$N++){
+            if((Publish-SuccessorInterlock $Source $Records[$N] $Pin) -cne $Records[$N+1].previousDigest){
+                throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+            }
+        }
+    }
+    $Anchor=(Read-SuccessorPublication $Source).anchor
+    if($Anchor.state -cne 'Committed' -or $Anchor.digest -cne $Records[5].previousDigest -or
+       $Anchor.registryDigest -cne $Pin -or -not (Same-ExpandingJson $Anchor.record $Records[4])){
+        throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+    }
+    Assert-PairedFrozenSource $Intent $Source
+    Assert-BootstrapNoReceiver $Intent
+    Assert-Release-Production
+    return $Anchor
+}
+
+function Prepare-ExpandingFrozenPair {
+    param($Source,$CheckPath,$CheckHash)
+    $Intent=Read-BootstrapFrozenIntent $Source $CheckPath $CheckHash
+    $X=$Intent.expanding
+    Assert-Release-Production
+    Assert-BootstrapNoReceiver $Intent
+    $Rows=Read-OrdinarySuccessorSource $Source -PublicationRecovery
+    $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.gateway DisableRestart) Stop
+    $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.registry DisableRestart) Stop
+    Assert-PairedFrozenSource $Intent $Source
+    $null=Read-ExpandingGatewayReturnProof $Source $X.spec $X.authorization $Intent.check.sourceReceipt
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    if(-not $Intent.first -and ($Publication.state -cne 'Committed' -or -not (Same-ExpandingJson $Publication.record $X.normal))){
+        throw 'RELEASE_EXPANDING_PHASE_CHANGED'
+    }
+    $Actual=Read-ExpandingStoppedPair $Intent $Source -Write
+    if(-not $Intent.first){
+        $B=[ordered]@{first=$Actual;pair=$Actual.pair;phasePlan=$Actual.phasePlan
+            registryDigest=$Actual.phasePlan.registryDigest;holdSnapshot=$Actual.begin.holdSnapshot
+            checkpoint=$Actual.begin.checkpoint}
+        $Intent.attempt|Add-Member -NotePropertyName bootstrapBegin -NotePropertyValue $B
+        $script:R=$Intent.attempt;Save -FlushToDisk
+    }
+    $Material=Seal-ExpandingFinalProfiles $Source $CheckPath $CheckHash
+    $null=Publish-ExpandingFrozenPhases $Source $CheckPath $CheckHash
+    return $Material
+}
+
+function Read-ExpandingFenceRow {
+    param($C,[string]$Volume,[switch]$Target)
+    Assert-OnlyWriter $Volume
+    if(-not $C){
+        if(-not $Target){throw 'RELEASE_EXPANDING_FENCE_CHANGED'}
+        return [ordered]@{containerId=$null;stateVolume=$Volume;status='absent';restart='no';writerExcluded=$true}
+    }
+    $Actual=Container $C.Id
+    if($Actual.Id -cne $C.Id -or $Actual.Image -cne $C.Image -or
+       $Actual.State.Status -cnotin $(if($Target){@('created','exited')}else{@('exited')}) -or
+       $Actual.HostConfig.RestartPolicy.Name -cne 'no' -or $Actual.HostConfig.RestartPolicy.MaximumRetryCount -ne 0){
+        throw 'RELEASE_EXPANDING_FENCE_CHANGED'
+    }
+    $Mount=@($Actual.Mounts|Where-Object{$_.Name -ceq $Volume -and $_.Type -ceq 'volume' -and $_.RW -eq $true})
+    if($Mount.Count -ne 1){throw 'RELEASE_EXPANDING_FENCE_CHANGED'}
+    return [ordered]@{containerId=$Actual.Id;stateVolume=$Volume;status=$Actual.State.Status;restart='no';writerExcluded=$true}
+}
+function Get-ExpandingCancellationProof {
+    param($Intent,$Rows,$Candidate,$Receiver)
+    $Source=$Intent.attempt.source;$P=$Intent.attempt.runtime;$X=$Intent.expanding
+    $Ids=@();if($Candidate){$Ids+=@($Candidate.Id)};if($Receiver){$Ids+=@($Receiver.Id)}
+    Assert-PairedFrozenSource $Intent $Source -CandidateIds $Ids
+    Assert-CorrectiveGateAbsent $P
+    $First=Read-ExpandingStoppedPair $Intent $Source
+    $Gateway=Read-ExpandingGatewayReturnProof $Source $X.spec $X.authorization $Intent.check.sourceReceipt $P -RequireTarget:([bool]$Candidate)
+    $Fence=[ordered]@{sourceRecordDigest=$Source.hash.ToLowerInvariant();attemptId=$First.authorization.attemptId
+        targetNonce=$First.authorization.targetNonce
+        sourceGateway=(Read-ExpandingFenceRow $Rows.gateway $Source.runtime.stateVolume)
+        sourceRegistry=(Read-ExpandingFenceRow $Rows.registry ('fortis-registry-state-e13b-'+$Source.runtime.registryReleaseNonce.Replace('-','')))
+        targetGateway=(Read-ExpandingFenceRow $Candidate $P.stateVolume -Target)
+        targetRegistry=(Read-ExpandingFenceRow $Receiver ('fortis-registry-state-e13b-'+$P.registryReleaseNonce.Replace('-','')) -Target)}
+    Assert-CorrectiveGateAbsent $P
+    $Volumes=@($Fence.sourceGateway.stateVolume,$Fence.sourceRegistry.stateVolume,$Fence.targetGateway.stateVolume,$Fence.targetRegistry.stateVolume)
+    Assert-ReleaseVolumeHolders $Volumes (@($Rows.gateway.Id,$Rows.registry.Id)+$Ids) 'RELEASE_EXPANDING_FENCE_CHANGED'
+    Assert-OperationalMaintenanceHolders $Source (@($Rows.gateway.Id,$Rows.registry.Id)+$Ids) 'RELEASE_EXPANDING_FENCE_CHANGED'
+    return [ordered]@{schemaVersion=1;normal=$First.normal;authorization=$First.authorization
+        pair=$First.pair;receipts=$First.begin.receipts;holdSnapshot=$First.begin.holdSnapshot
+        readback=[ordered]@{originalCheckpoint=$First.authorization.originalCheckpoint;edgeReceipt=$First.authorization.edgeReceipt
+            targetBegin=$First.begin;gateway=$Gateway;fencing=$Fence;activation=[ordered]@{active=$false;markerPresent=$false}}}
+}
+function Restore-ExpandingSourcePair {
+    param($Intent,$Rows,$Candidate,$Receiver)
+    $Source=$Intent.attempt.source;$P=$Source.runtime;$X=$Intent.expanding
+    $Ids=@();if($Candidate){$Ids+=@($Candidate.Id)};if($Receiver){$Ids+=@($Receiver.Id)}
+    $Published=(Read-SuccessorPublication $Source).anchor
+    $Saved=$Intent.attempt.PSObject.Properties['expandingReturn']
+    $Returned=$Intent.attempt.phase -ceq 'Returned'
+    if($Returned -and -not $Saved){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+    if(-not $Saved){
+        if($Published.state -ceq 'Committed' -and (Same-ExpandingJson $Published.record $X.normal)){
+            if($Candidate -or $Receiver){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+            # Before advancement the original is still authoritative. A
+            # changed original aborts Apply, but is not replaced or rewound.
+            $Return=[ordered]@{record=$X.normal;digest=$Published.digest;cancellation=$null}
+        }else{
+            if(-not $Intent.first){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+            $First=$Intent.first
+            $Records=@($First.phasePlan.records)
+            $Next=if($Published.state -ceq 'Pending'){$Published.next}else{$Published.record}
+            $Match=@($Records|Where-Object{Same-ExpandingJson $_ $Next})
+            if($Match.Count -ne 1){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+            $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.gateway DisableRestart) Stop
+            $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.registry DisableRestart) Stop
+            $Rows=Read-OrdinarySuccessorSource $Source -Frozen -CandidateIds $Ids
+            $Proof=Get-ExpandingCancellationProof $Intent $Rows $Candidate $Receiver
+            # Reconcile only the already durable advancing intent. No next
+            # expanding phase is invented during Return.
+            $null=Publish-SuccessorInterlock $Source $Next $First.phasePlan.registryDigest
+            $Published=(Read-SuccessorPublication $Source).anchor
+            if($Published.state -cne 'Committed' -or -not (Same-ExpandingJson $Published.record $Next)){
+                throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+            }
+            $Plan=State-Helper @{action='expanding_cancel_plan';previous=$Published.record;proof=$Proof}
+            $Return=[ordered]@{record=$Plan.record;digest=$Plan.digest;cancellation=$Proof}
+        }
+        $Intent.attempt|Add-Member -NotePropertyName expandingReturn -NotePropertyValue $Return
+        $script:R=$Intent.attempt;Save -FlushToDisk
+        $Intent=Read-BootstrapFrozenIntent $Source $Intent.attempt.bootstrapCheckRecord $Intent.attempt.bootstrapCheckHash -Returning
+        if(-not (Same-ExpandingJson $Intent.attempt.expandingReturn $Return)){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+    }else{$Return=$Saved.Value}
+    if($Return.record.phase -cne 'NORMAL' -or $Return.record.generation -cne $P.maintenanceGeneration){
+        throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+    }
+    $Published=(Read-SuccessorPublication $Source).anchor
+    if($Return.cancellation){
+        $Committed=($Published.state -ceq 'Committed' -and (Same-ExpandingJson $Published.record $Return.record))
+        if(-not $Committed -or ($Rows.gateway.State.Status -ceq 'exited' -and $Rows.registry.State.Status -ceq 'exited')){
+            $Rows=Read-OrdinarySuccessorSource $Source -Frozen -CandidateIds $Ids
+            $Fresh=Get-ExpandingCancellationProof $Intent $Rows $Candidate $Receiver
+            if(-not (Same-ExpandingJson $Fresh $Return.cancellation)){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+        }
+        if($Committed -and ($Rows.gateway.State.Status -ceq 'running' -or $Rows.registry.State.Status -ceq 'running')){
+            $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Return.digest -LatestPin
+            Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Published
+        }
+        if((Publish-SuccessorInterlock $Source $Return.record $null $Return.cancellation) -cne $Return.digest){
+            throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+        }
+    }elseif(-not (Same-ExpandingJson $Return.record $X.normal)){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+    $Published=(Read-SuccessorPublication $Source).anchor
+    if($Published.state -cne 'Committed' -or $Published.digest -cne $Return.digest -or
+       -not (Same-ExpandingJson $Published.record $Return.record) -or $null -ne $Published.registryDigest){
+        throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+    }
+    Assert-CorrectiveGateAbsent $Intent.attempt.runtime
+    $Rows=Read-OrdinarySuccessorSource $Source -PublicationRecovery -CandidateIds $Ids
+    if($Returned){
+        foreach($C in @($Rows.gateway,$Rows.registry)){
+            if($C.State.Status -cne 'running' -or $C.HostConfig.RestartPolicy.Name -cne 'unless-stopped'){
+                throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+            }
+        }
+    }
+    # Use the original images and retained volumes. No original profile
+    # reseal and no substitute copy. The old reader checks NORMAL itself.
+    if(-not $Returned -and $Rows.registry.State.Status -ceq 'exited'){
+        $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.registry DisableRestart) Start
+    }
+    Wait-CorrectiveRegistryListener $Rows.registry.Id
+    $Delivery=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Return.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $Delivery $P.registryDelivery $Published
+    if($Return.cancellation -and $Rows.gateway.State.Status -ceq 'exited'){
+        foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
+            if($Delivery.registryCheckpoint.$Field -cne $X.authorization.originalCheckpoint.$Field){
+                throw 'RELEASE_EXPANDING_RETURN_CHANGED'
+            }
+        }
+    }
+    if(-not $Returned){
+        $null=Set-BootstrapContainerState (Container $Rows.registry.Id) RestoreRestart
+        if($Rows.gateway.State.Status -ceq 'exited'){
+            $null=Set-BootstrapContainerState (Set-BootstrapContainerState $Rows.gateway DisableRestart) Start
+        }
+        Wait-Healthy $Rows.gateway.Id
+        $null=Set-BootstrapContainerState (Container $Rows.gateway.Id) RestoreRestart
+    }
+    Admit-Source (Container $Rows.gateway.Id) $Source
+    Assert-CorrectiveGateAbsent $Intent.attempt.runtime
+    if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Published)){throw 'RELEASE_EXPANDING_RETURN_CHANGED'}
+}
+
+# Ordinary production caller of the existing preliminary profile producers.
+# Owner provisions inactive empty roots and matching private keys separately.
+# This action never starts a receiver, creates holds or advances publication.
+function Invoke-OrdinaryPreparation {
+    param($Source)
+    $P=$Source.runtime;$Rows=Read-OrdinarySuccessorSource $Source
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    if($Normal.schema -cne 'fortis-successor-maintenance-publication-v2' -or
+       $Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL' -or
+       $RegistryReleaseNonce -ceq $P.registryReleaseNonce){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    foreach($ImageId in @($script:Image,$SuccessorRegistryImage)){
+        $Info=@(Docker-Json @('image','inspect',$ImageId))[0]
+        $Uid=if($ImageId -ceq $SuccessorRegistryImage){'20002:20002'}else{'10001:10001'}
+        if($Info.Id -cne $ImageId -or $Info.Os -cne 'linux' -or $Info.Architecture -cne 'amd64' -or
+           $Info.Config.User -cne $Uid -or @($Info.Config.Entrypoint|Where-Object{$_}).Count -or
+           $Info.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha){throw 'RELEASE_ORDINARY_PREPARE_IMAGE_CHANGED'}
+    }
+    $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Normal.digest -LatestPin
+    Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Normal
+    if($Live.registryCheckpoint.sourceCursor -cne $SourceSha){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    Assert-NativeRepoRead
+    $Receipt=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
+    $Id=$RegistryReleaseNonce.Replace('-','');$OldId=$P.registryReleaseNonce.Replace('-','')
+    Assert-CorrectiveTargetHolders $RegistryReleaseNonce @() -PreparedProfiles
+    $RPrepared='fortis-registry-config-e13b-'+$Id+'-prepared'
+    $GPrepared='fortis-r7-registry-reader-'+$Id+'-prepared'
+    $RKeys='fortis-registry-next-keys-'+$Id;$GKeys='fortis-r7-registry-next-keys-'+$Id
+    Assert-ReleaseVolumeHolders @($RKeys,$GKeys,('fortis-registry-bootstrap-backup-'+$Id)) @() 'RELEASE_ORDINARY_PREPARE_HOLDER_CHANGED'
+    $Common=@('type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+    $RegistryMounts=$Common+@(
+        ('type=volume,source=fortis-registry-state-e13b-'+$OldId+',target=/run/fortis-registry-state,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-config-e13b-'+$OldId+',target=/run/fortis-registry-runtime,readonly,volume-nocopy'),
+        ('type=volume,source='+$RKeys+',target=/run/fortis-registry-next-keys,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-config-e13b-'+$Id+',target=/final,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-state-e13b-'+$Id+',target=/state-target,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-bootstrap-backup-'+$Id+',target=/reserve,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-source-'+$Id+',target=/run/fortis-registry-source,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-read-'+$Id+',target=/run/fortis-registry-read,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-registry-source-evidence-'+$Id+',target=/run/fortis-registry-source-evidence,readonly,volume-nocopy'))
+    $GatewayMounts=$Common+@(
+        ('type=volume,source='+$P.registryReaderVolume+',target=/run/r7-registry-reader,readonly,volume-nocopy'),
+        ('type=volume,source='+$P.stateVolume+',target=/source,readonly,volume-nocopy'),
+        ('type=volume,source='+$GKeys+',target=/run/fortis-registry-next-keys,readonly,volume-nocopy'),
+        ('type=volume,source=fortis-r7-registry-reader-'+$Id+',target=/final,readonly,volume-nocopy'))
+    $RCode=@'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.registry.owner_functional_v1_bootstrap import _successor_inputs,prepare_ordinary_registry_material,inspect_expanding_receiver_roots
+from fortis_approvals.r7_registry_reader_mount import inspect_bootstrap_empty_profile_target,_check_owner_readonly_mount
+from fortis_approvals.integrations.registry.read_contract import private_planner_key
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+p=json.load(sys.stdin)
+config,_,pins=_successor_inputs(p['oldRegistryDigest'])
+if p['mode']=='inspect':
+    keys=Path('/run/fortis-registry-next-keys');_check_owner_readonly_mount(keys)
+    private_planner_key(keys/'semantic-peer.key',p['peer']);private_planner_key(keys/'semantic-frame.key',p['frame'])
+    sc.need(len({p['peer'],p['frame'],pins['peerKeyDigest'],pins['frameKeyDigest']})==4,'ORDINARY_PREPARE_KEYS_CHANGED')
+    out={'profile':config,'roots':{'preparedRegistry':inspect_bootstrap_empty_profile_target(),
+         'registry':inspect_bootstrap_empty_profile_target(Path('/final')),
+         'state':inspect_bootstrap_empty_profile_target(Path('/state-target')),
+         'backup':inspect_bootstrap_empty_profile_target(Path('/reserve')),**inspect_expanding_receiver_roots(config)}}
+else:
+    out=prepare_ordinary_registry_material(p['oldRegistryDigest'],source_sha=p['source'],normal=p['normal'],
+        peer_key_digest=p['peer'],frame_key_digest=p['frame'],verify_only=p['mode']=='verify',expected_target=p['roots']['preparedRegistry'])
+print(sc.canonical(out))
+'@
+    $GCode=@'
+import json,sqlite3,sys
+from pathlib import Path
+from contextlib import closing
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.r7_unified_server import _installed_policy_source_digest
+from fortis_approvals.r7_registry_reader_mount import MOUNT,_load_sealed_registry_reader,_check_owner_readonly_mount,inspect_bootstrap_empty_profile_target,prepare_ordinary_gateway_material
+from fortis_approvals.extensions.composite_preservation import inspect_companion
+from fortis_approvals.integrations.registry_contracts.maintenance_seal import require_quiescent_companion
+from fortis_approvals.integrations.registry.read_contract import private_planner_key
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+p=json.load(sys.stdin)
+sc.need(_installed_policy_source_digest()==p['newSource'],'ORDINARY_PREPARE_IMAGE_CHANGED')
+if p['mode']=='inspect':
+    loaded=_load_sealed_registry_reader(MOUNT,p['oldNonce'],p['oldSource'])
+    sc.need(loaded is not None and loaded[2]==p['oldGatewayDigest'],'ORDINARY_PREPARE_SOURCE_CHANGED')
+    reader,profile,_=loaded
+    _check_owner_readonly_mount(Path('/source'));keys=Path('/run/fortis-registry-next-keys');_check_owner_readonly_mount(keys)
+    private_planner_key(keys/'planner.key',p['peer']);private_planner_key(keys/'semantic-frame.key',p['frame'])
+    sc.need(len({p['peer'],p['frame'],profile['plannerKeySha256'],profile['semanticFrameKeySha256']})==4,'ORDINARY_PREPARE_KEYS_CHANGED')
+    composition=sc.loads_strict(reader._successor_config._raw)
+    with closing(sqlite3.connect('file:/source/private/approvals.sqlite?mode=ro',uri=True)) as db:
+        db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+        reader._policy_history.verify_successor_storage(db,composition['successorDigest'])
+        companion=inspect_companion(db);require_quiescent_companion(companion)
+    out={'companionDigest':sc.digest(companion),'roots':{'preparedGateway':inspect_bootstrap_empty_profile_target(),'gateway':inspect_bootstrap_empty_profile_target(Path('/final'))}}
+else:
+    out=prepare_ordinary_gateway_material(incumbent_nonce=p['oldNonce'],incumbent_source_digest=p['oldSource'],
+        incumbent_profile_digest=p['oldGatewayDigest'],registry_profile=p['registryProfile'],registry_profile_digest=p['oldRegistryDigest'],
+        new_source_digest=p['newSource'],nonce=p['nonce'],peer_key_digest=p['peer'],frame_key_digest=p['frame'],companion_digest=p['companionDigest'],
+        incumbent_core=Path('/source/private/approvals.sqlite'),normal=p['normal'],verify_only=p['mode']=='verify',expected_target=p['roots']['preparedGateway'])
+print(sc.canonical(out))
+'@
+    $Data=@{source=$SourceSha;normal=$Normal.record;oldRegistryDigest=$Rows.receiver.profileDigest
+        oldGatewayDigest=$P.registryProfileDigest;oldNonce=$P.registryReleaseNonce
+        oldSource=(Image-Registry-Source-Digest -ImageId $P.image);newSource=(Image-Registry-Source-Digest -ImageId $script:Image)
+        nonce=$RegistryReleaseNonce;peer=$OrdinaryPeerKeySha256;frame=$OrdinaryFrameKeySha256;mode='inspect'}
+    function Run-OrdinaryMaterial($Role,$Mode){
+        $Data.mode=$Mode
+        if($Role -ceq 'registry'){
+            $Mounts=$RegistryMounts;$Volume=$RPrepared;$Uid='20002:20002';$ImageId=$SuccessorRegistryImage;$Code=$RCode
+        }else{
+            $Mounts=$GatewayMounts;$Volume=$GPrepared;$Uid='10001:10001';$ImageId=$script:Image;$Code=$GCode
+        }
+        $Access=if($Mode -ceq 'write'){''}else{',readonly'}
+        $Mounts+=@('type=volume,source='+$Volume+',target=/target,volume-nocopy'+$Access)
+        $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user',$Uid,
+            '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','1024m',
+            '--tmpfs',('/tmp:rw,noexec,nosuid,nodev,size=640m,uid='+$Uid.Split(':')[0]+',gid='+$Uid.Split(':')[1]+',mode=0700'))
+        foreach($Mount in $Mounts){Assert-Volume (($Mount -split ',')[1].Substring(7));$Args+=@('--mount',$Mount)}
+        $Args+=@($ImageId)
+        (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Data))|ConvertFrom-Json
+    }
+    $R=Run-OrdinaryMaterial registry inspect
+    $G=Run-OrdinaryMaterial gateway inspect
+    $Roots=@{}
+    foreach($Root in @($R.roots.PSObject.Properties)+@($G.roots.PSObject.Properties)){$Roots[$Root.Name]=$Root.Value}
+    $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
+    if(@($Identities|Select-Object -Unique).Count -ne $Roots.Count){throw 'RELEASE_ORDINARY_PREPARE_ROOT_ALIAS'}
+    $Data.roots=$Roots;$Data.registryProfile=$R.profile;$Data.companionDigest=$G.companionDigest
+    # No writes until both roles have read back their actual roots and keys.
+    Assert-Release-Production
+    Assert-CorrectiveTargetHolders $RegistryReleaseNonce @() -PreparedProfiles
+    Assert-ReleaseVolumeHolders @($RKeys,$GKeys,('fortis-registry-bootstrap-backup-'+$Id)) @() 'RELEASE_ORDINARY_PREPARE_HOLDER_CHANGED'
+    $null=Read-OrdinarySuccessorSource $Source
+    if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal)){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    $Registry=Run-OrdinaryMaterial registry write
+    $Gateway=Run-OrdinaryMaterial gateway write
+    if(-not (Same-ExpandingJson $Registry (Run-OrdinaryMaterial registry verify)) -or
+       -not (Same-ExpandingJson $Gateway (Run-OrdinaryMaterial gateway verify)) -or
+       $Registry.deploymentAuthorized -ne $false -or $Gateway.deploymentAuthorized -ne $false -or
+       $Gateway.registryProfileDigest -cne $Registry.profileDigest){throw 'RELEASE_ORDINARY_PREPARE_READBACK_CHANGED'}
+    $script:RegistryBoundReleaseNonce=$RegistryReleaseNonce
+    $script:RegistryReaderVolume='fortis-r7-registry-reader-'+$Id
+    $script:RegistryGatewaySourceDigest=$Data.newSource
+    $SuccessorRegistryProfileSha256=$Registry.profileDigest
+    $Compatibility=Read-OrdinarySuccessorCompatibility $Source $Normal
+    $After=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
+    if(-not (Same-ExpandingJson $Receipt $After -Scope receipt) -or
+       -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal) -or
+       $Compatibility.intent.compatibility.gateway.profileDigest -cne $Gateway.profileDigest){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    foreach($Role in @('gateway','registry','state','backup')){
+        if(-not (Same-ExpandingJson $Roots[$Role] $Compatibility.intent.compatibility.roots.$Role)){throw 'RELEASE_ORDINARY_PREPARE_ROOT_CHANGED'}
+    }
+    foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
+        if($Registry.checkpoint.$Field -cne $Compatibility.intent.compatibility.registry.checkpoint.$Field){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    }
+    return [ordered]@{schema='fortis-ordinary-prepared-material-v1';sourceRecordDigest=$Source.hash.ToLowerInvariant()
+        normalDigest=$Normal.digest;targetNonce=$RegistryReleaseNonce;gatewayImage=$script:Image;registryImage=$SuccessorRegistryImage
+        gatewayProfileDigest=$Gateway.profileDigest;registryProfileDigest=$Registry.profileDigest
+        gatewaySourceDigest=$Data.newSource;checkpoint=$Registry.checkpoint;roots=$Roots;deploymentAuthorized=$false}
+}
+
 function Read-OrdinarySuccessorCompatibility {
     param($Source,$Publication)
     $SourcePair=Read-OrdinarySuccessorSource $Source
@@ -6423,6 +7680,86 @@ function Assert-CorrectiveTargetHolders {
     }
     Assert-ReleaseVolumeHolders $Volumes $Allowed 'RELEASE_CORRECTIVE_REGISTRY_TARGET_HOLDER_CHANGED'
 }
+function Get-ExpandingReturnedHistory {
+    param($Sources)
+    if(-not $Sources.Count){return}
+    Assert-DirectoryAcl $ReleaseBase
+    $Dirs=@(Get-ChildItem -LiteralPath $ReleaseBase -Directory -Force)
+    if($Dirs.Count -gt 4096){throw 'RELEASE_REGISTRY_HISTORY_TOO_LARGE'}
+    foreach($Dir in $Dirs){
+        if($Dir.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RELEASE_REGISTRY_HISTORY_REPARSE_DENIED'}
+        if($Dir.Name -cnotmatch '^[0-9a-f]{32}$'){continue}
+        $Path=Join-Path $Dir.FullName 'record.json'
+        if(-not (Test-Path -LiteralPath $Path -PathType Leaf)){continue}
+        $R=Read-Private $Path
+        if(-not $R.PSObject.Properties['expandingHandover'] -or $R.expandingHandover -ne $true -or $R.phase -cne 'Returned' -or
+           -not $R.source -or -not $R.source.path -or -not $Sources.ContainsKey($R.source.path)){continue}
+        $Ret=$R.expandingReturn;$Proof=$Ret.cancellation
+        if(-not $Proof){continue}
+        $First=$R.bootstrapBegin.first;$Auth=$Proof.authorization;$F=$Proof.readback.fencing
+        if($R.schema -cne 'fortis-extension-release-v1' -or $R.activated -ne $false -or
+           $R.source.hash -ine $Sources[$R.source.path] -or $Auth.sourceRecordDigest -ine $R.source.hash -or
+           $R.bootstrapOwnerGo.attemptId -cne $Auth.attemptId -or $R.runtime.registryReleaseNonce -cne $Auth.targetNonce -or
+           (Get-FileHash -LiteralPath $R.bootstrapCheckRecord -Algorithm SHA256).Hash -ine $R.bootstrapCheckHash -or
+           $Ret.digest -cnotmatch '^[0-9a-f]{64}$' -or $Ret.record.phase -cne 'NORMAL' -or
+           $Ret.record.generation -cne $R.source.runtime.maintenanceGeneration -or
+           $Ret.record.attempt.attemptId -cne $Auth.attemptId -or
+           $Ret.record.sequence -le $Proof.normal.sequence -or
+           $Proof.readback.activation.active -ne $false -or $Proof.readback.activation.markerPresent -ne $false -or
+           -not (Same-ExpandingJson $First.normal $Proof.normal) -or
+           -not (Same-ExpandingJson $First.authorization $Auth) -or
+           -not (Same-ExpandingJson $First.pair $Proof.pair) -or
+           -not (Same-ExpandingJson $First.begin $Proof.readback.targetBegin) -or
+           -not (Same-ExpandingJson $First.begin.receipts $Proof.receipts) -or
+           -not (Same-ExpandingJson $First.begin.holdSnapshot $Proof.holdSnapshot)){
+            throw 'RELEASE_EXPANDING_RETURN_HISTORY_CHANGED'
+        }
+        $Check=Read-Private $R.bootstrapCheckRecord
+        if($Check.binding.sourceHash -ine $R.source.hash -or
+           $Check.binding.expandingCheck.authorization.attemptId -cne $Auth.attemptId -or
+           $Check.binding.expandingCheck.authorization.normalDigest -cne $Auth.normalDigest -or
+           $R.runtime.image -cne ('sha256:'+$Check.binding.expandingCheck.artifacts.gateway)){
+            throw 'RELEASE_EXPANDING_RETURN_HISTORY_CHANGED'
+        }
+        $Previous=@($First.phasePlan.records|Where-Object{$_.sequence -eq ($Ret.record.sequence-1)})
+        if($Previous.Count -ne 1 -or $Previous[0].attempt.attemptId -cne $Auth.attemptId){
+            throw 'RELEASE_EXPANDING_RETURN_HISTORY_CHANGED'
+        }
+        foreach($Role in @('targetGateway','targetRegistry')){
+            $Row=$F.$Role
+            $Expected=if($Role -ceq 'targetGateway'){$R.runtime.pilotId}else{$R.bootstrapReceiver.id}
+            $Volume=if($Role -ceq 'targetGateway'){$R.runtime.stateVolume}else{'fortis-registry-state-e13b-'+$Auth.targetNonce.Replace('-','')}
+            if($Row.writerExcluded -ne $true -or $Row.restart -cne 'no' -or $Row.stateVolume -cne $Volume -or
+               [string]$Row.containerId -cne [string]$Expected -or
+               ($Expected -and ($Expected -cnotmatch '^[0-9a-f]{64}$' -or $Row.status -cnotin @('created','exited'))) -or
+               (-not $Expected -and $Row.status -cne 'absent')){
+                throw 'RELEASE_EXPANDING_RETURN_HISTORY_CHANGED'
+            }
+        }
+        if($R.bootstrapReceiver -and $R.bootstrapReceiver.image -cne ('sha256:'+$Check.binding.expandingCheck.artifacts.registry)){
+            throw 'RELEASE_EXPANDING_RETURN_HISTORY_CHANGED'
+        }
+        $R
+    }
+}
+function Test-ExpandingReturnedNormal {
+    param($Source,$Actual,$Expected)
+    if(-not $Actual.cancellation){return $false}
+    $Sources=@{};$Sources[$Source.path]=$Source.hash
+    $Rows=@(Get-ExpandingReturnedHistory $Sources)
+    $Record=$Actual.record;$Digest=$Actual.digest;$Proof=$Actual.cancellation
+    for($I=0;$I -lt 128;$I++){
+        $Matches=@($Rows|Where-Object{$_.expandingReturn.digest -ceq $Digest -and
+            (Same-ExpandingJson $_.expandingReturn.record $Record) -and
+            (-not $Proof -or (Same-ExpandingJson $_.expandingReturn.cancellation $Proof))})
+        if($Matches.Count -ne 1){return $false}
+        $Prior=$Matches[0].expandingReturn.cancellation
+        if($Prior.normal.sequence -ge $Record.sequence){return $false}
+        if(Same-ExpandingJson $Prior.normal $Expected){return $true}
+        $Record=$Prior.normal;$Digest=$Prior.authorization.normalDigest;$Proof=$null
+    }
+    return $false
+}
 function Assert-OperationalMaintenanceHolders {
     param($Source,[string[]]$Allowed,[string]$ErrorCode)
     # The global operational volumes survive releases. Only exact recorded
@@ -6434,7 +7771,7 @@ function Assert-OperationalMaintenanceHolders {
            (Get-FileHash -LiteralPath $Cursor.path -Algorithm SHA256).Hash -ine $Cursor.hash){
             throw $ErrorCode
         }
-        $Seen[$Cursor.path]=$true
+        $Seen[$Cursor.path]=$Cursor.hash
         $Record=Read-Private $Cursor.path
         $Receiver=$Record.bootstrapReceiver
         if($Record.schema -cne 'fortis-extension-release-v1' -or $Record.phase -cne 'Complete' -or
@@ -6448,10 +7785,21 @@ function Assert-OperationalMaintenanceHolders {
         $Retained[$Receiver.id]=$Receiver.image
         $Cursor=$Record.source
     }
-    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') $Allowed $ErrorCode -RetainedReadOnly $Retained
+    $ReturnedStatus=@{}
+    foreach($R in @(Get-ExpandingReturnedHistory $Seen)){
+        $F=$R.expandingReturn.cancellation.readback.fencing
+        foreach($Role in @('targetGateway','targetRegistry')){
+            $Row=$F.$Role
+            if(-not $Row.containerId){continue}
+            if($Retained.ContainsKey($Row.containerId)){throw $ErrorCode}
+            $Retained[$Row.containerId]=if($Role -ceq 'targetGateway'){$R.runtime.image}else{$R.bootstrapReceiver.image}
+            $ReturnedStatus[$Row.containerId]=$Row.status
+        }
+    }
+    Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') $Allowed $ErrorCode -RetainedReadOnly $Retained -ReturnedStatus $ReturnedStatus
 }
 function Assert-ReleaseVolumeHolders {
-    param([string[]]$Volumes,[string[]]$Allowed,[string]$ErrorCode,$RetainedReadOnly=$null)
+    param([string[]]$Volumes,[string[]]$Allowed,[string]$ErrorCode,$RetainedReadOnly=$null,$ReturnedStatus=$null)
     $Ids=@((Docker-Text @('ps','-aq','--no-trunc')) -split '\r?\n'|Where-Object{$_})
     foreach($C in @(Inspect-Containers $Ids)){
         if($Allowed -ccontains $C.Id){continue}
@@ -6469,7 +7817,11 @@ function Assert-ReleaseVolumeHolders {
                     $Destination=if($V -ceq 'fortis-r7-maintenance-interlock-v3'){'/run/r7-maintenance'}
                         elseif($V -ceq 'fortis-r7-maintenance-anchor-v3'){'/run/r7-maintenance-anchor'}else{''}
                     if($Destination -and $RetainedReadOnly -and $RetainedReadOnly.ContainsKey($C.Id) -and
-                       $C.Image -ceq $RetainedReadOnly[$C.Id] -and $C.State.Status -ceq 'exited' -and
+                       $C.Image -ceq $RetainedReadOnly[$C.Id] -and
+                       $(if($ReturnedStatus -and $ReturnedStatus.ContainsKey($C.Id)){
+                           $C.State.Status -ceq $ReturnedStatus[$C.Id] -and
+                           ($C.State.Status -ceq 'exited' -or ($C.State.Status -ceq 'created' -and $C.State.StartedAt -ceq '0001-01-01T00:00:00Z'))
+                       }else{$C.State.Status -ceq 'exited'}) -and
                        $C.HostConfig.RestartPolicy.Name -ceq 'no' -and $C.HostConfig.RestartPolicy.MaximumRetryCount -eq 0 -and
                        $M.Type -ceq 'volume' -and $MountName -ceq $V -and $MountSource -ceq $Root -and
                        $M.Destination -ceq $Destination -and $M.RW -is [bool] -and -not $M.RW){continue}
@@ -6915,7 +8267,7 @@ if 'delivery' in p:
     delivery=p['delivery']
     if 'existingCompanion' in delivery:
         if 'legacyCompanion' in delivery or reader._successor_config.inspect_existing_companion(
-                reader,'/state/private/approvals.sqlite') != delivery['existingCompanion']:
+                reader,'/state/private/approvals.sqlite',before_activation=True) != delivery['existingCompanion']:
             raise RuntimeError('REGISTRY_STAGED_SUCCESSOR_WITNESS_CHANGED')
     else:
         prepare_staged_companion('/state/private/approvals.sqlite',
@@ -7107,6 +8459,7 @@ function Checked-Image-Binding {
     }
     if($script:RegistryDelivery){$Binding['registryDelivery']=$script:RegistryDelivery}
     if($script:CorrectivePair){$Binding['correctivePair']=$script:CorrectivePair}
+    if($script:ExpandingCheck){$Binding['expandingCheck']=$script:ExpandingCheck}
     if($script:BootstrapPair){
         $Binding['bootstrapPair']=$script:BootstrapPair
         $Binding['bootstrapReviewProofRecord']=[IO.Path]::GetFullPath($BootstrapReviewProofRecord)
@@ -7165,12 +8518,14 @@ function Save-Checked-Image {
     if($Maintenance -and (Test-Path -LiteralPath $Directory -PathType Container)){
         Assert-DirectoryAcl $Directory
     } else {Protect-Directory $Directory}
-    Write-Private $Path $Record -JsonScope root -FlushToDisk:([bool]($Maintenance -or $script:CorrectivePair -or $script:BootstrapPair))
+    Write-Private $Path $Record -JsonScope root -FlushToDisk:([bool]($Maintenance -or $script:CorrectivePair -or $script:BootstrapPair -or $script:ExpandingCheck))
     return $Path
 }
 function Assert-Checked-Image-Binding {
     param($Stored,$Expected)
-    if(-not (Same-Json $Stored $Expected)){
+    $Matches=if($Stored.expandingCheck -or $Expected.expandingCheck){Same-ExpandingJson $Stored $Expected}
+        else{Same-Json $Stored $Expected}
+    if(-not $Matches){
         throw 'RELEASE_CHECKED_IMAGE_BINDING_CHANGED'
     }
 }
@@ -7951,6 +9306,228 @@ function Complete-ActionCoreNetwork {
     Admit $C $P -AllowUnhealthy
     return $C
 }
+function Invoke-PairedReadOnlyFrozenProbe {
+    param($C,$P,[string]$InputText,$BeforeStop=$null)
+    # Only admitted, exact live containers, never caller-selected networks
+    # or volumes. The pre-stop helper executes the checked target image
+    # against the still-running source's verified read-only witnesses.
+    $PreStop=$null -ne $BeforeStop
+    if($PreStop){
+        $Target=$BeforeStop.target
+        if($Action -cne 'Apply' -or $Target.vaultVolume -cne $P.vaultVolume){
+            throw 'RELEASE_PRESTOP_PROBE_SCOPE'
+        }
+        $ProbeImage=$Target.image;$HelperRun=$Target.runId
+        $Name='fortis-release-prestop-probe-'+$HelperRun
+        $ProbeConfig=$Target.extensionsConfig
+    }else{
+        if($script:R.phase -cne 'Staged' -or $script:R.activated -or
+           -not $script:R.PSObject.Properties['bootstrapOwnerGo']){
+            throw 'RELEASE_FROZEN_PROBE_SCOPE'
+        }
+        $ProbeImage=$P.image;$HelperRun=$P.runId
+        $Name='fortis-release-frozen-probe-'+$HelperRun
+        $ProbeConfig=$P.extensionsConfig
+    }
+    if(-not (Test-SuccessorLatestDelivery $P.registryDelivery) -or
+       $P.runId -cnotmatch '^[0-9a-f]{32}$' -or $HelperRun -cnotmatch '^[0-9a-f]{32}$' -or
+       $C.Id -cnotmatch '^[0-9a-f]{64}$' -or $C.Id -cne $P.pilotId -or
+       $C.State.Status -cne 'running' -or $C.Config.Labels.'io.fortis.review-update' -cne $P.runId -or
+       $C.Image -cne $P.image -or $P.image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+       $ProbeImage -cnotmatch '^sha256:[0-9a-f]{64}$'){
+        throw 'RELEASE_FROZEN_PROBE_SCOPE'
+    }
+    # Reuse the exact candidate/source network and the necessary existing
+    # dedicated mounts. No credential or public config in native argv.
+    $Names=@((Docker-Text @('ps','-a','--format','{{.Names}}')) -split '\r?\n')
+    if($Names -ccontains $Name){throw 'RELEASE_FROZEN_HELPER_EXISTS'}
+    $Mounts=@();$Volumes=@{}; $MountBindings=@{}
+    foreach($Path in @('/state','/run/r7-registry-reader','/run/fortis-registry-read',
+        '/run/fortis-registry-source-evidence','/run/r7-maintenance','/run/r7-maintenance-anchor',
+        '/run/r7-grant','/run/r7-identity','/run/fortis-secrets')){
+        $Rows=@($C.Mounts|Where-Object{$_.Destination -ceq $Path})
+        if($Rows.Count -ne 1 -or $Rows[0].Type -cne 'volume' -or
+           $Rows[0].Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$' -or
+           $Rows[0].Source -cne ('/var/lib/docker/volumes/'+$Rows[0].Name+'/_data') -or
+           $Volumes.ContainsKey($Rows[0].Name)){
+            throw 'RELEASE_FROZEN_PROBE_MOUNT_CHANGED'
+        }
+        $Volumes[$Rows[0].Name]=$true;$MountBindings[$Path]=$Rows[0].Name
+        $Mounts+=@('--mount',('type=volume,source='+$Rows[0].Name+',target='+$Path+',readonly,volume-nocopy'))
+    }
+    $Code=@'
+import json,os,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.extensions.cli import frozen_probe, prestop_probe, expanding_prestop_probe
+from fortis_approvals.extensions.client import IntegrationClient,IntegrationTransport
+p=json.load(sys.stdin)
+os.environ['FORTIS_EXTENSIONS_CONFIG']=p['config']
+os.environ['FORTIS_RELEASE_NONCE']=p['nonce']
+os.environ['FORTIS_MACHINE_HOST']='host.docker.internal:19204'
+client=IntegrationClient(gateway=IntegrationTransport(endpoint='https://host.docker.internal:19204',
+    grant_path='/run/r7-grant/grant',certificate_path='/run/r7-identity/server.crt',
+    max_response_bytes=262144))
+try:
+    if p['source'] is None:
+        result=frozen_probe(p['probe'],client)
+    elif p.get('normalDigest') is not None:
+        result=expanding_prestop_probe({'probe':p['probe'],'source':p['source'],'normalDigest':p['normalDigest']},client)
+    else:
+        result=prestop_probe({'probe':p['probe'],'source':p['source']},client)
+    print(json.dumps(result,sort_keys=True,separators=(',',':')))
+except Exception as exc:
+    from fortis_approvals.core import Denied
+    import re
+    code=str(exc) if isinstance(exc,Denied) and re.fullmatch('[A-Z][A-Z0-9_]{1,100}',str(exc)) else 'INTEGRATION_TOOL_FAILED'
+    print(json.dumps({'error':code}),file=sys.stderr)
+    raise SystemExit(1) from None
+'@
+    $Wire=ConvertTo-BoundedReleaseJson @{config=$ProbeConfig;nonce=$P.releaseNonce
+        probe=(ConvertFrom-BoundedPrivateJson $InputText);source=$(if($PreStop){$BeforeStop.source}else{$null})
+        normalDigest=$(if($PreStop -and $BeforeStop.ContainsKey('normalDigest')){$BeforeStop.normalDigest}else{$null})}
+    $Args=@('run','--rm','-i','--pull=never','--name',$Name,
+        '--label',('io.fortis.release-frozen-probe='+$HelperRun),
+        '--network',('container:'+$C.Id),'--read-only','--no-healthcheck','--user','10001:10001',
+        '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','256m',
+        '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=16m,uid=10001,gid=10001,mode=0700')
+    $TimingPrefix=if($PreStop){'PRESTOP_PROBE'}else{'FROZEN_PROBE'}
+    Write-ReleaseTiming ($TimingPrefix+'_BEGIN')
+    try{
+        $Result=ConvertFrom-BoundedPrivateJson (Python-Code ($Args+$Mounts+@($ProbeImage)) $Code $Wire)
+    }finally{
+        # Only the ephemeral helper may be stopped here, never a retained
+        # release container. A lost CLI ACK must not leave a mounted holder.
+        $Names=@((Docker-Text @('ps','-a','--format','{{.Names}}')) -split '\r?\n')
+        if($Names -ccontains $Name){
+            $H=Container $Name
+            if($H.Image -cne $ProbeImage -or
+               $H.Config.Labels.'io.fortis.release-frozen-probe' -cne $HelperRun -or
+               $H.HostConfig.NetworkMode -cne ('container:'+$C.Id) -or
+               -not $H.HostConfig.AutoRemove -or -not $H.HostConfig.ReadonlyRootfs -or
+               $H.Config.User -cne '10001:10001' -or @($H.Mounts).Count -ne $MountBindings.Count -or
+               @($H.Mounts|Where-Object{$_.RW -or $_.Type -cne 'volume' -or
+                   -not $MountBindings.ContainsKey($_.Destination) -or
+                   $MountBindings[$_.Destination] -cne $_.Name -or
+                   $_.Source -cne ('/var/lib/docker/volumes/'+$_.Name+'/_data')}).Count){
+                throw 'RELEASE_FROZEN_HELPER_IDENTITY_CHANGED'
+            }
+            if($H.State.Status -ceq 'running'){
+                try{$null=Docker-Text @('stop','--timeout','10',$H.Id)}catch{Write-Warning 'RELEASE_FROZEN_HELPER_STOP_READBACK'}
+            }
+            if(@((Docker-Text @('ps','-a','--format','{{.Names}}')) -split '\r?\n') -ccontains $Name){
+                $After=Container $Name
+                if($After.Id -cne $H.Id -or $After.State.Status -cnotin @('created','exited')){
+                    throw 'RELEASE_FROZEN_HELPER_STILL_PRESENT'
+                }
+                # Only this exact disposable helper; never any retained pair.
+                try{$null=Docker-Text @('rm',$H.Id)}catch{Write-Warning 'RELEASE_FROZEN_HELPER_REMOVE_READBACK'}
+            }
+            if(@((Docker-Text @('ps','-a','--format','{{.Names}}')) -split '\r?\n') -ccontains $Name){
+                throw 'RELEASE_FROZEN_HELPER_STILL_PRESENT'
+            }
+        }
+    }
+    $ExpectedStatus=if($PreStop){'PRESTOP_READ_PROBES_PASS'}else{'READ_PROBES_PASS'}
+    if($Result.status -cne $ExpectedStatus -or $Result.mutationEffectsVerified -isnot [bool] -or $Result.mutationEffectsVerified -ne $false){throw 'RELEASE_FROZEN_PROBE_RESULT_CHANGED'}
+    Write-ReleaseTiming ($TimingPrefix+'_END')
+    if($PreStop){Write-Host 'FORTIS_RELEASE_PRESTOP_UPSTREAM_PASS'}else{Write-Host 'FORTIS_RELEASE_RO_FROZEN_PROBE_PASS'}
+    return $Result
+}
+
+
+function Assert-PairedReadOnlyFrozenProbeSelfTest {
+    $Previous=$script:R
+    $Fixture=@{Calls=0;Names='';Reply='{"status":"READ_PROBES_PASS","count":1,"mutationEffectsVerified":false}'}
+    $Runtime=[pscustomobject]@{runId=('a'*32);pilotId=('b'*64);image=('sha256:'+('c'*64))
+        registryDelivery=@{latestPin=$true};extensionsConfig='{}';releaseNonce='fixture';vaultVolume='fixture-vault';registryProfileDigest=('d'*64)}
+    $Action='Apply'
+    $Target=@{image=('sha256:'+('e'*64));runId=('f'*32);extensionsConfig='{}';vaultVolume=$Runtime.vaultVolume
+        configurationDigest=('1'*64);probes='[]'}
+    $MountPaths=@('/state','/run/r7-registry-reader','/run/fortis-registry-read',
+        '/run/fortis-registry-source-evidence','/run/r7-maintenance','/run/r7-maintenance-anchor',
+        '/run/r7-grant','/run/r7-identity','/run/fortis-secrets')
+    $Candidate=[pscustomobject]@{Id=$Runtime.pilotId;Image=$Runtime.image;State=@{Status='running'}
+        Config=@{Labels=@{'io.fortis.review-update'=$Runtime.runId}}
+        Mounts=@(for($i=0;$i -lt $MountPaths.Count;$i++){
+            [pscustomobject]@{Destination=$MountPaths[$i];Type='volume';Name="fixture-$i";Source="/var/lib/docker/volumes/fixture-$i/_data";RW=$true}
+        })}
+    function Docker-Text {param($Arguments)
+        if(($Arguments -join ' ') -cne 'ps -a --format {{.Names}}'){throw 'FIXTURE_UNEXPECTED_DOCKER'}
+        return $Fixture.Names
+    }
+    function Python-Code {param($Arguments,$Code,$InputText)
+        $Fixture.Calls++
+        $Wire=ConvertFrom-Json $InputText
+        $ExpectedImage=if($null -eq $Wire.source){$Runtime.image}else{$Target.image}
+        if($Arguments[-1] -cne $ExpectedImage -or
+           $Arguments -cnotcontains ('container:'+$Runtime.pilotId) -or
+           $Arguments -cnotcontains '--read-only' -or
+           $Arguments -cnotcontains '10001:10001' -or
+           $Arguments -cnotcontains 'ALL' -or
+           @($Arguments|Where-Object{$_ -cmatch '^type=volume,source=.*readonly,volume-nocopy$'}).Count -ne 9 -or
+           $Arguments -ccontains '--privileged' -or
+           $Code -cnotmatch 'result=frozen_probe' -or
+           $Wire.nonce -cne 'fixture'){
+            throw 'FIXTURE_PROBE_ARGUMENTS'
+        }
+        return $Fixture.Reply
+    }
+    function Write-ReleaseTiming {param($Name)}
+    function Expect-Denial {param([string]$Expected)
+        try{$null=Invoke-PairedReadOnlyFrozenProbe $Candidate $Runtime '{"probes":[]}';throw 'FIXTURE_UNEXPECTED_SUCCESS'}
+        catch{if($_.Exception.Message -cne $Expected){throw}}
+    }
+    try{
+        $script:R=[pscustomobject]@{phase='Staged';activated=$false;bootstrapOwnerGo=$true}
+        $Actual=Invoke-PairedReadOnlyFrozenProbe $Candidate $Runtime '{"probes":[]}'
+        if($Actual.count -ne 1 -or $Fixture.Calls -ne 1){throw 'FIXTURE_PROBE_MISSING'}
+        $script:R.phase='Complete';Expect-Denial 'RELEASE_FROZEN_PROBE_SCOPE';$script:R.phase='Staged'
+        $Candidate.Image='wrong';Expect-Denial 'RELEASE_FROZEN_PROBE_SCOPE';$Candidate.Image=$Runtime.image
+        $Fixture.Names='fortis-release-frozen-probe-'+$Runtime.runId
+        Expect-Denial 'RELEASE_FROZEN_HELPER_EXISTS';$Fixture.Names=''
+        $Candidate.Mounts[1].Name=$Candidate.Mounts[0].Name
+        $Candidate.Mounts[1].Source=$Candidate.Mounts[0].Source
+        Expect-Denial 'RELEASE_FROZEN_PROBE_MOUNT_CHANGED'
+        $Candidate.Mounts[1].Name='fixture-1';$Candidate.Mounts[1].Source='/var/lib/docker/volumes/fixture-1/_data'
+        $Fixture.Reply='{"status":"READ_PROBES_PASS","count":1,"mutationEffectsVerified":true}'
+        Expect-Denial 'RELEASE_FROZEN_PROBE_RESULT_CHANGED'
+        if($Fixture.Calls -ne 2){throw 'FIXTURE_PROBE_DENIAL_EFFECT'}
+        # The real shared argument builder runs the checked target image
+        # on the admitted incumbent's network, not the incumbent image.
+        $Fixture.Reply='{"status":"PRESTOP_READ_PROBES_PASS","count":0,"mutationEffectsVerified":false}'
+        $Before=@{source=@{nonce='fixture';sourceDigest=('2'*64);profileDigest=('d'*64)
+            configurationDigest=('3'*64);configuration='{}'};target=$Target}
+        $Actual=Invoke-PairedReadOnlyFrozenProbe $Candidate $Runtime '{"probes":[]}' -BeforeStop $Before
+        if($Actual.status -cne 'PRESTOP_READ_PROBES_PASS' -or $Fixture.Calls -ne 3){throw 'FIXTURE_PRESTOP_MISSING'}
+        $Target.vaultVolume='wrong'
+        try{$null=Invoke-PairedReadOnlyFrozenProbe $Candidate $Runtime '{"probes":[]}' -BeforeStop $Before
+            throw 'FIXTURE_PRESTOP_VAULT_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_PRESTOP_PROBE_SCOPE'){throw}}
+        if($Fixture.Calls -ne 3){throw 'FIXTURE_PRESTOP_DENIAL_EFFECT'}
+        $Target.vaultVolume=$Runtime.vaultVolume
+        # Actual host wrapper, mocked owner record and container readback.
+        $Release=@{probes='[]';configurationDigest=('3'*64)}
+        $Source=@{runtime=$Runtime;path='fixture-source'}
+        $Publication=@{state='Committed';record=@{phase='CHECK_SEALED'};digest=('4'*64)}
+        function Read-OrdinarySuccessorSource {param($Source,[switch]$PublicationRecovery)
+            return @{gateway=$Candidate;registry=@{State=@{Status='running'}}}}
+        function Read-SuccessorPublication {param($Source) return @{anchor=$Publication}}
+        function Read-Private {param($Path) return $Release}
+        function Image-Registry-Source-Digest {param($ImageId) return ('2'*64)}
+        function Step {param($Name)}
+        Assert-OrdinaryUpstreamBeforeStop $Source @{binding=@{image=$Target.image;configurationDigest=$Target.configurationDigest;vaultVolume=$Target.vaultVolume}} @{targetImageId=$Target.image} $Target
+        if($Fixture.Calls -ne 4){throw 'FIXTURE_PRESTOP_WRAPPER_MISSING'}
+        $Candidate.State.Status='exited'
+        try{Assert-OrdinaryUpstreamBeforeStop $Source @{binding=@{image=$Target.image;configurationDigest=$Target.configurationDigest;vaultVolume=$Target.vaultVolume}} @{targetImageId=$Target.image} $Target
+            throw 'FIXTURE_PRESTOP_STOPPED_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_PRESTOP_PROBE_SCOPE'){throw}}
+        $Publication.record.phase='APPLY_STOP'
+        Assert-OrdinaryUpstreamBeforeStop $Source @{binding=@{image=$Target.image;configurationDigest=$Target.configurationDigest;vaultVolume=$Target.vaultVolume}} @{targetImageId=$Target.image} $Target
+        if($Fixture.Calls -ne 4){throw 'FIXTURE_PRESTOP_STOPPED_PROBED'}
+    }finally{$script:R=$Previous}
+    Write-Host 'FORTIS_RELEASE_RO_FROZEN_PROBE_SELFTEST_PASS'
+}
+
 function Resume-Target {
     $P=$script:R.runtime;$C=Container $P.pilotName
     $Bootstrap=$script:R.PSObject.Properties['bootstrapOwnerGo']
@@ -8025,7 +9602,7 @@ function Resume-Target {
         if($Bootstrap){$C=Set-BootstrapContainerState $C Start}
         else{$null=Docker-Text @('start',$C.Id)}
     }
-    Wait-Healthy $C.Id;Admit (Container $C.Id) $P
+    Wait-Healthy $C.Id;$C=Container $C.Id;Admit $C $P
     $script:R.runtime.pilotId=$C.Id;$script:R.phase='Staged';Save -FlushToDisk:([bool]($Corrective -or $Bootstrap))
     $Gate=Running-CLI $C.Id @('gate-status')
     if($Gate.configurationDigest -cne $script:R.configurationDigest){throw 'RELEASE_RUNNING_DIGEST_MISMATCH'}
@@ -8048,7 +9625,7 @@ function Resume-Target {
                 interlockDigest=$P.registryDelivery.sourceDelivery.interlockDigest
                 profileDigest=$P.registryDelivery.profileDigest
                 probes=$ProbeList}
-            $Probe=Running-CLI $C.Id @('probe-frozen') $ProbeInput
+            $Probe=Invoke-PairedReadOnlyFrozenProbe $C $P $ProbeInput
             if($Probe.status -cne 'READ_PROBES_PASS' -or
                 $Probe.count -ne $ProbeList.Count){
                 throw 'RELEASE_SUCCESSOR_FROZEN_PROBE_UNCONFIRMED'
@@ -9192,6 +10769,7 @@ if($Action -eq 'SelfTest'){
     Assert-BootstrapFinalMaterialSelfTest
     Assert-BootstrapReceiverSelfTest
     Assert-BootstrapGatewayLifecycleSelfTest
+    Assert-PairedReadOnlyFrozenProbeSelfTest
     Assert-BootstrapPostLifecycleSelfTest -LargeReceipt
     Assert-LargeCompletionPayloadSelfTest
     Assert-BootstrapPostLifecycleSelfTest -Ordinary
@@ -9522,6 +11100,84 @@ function Open-ReleaseControllerLock {
     if((Test-Path -LiteralPath $LockPath) -and ((Get-Item -LiteralPath $LockPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'RELEASE_LOCK_REPARSE_POINT_DENIED'}
     try{return [IO.File]::Open($LockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}catch{throw 'RELEASE_CONTROLLER_ALREADY_RUNNING_OR_LOCK_UNAVAILABLE'}
 }
+if($Action -ceq 'PrepareOrdinary'){
+    foreach($Key in $ForwardParameters.Keys){
+        if($Key -notin @('Action','Image','SourceSha','RegistryReleaseNonce','SuccessorRegistryImage',
+                        'OrdinaryPeerKeySha256','OrdinaryFrameKeySha256','ConfirmWorkerQuiescent')){
+            throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'
+        }
+    }
+    if(-not $ConfirmWorkerQuiescent -or $Image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+       $SuccessorRegistryImage -cnotmatch '^sha256:[0-9a-f]{64}$' -or $Image -ceq $SuccessorRegistryImage -or
+       $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or
+       $RegistryReleaseNonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+       $OrdinaryPeerKeySha256 -cnotmatch '^[0-9a-f]{64}$' -or $OrdinaryFrameKeySha256 -cnotmatch '^[0-9a-f]{64}$' -or
+       $OrdinaryPeerKeySha256 -ceq $OrdinaryFrameKeySha256){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
+    Assert-DirectoryAcl $ReleaseBase
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
+        $Source=Get-SourceRecord
+        $script:Image=$Image
+        $Readback=Invoke-OrdinaryPreparation $Source
+        Assert-Release-Production
+        ConvertTo-BoundedReleaseJson $Readback
+    }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($OrdinaryPeerKeySha256 -or $OrdinaryFrameKeySha256){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
+if($Action -ceq 'ReadEnrollmentAdmission'){
+    foreach($Key in $ForwardParameters.Keys){
+        if($Key -notin @('Action','ConfirmWorkerQuiescent')){throw 'RELEASE_ADMISSION_ARGUMENT_INVALID'}
+    }
+    if(-not $ConfirmWorkerQuiescent){throw 'RELEASE_ADMISSION_ARGUMENT_INVALID'}
+    Assert-DirectoryAcl $ReleaseBase
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
+        $Source=Get-SourceRecord
+        $script:Image=$Source.runtime.image
+        Assert-Release-Production
+        $Readback=Read-EnrollmentAdmission $Source
+        Assert-Release-Production
+        $Path=Join-Path $ReleaseBase ('incumbent-admission-'+[Guid]::NewGuid().ToString('N')+'.json')
+        if(Test-Path -LiteralPath $Path){throw 'RELEASE_ADMISSION_RECORD_EXISTS'}
+        Write-Private $Path $Readback -FlushToDisk
+        if(-not (Same-ExpandingJson (Read-Private $Path) $Readback)){throw 'RELEASE_ADMISSION_RECORD_CHANGED'}
+        ConvertTo-BoundedReleaseJson @{result='INCUMBENT_ADMISSION_READ_ONLY';record=$Path
+            recordSha256=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            authorityDigest=$Readback.authorityWitness.policy.authorityDigest;deploymentAuthorized=$false}
+    }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($Action -ceq 'PreviewEnrollment'){
+    foreach($Key in $ForwardParameters.Keys){
+        if($Key -notin @('Action','Image','SourceSha','RegistryReleaseNonce','SuccessorRegistryImage',
+                        'SuccessorRegistryProfileSha256','EnrollmentPreviewRecord','EnrollmentPreviewSha256','IncumbentAdmissionRecord','IncumbentAdmissionSha256','ConfirmWorkerQuiescent')){
+            throw 'RELEASE_EXPANDING_PREMERGE_ARGUMENT_INVALID'
+        }
+    }
+    if(-not $ConfirmWorkerQuiescent -or $Image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+       $SuccessorRegistryImage -cnotmatch '^sha256:[0-9a-f]{64}$' -or $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or
+       $RegistryReleaseNonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+       $SuccessorRegistryProfileSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+       $EnrollmentPreviewSha256 -cnotmatch '^[0-9a-f]{64}$' -or -not $EnrollmentPreviewRecord -or
+       $IncumbentAdmissionSha256 -cnotmatch '^[0-9a-f]{64}$' -or -not $IncumbentAdmissionRecord){
+        throw 'RELEASE_EXPANDING_PREMERGE_ARGUMENT_INVALID'
+    }
+    Assert-DirectoryAcl $ReleaseBase
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
+        Assert-Release-Production
+        $Source=Get-SourceRecord
+        $Readback=Read-ExpandingPremergeInput $Source
+        Assert-Release-Production
+        ConvertTo-BoundedReleaseJson $Readback
+    }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($EnrollmentPreviewRecord -or $EnrollmentPreviewSha256 -or $IncumbentAdmissionRecord -or $IncumbentAdmissionSha256){throw 'RELEASE_EXPANDING_PREMERGE_ARGUMENT_INVALID'}
 if($Action -cin @('BackupCleanup','ReleaseStateCleanup')){
     $SelectionKey=if($Action -ceq 'BackupCleanup'){'BackupIds'}else{'RunIds'}
     $ArgumentError=if($Action -ceq 'BackupCleanup'){'BACKUP_CLEANUP_ARGUMENTS_INVALID'}else{'RELEASE_STATE_CLEANUP_ARGUMENTS_INVALID'}
@@ -9774,8 +11430,9 @@ $script:RegistryPrebuiltCheck=([bool]$EnableRegistryMount -and $Action -ceq 'Che
     -not $Auto -and -not $Build -and -not $Pull -and
     $Image -cmatch '^sha256:[0-9a-f]{64}$' -and $SourceSha -cmatch '^[0-9a-f]{40}$')
 $ApprovedImageSource=($Build -or [bool]$CheckedImageRecord -or $script:RegistryPrebuiltCheck)
-$OrdinaryPairRequested=[bool]($SuccessorRegistryImage -or $SuccessorRegistryProfileSha256)
-if($OrdinaryPairRequested -and ((-not $script:RegistryPrebuiltCheck -and
+$ExpandingPairRequested=[bool]$ExpandingEnrollmentRecord
+$OrdinaryPairRequested=[bool]($SuccessorRegistryImage -or $SuccessorRegistryProfileSha256) -and -not $ExpandingPairRequested
+if(($OrdinaryPairRequested -or $ExpandingPairRequested) -and ((-not $script:RegistryPrebuiltCheck -and
    -not ($Action -ceq 'Apply' -and $CheckedImageRecord -and $EnableRegistryMount -and -not $Auto)) -or -not $ConfirmWorkerQuiescent -or
    $Bootstrap289 -or $Corrective288 -or $RegistryReturnContainerId -or $RegistryReturnNonce -or
    $AllowUncertainGrowth -or $EmergencyRequested -or $CurrentRecord -or $AttemptRecord -or
@@ -10083,7 +11740,7 @@ if($Action -eq 'Return' -or $AttemptRecord){
     $BootstrapAttempt=$script:R.PSObject.Properties['bootstrapOwnerGo']
     if($BootstrapAttempt -and $script:R.phase -ceq 'Prepared'){
         $Intent=Read-BootstrapFrozenIntent $script:R.source $script:R.bootstrapCheckRecord $script:R.bootstrapCheckHash
-        if(-not $Intent.ContainsKey('ordinary')){$null=Read-BootstrapSeedSource $script:R.source}
+        if(-not ($Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding'))){$null=Read-BootstrapSeedSource $script:R.source}
         $Candidate=Read-BootstrapGatewayCandidate $Intent
         if(-not $Candidate){throw 'RELEASE_RESUME_NOT_READY_USE_RETURN'}
     }
@@ -10138,7 +11795,21 @@ if($EnableRegistryMount){
         throw 'RELEASE_REGISTRY_SOURCE_DIGEST_MISMATCH'
     }
     Step 'REGISTRY_READER_SEAL_AND_PEER_PREFLIGHT'
-    if($OrdinaryPairRequested){
+    if($ExpandingPairRequested){
+        # Preserve the exact sealed incumbent publisher identity, not a new
+        # activation. Existing digest preflight and Check/Apply bindings below
+        # continue to verify that mount. Paired argument guard denies enabling.
+        if($EnablePublisherMount -or $script:PublisherActivationVolume -cne (Read-PublisherActivationVolume $SourceForOwnerShell.runtime)){
+            throw 'RELEASE_EXPANDING_PUBLISHER_ACTIVATION_CHANGED'
+        }
+        $Stored=if($Action -ceq 'Apply'){(Read-Private $CheckedImageRecord).binding.expandingCheck}else{$null}
+        if($Action -ceq 'Apply' -and -not $Stored){throw 'RELEASE_EXPANDING_EXACT_CHECK_REQUIRED'}
+        $script:ExpandingCheck=Read-ExpandingCompatibility $SourceForOwnerShell $Stored
+        $script:RegistrySocketVolume='fortis-registry-read-'+$script:RegistryBoundReleaseNonce.Replace('-','')
+        # A placeholder, not final material admission. The receiver's actual
+        # profile digest replaces this only after paired readback.
+        $script:RegistryProfileDigest=$SourceForOwnerShell.runtime.registryProfileDigest
+    }elseif($OrdinaryPairRequested){
         if($Action -ceq 'Apply'){
             $Context=Read-Private (Join-Path $ReleaseBase ('maintenance-'+$SourceForOwnerShell.runtime.runId+'.json'))
             $Check=Read-Private $CheckedImageRecord
@@ -10242,7 +11913,7 @@ if($Action -eq 'Apply'){
     $Report=Image-CLI @('check') $ConfigText
 }
 if($Report.status -cne 'READY'){throw 'RELEASE_CONFIG_OR_CREDENTIAL_NOT_READY'}
-if($OrdinaryPairRequested -or $Bootstrap289){
+if($OrdinaryPairRequested -or $Bootstrap289 -or $ExpandingPairRequested){
     $PairedProbeText=if($Probes){Get-Content -LiteralPath $Probes -Raw}else{'[]'}
     Assert-PairedReleaseProbes $SourceForOwnerShell $PairedProbeText
 }
@@ -10333,6 +12004,9 @@ if($Action -eq 'Check'){
         } else {
             $CheckReceipt=Receipt $Source.runtime.stateVolume -Exact:$script:PreserveUncertainExact -ExactClaimed:$script:PreserveClaimedExact -ExactApproved:$script:PreserveApprovedExact
         }
+    }
+    if($ExpandingPairRequested -and -not (Same-Json $CheckReceipt $script:ExpandingReceipt -Scope receipt)){
+        throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
     }
     if($script:RegistryCrash){Assert-RegistryCrashReceipt $CheckReceipt}
     if($Build -or $script:RegistryPrebuiltCheck){
@@ -10444,14 +12118,27 @@ if($script:RegistryCrash){Assert-RegistryCrashReceipt $PreStopReceipt}
 Step 'SOURCE_STATE_PREFLIGHT_COMPLETE'
 $Baseline=Release-Production-Baseline
 Step 'PRODUCTION_BASELINE_CAPTURED'
-$RunId=[Guid]::NewGuid().ToString('N');$Directory=Join-Path $ReleaseBase $RunId;Protect-Directory $Directory
-Step 'RELEASE_DIRECTORY_PROTECTED'
-Step 'PREPARE_RECORD_MODEL'
-$script:RecordPath=Join-Path $Directory 'record.json'
+$RunId=[Guid]::NewGuid().ToString('N')
 $ConfigObject=ConvertFrom-Json -InputObject $ConfigText
 $CompactConfig=ConvertTo-Json -InputObject $ConfigObject -Compress -Depth 20
 $ProbeText='[]';if($Probes){$ProbeText=Get-Content -LiteralPath $Probes -Raw}
 if($Auto){$ProbeText=$script:AutoProbeText}
+# Do not reserve a release nonce or create a record on a failed upstream
+# preflight. The existing final owner GO and independent seal recheck
+# remain in Save-OrdinaryPreparedAttempt.
+if($OrdinaryPairRequested -or $ExpandingPairRequested){
+    $ProbeTarget=@{image=$script:Image;runId=$RunId;extensionsConfig=$CompactConfig
+        vaultVolume=$VaultVolume;configurationDigest=$Report.configurationDigest;probes=$ProbeText}
+    if($ExpandingPairRequested){
+        Assert-OrdinaryUpstreamBeforeStop $Source (Read-Private $CheckedImageRecord) @{targetImageId=$script:Image} $ProbeTarget -Expanding
+    }else{
+        Assert-OrdinaryUpstreamBeforeStop $Source (Read-Private $CheckedImageRecord) $StopIntent $ProbeTarget
+    }
+}
+$Directory=Join-Path $ReleaseBase $RunId;Protect-Directory $Directory
+Step 'RELEASE_DIRECTORY_PROTECTED'
+Step 'PREPARE_RECORD_MODEL'
+$script:RecordPath=Join-Path $Directory 'record.json'
 # The previously sealed, exact Registry nonce is protected by the Check
 # binding and copied unchanged into the actual Gateway runtime record.
 $Nonce=$(if($EnableRegistryMount){$RegistryReleaseNonce}
@@ -10557,10 +12244,11 @@ try {
             throw 'RELEASE_CORRECTIVE_ATTEMPT_CHANGED'
         }
     }
-    if($Bootstrap289 -or $OrdinaryPairRequested){
+    if($Bootstrap289 -or $OrdinaryPairRequested -or $ExpandingPairRequested){
         Step 'BOOTSTRAP_PREPARED_TRANSITION'
         Assert-Previous-Image-Retained $Source
-        if($OrdinaryPairRequested){Save-OrdinaryPreparedAttempt $Source $Report $StopIntent}
+        if($ExpandingPairRequested){Save-ExpandingPreparedAttempt $Source $Report}
+        elseif($OrdinaryPairRequested){Save-OrdinaryPreparedAttempt $Source $Report $StopIntent}
         else{Save-BootstrapPreparedAttempt $Source $Report $CheckedImageRecord $BootstrapReviewProofRecord}
         $SourceStopAttempted=$true
         $Prepared=Invoke-BootstrapPreparedTransition
@@ -10678,7 +12366,7 @@ try {
             ',target=/run/fortis-registry-read,readonly'))
     }
     $Arguments+=@($script:Image)
-    if($Bootstrap289 -or $OrdinaryPairRequested){
+    if($Bootstrap289 -or $OrdinaryPairRequested -or $ExpandingPairRequested){
         $CreatedAck=''
         try {$CreatedAck=Docker-Text $Arguments}catch{Write-Warning 'RELEASE_SUCCESSOR_BOOTSTRAP_GATEWAY_CREATE_READBACK'}
         $Intent=Read-BootstrapFrozenIntent $Source $script:R.bootstrapCheckRecord $script:R.bootstrapCheckHash
@@ -10697,7 +12385,7 @@ try {
     try{Save}catch{Write-Warning 'RELEASE_FAILURE_RECORD_NOT_SAVED'}
     $CanReturnSource=(-not $script:RegistryReturn -or $RegistryStopAuthorized) -and
         (-not $script:RegistryDelivery -or $SourceStopAttempted)
-    if(($Bootstrap289 -or $OrdinaryPairRequested) -and -not $SourceStopAttempted){$CanReturnSource=$false}
+    if(($Bootstrap289 -or $OrdinaryPairRequested -or $ExpandingPairRequested) -and -not $SourceStopAttempted){$CanReturnSource=$false}
     if($CanReturnSource){
         try{Return-Source}catch{Write-Warning ('RELEASE_RETURN_REQUIRES_REVIEW: '+$_.Exception.Message)}
     }

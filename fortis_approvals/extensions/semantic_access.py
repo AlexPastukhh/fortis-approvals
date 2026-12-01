@@ -36,16 +36,26 @@ def subjects(request):
     return [{'repository':p['repository']}]
 
 
+def admission_subjects(request):
+    rows=subjects(request)
+    # Explicit repo grant plus exact subjects; this must not turn the
+    # incident overlap function into repository-wide conflict detection.
+    repo={'repository':rows[0]['repository']}
+    return [repo]+rows if repo not in rows else rows
+
+
 class SemanticAccess:
-    def __init__(self,core,transport,gate,*,grant,owner_actor,ready,read_approval=None):
+    def __init__(self,core,transport,gate,*,grant,owner_actor,ready,read_approval=None,exact_repo=False):
         sc.need(all(callable(f) for f in (grant,owner_actor,ready)))
         self.core,self.transport,self.gate=core,transport,gate
         self.grant,self.owner_actor,self.ready=grant,owner_actor,ready
         self.read_approval=read_approval
+        sc.need(type(exact_repo) is bool)
+        self.exact_repo=exact_repo
         self.lock=RLock()
 
     @classmethod
-    def from_reviewed(cls,core,transport,gate,*,enrollment,ready):
+    def from_reviewed(cls,core,transport,gate,*,enrollment,ready,exact_repo=False):
         from .semantic_enrollment import SemanticEnrollment,OwnerPrincipalAuth
         from .composite_successor import is_reviewed_successor
         sc.need(is_reviewed_successor(core) and type(enrollment) is SemanticEnrollment
@@ -56,7 +66,7 @@ class SemanticAccess:
             coord=(actor,service,operation,target)
             return (core.auth.active(actor) and core.authority.scope_binding.get('semanticScope')==enrollment.sha
                     and coord in core.authority.choices and enrollment.allows(*coord,subject))
-        return cls(core,transport,gate,grant=grant,owner_actor=core.auth.owner_actor,ready=ready)
+        return cls(core,transport,gate,grant=grant,owner_actor=core.auth.owner_actor,ready=ready,exact_repo=exact_repo)
 
     def bind_existing_read_approval(self,adapter):
         from ..read_approval import OwnerReadApprovalAdapter
@@ -73,7 +83,7 @@ class SemanticAccess:
 
     def authorize(self,actor,request,*,read):
         sc.need(self.core.auth.active(actor),'POLICY_DENIED')
-        for s in subjects(request):
+        for s in (admission_subjects(request) if self.exact_repo else subjects(request)):
             sc.need(self.grant(actor,request['service'],request['operation'],request['target'],s) is True,
                     'POLICY_DENIED')
         policy=self.core._policy(actor,request)
@@ -253,6 +263,28 @@ class SemanticAccess:
             return self.submit(actor,intent,reproposal=request_id)
 
     def submit(self,actor,intent,*,discovered=False,reproposal=None):
+        # The Core durably inserts a request before any effect. Only an
+        # explicit rejection AND independently confirmed absence of that UUID
+        # establish a pre-effect rejection. Do not infer this from HTTP status,
+        # including errors raised after a committed dispatch.
+        with self.lock:
+            try:
+                return self._submit(actor,intent,discovered=discovered,reproposal=reproposal)
+            except (Denied, Conflict, Stale) as exc:
+                ident=intent.get('requestId') if type(intent) is dict else None
+                try:
+                    sc.uuid_id(ident)
+                    with self.core._db() as db:
+                        db.execute('PRAGMA query_only=ON')
+                        absent=db.execute('SELECT 1 FROM requests WHERE id=?',(ident,)).fetchone() is None
+                    if absent:
+                        exc.semantic_pre_effect_id=ident
+                except Exception:
+                    # An unavailable original readback is not a negative result.
+                    pass
+                raise
+
+    def _submit(self,actor,intent,*,discovered=False,reproposal=None):
         q=validate(intent,read=False)
         self.authorize(actor,q,read=False)
         with self.lock:

@@ -60,8 +60,68 @@ def check_frozen_probes(value):
     return {'status':'FROZEN_PROBE_SET_MATCH_ONLY','count':len(requested)}
 
 
+def _probe_failure_code(exc):
+    """Classify only the suppressed cause of the reviewed GET; no raw text."""
+    import http.client
+    import socket
+    import ssl
+    from urllib import error
+    cause=exc.__context__
+    if isinstance(cause,error.HTTPError):
+        return ('HTTP_'+str(cause.code) if type(cause.code) is int and
+                100<=cause.code<=599 else 'HTTP_UNKNOWN')
+    if isinstance(cause,error.URLError):
+        cause=cause.reason
+    if isinstance(cause,ssl.SSLError):return 'TLS'
+    if isinstance(cause,socket.gaierror):return 'DNS'
+    if isinstance(cause,TimeoutError):return 'TIMEOUT'
+    if isinstance(cause,(ConnectionError,http.client.IncompleteRead)):return 'CONNECTION'
+    if isinstance(cause,(ValueError,UnicodeError)):return 'RESPONSE_INVALID'
+    return 'UNCLASSIFIED'
+
+
 def frozen_probe(value, client):
-    """Owner-local technical probe, never a public Core call or approval."""
+    """Owner-local staged technical probe, never a public Core call."""
+    return _paired_probe(value,client)
+
+
+def prestop_probe(value, client, *, expanding_normal=None):
+    """Verify the exact incumbent and target GET before the first stop.
+
+    Only the protected owner controller invokes this in the target image
+    with the admitted running source's network and read-only mounts.
+    Neither an owner nor a machine ingress route exposes this function.
+    """
+    check(type(value) is dict and set(value)=={'probe','source'},
+          'RELEASE_PRESTOP_PROBE_INPUT_INVALID')
+    source=value['source']
+    check(type(source) is dict and set(source)=={
+        'nonce','sourceDigest','profileDigest','configurationDigest','configuration'} and
+        type(source['configuration']) is str and 0<len(source['configuration'].encode())<=65536 and
+        all(type(source[k]) is str and re.fullmatch('[a-f0-9]{64}',source[k])
+            for k in ('sourceDigest','profileDigest','configurationDigest')),
+          'RELEASE_PRESTOP_PROBE_INPUT_INVALID')
+    return _paired_probe(value['probe'],client,source=source,expanding_normal=expanding_normal)
+
+
+def expanding_prestop_probe(value, client):
+    """First enrollment only: the intact original must still be NORMAL.
+
+    Use the existing RO GET and before/after delivery witness, never the
+    ordinary held-source exception, and never admit an inactive source.
+    """
+    check(type(value) is dict and set(value)=={'probe','source','normalDigest'}
+          and type(value['normalDigest']) is str
+          and re.fullmatch('[a-f0-9]{64}',value['normalDigest'])
+          and type(value['probe']) is dict
+          and value['probe'].get('interlockDigest')==value['normalDigest'],
+          'RELEASE_PRESTOP_PROBE_INPUT_INVALID')
+    return prestop_probe({'probe':value['probe'],'source':value['source']},client,
+                         expanding_normal=value['normalDigest'])
+
+
+def _paired_probe(value, client, *, source=None, expanding_normal=None):
+    """Shared exact read-only route with independent before/after witnesses."""
     import uuid
     from .runtime import Context, validate_with
     from .staging import ReleaseGate
@@ -82,10 +142,15 @@ def frozen_probe(value, client):
     check(config is not None,'INTEGRATION_CONFIG_INVALID')
     runtime=ExtensionRuntime(config,providers=discover(tuple(config.value['providers'])),
         actors=(DEFAULT_ACTOR,),default_actor=DEFAULT_ACTOR)
-    nonce=os.environ.get('FORTIS_RELEASE_NONCE')
     check(runtime.digest==value['configurationDigest'],'RELEASE_FROZEN_PROBE_CONFIG_CHANGED')
-    marker=ReleaseGate(nonce,runtime.digest)
-    pins={'expected_release_nonce':nonce,'expected_source_digest':_installed_policy_source_digest()}
+    nonce=source['nonce'] if source is not None else os.environ.get('FORTIS_RELEASE_NONCE')
+    catalog_digest=source['configurationDigest'] if source is not None else runtime.digest
+    profile_digest=source['profileDigest'] if source is not None else value['profileDigest']
+    check(source is None or value['profileDigest']==profile_digest,
+          'RELEASE_PRESTOP_PROBE_PROFILE_CHANGED')
+    marker=ReleaseGate(nonce,catalog_digest)
+    pins={'expected_release_nonce':nonce,'expected_source_digest':
+          source['sourceDigest'] if source is not None else _installed_policy_source_digest()}
     with InterlockReservations().reserve():
         reader=load_owner_registry_reader(**pins)
         check(reader is not None and reader._successor_config is not None,
@@ -95,23 +160,34 @@ def frozen_probe(value, client):
         check(sealed.get('latestPin') is True,'RELEASE_FROZEN_PROBE_PROFILE_CHANGED')
         gate=successor._maintenance_gate(reader,sealed)
         def witness():
-            check(marker.record_status()=={'active':False,'markerPresent':False},
-                  'RELEASE_FROZEN_PROBE_NOT_STAGED')
-            record,holds,projection=gate.verify_startup(sealed['frozenHandoff'],release_active=False)
-            check(record['phase']=='STAGED_TARGET_FROZEN' and
+            active=source is not None
+            check(marker.record_status()=={'active':active,'markerPresent':active},
+                  'RELEASE_PRESTOP_PROBE_SOURCE_INACTIVE' if active else 'RELEASE_FROZEN_PROBE_NOT_STAGED')
+            if active and expanding_normal is not None:
+                record,holds,projection=gate.verify_startup(sealed['frozenHandoff'],release_active=True)
+                allowed=('NORMAL',)
+                check(not holds['holds'] and projection['interlockDigest']==expanding_normal,
+                      'RELEASE_EXPANDING_PRESTOP_ORIGINAL_CHANGED')
+            elif active:
+                record,holds,projection=gate.verify_running_source_delivery()
+                allowed=('CHECK_SEALED','APPLY_STOP')
+            else:
+                record,holds,projection=gate.verify_startup(sealed['frozenHandoff'],release_active=False)
+                allowed=('STAGED_TARGET_FROZEN',)
+            check(record['phase'] in allowed and
                   projection['interlockDigest']==value['interlockDigest'] and
                   not any(op=={'service':'mirror','operation':'get_repository'}
                           for hold in holds['holds'] for op in hold['blockedOperations']),
                   'RELEASE_FROZEN_PROBE_RESTRICTED')
             delivery=reviewed_successor_delivery(**pins,
-                expected_interlock_digest=value['interlockDigest'])
-            check(delivery['profileDigest']==value['profileDigest'] and
-                  delivery['maintenancePhase']=='STAGED_TARGET_FROZEN',
+                expected_interlock_digest=value['interlockDigest'],running_source=active and expanding_normal is None)
+            check(delivery['profileDigest']==profile_digest and
+                  delivery['maintenancePhase']==record['phase'],
                   'RELEASE_FROZEN_PROBE_PROFILE_CHANGED')
             return delivery
         before=witness()
         catalog=client.catalog()
-        check(catalog['configurationDigest']==runtime.digest,'RELEASE_FROZEN_PROBE_CONFIG_CHANGED')
+        check(catalog['configurationDigest']==catalog_digest,'RELEASE_FROZEN_PROBE_CONFIG_CHANGED')
         if probes:
             expected=probes[0]
             provider=runtime.providers.get('mirror')
@@ -127,12 +203,26 @@ def frozen_probe(value, client):
                   and len(rows)==1 and rows[0]['kind']=='read'
                   and rows[0]['policy']=='ALLOW' and rows[0]['ready'],
                   'INTEGRATION_UNSAFE_PROBE')
+            # If configuration changed, require the same exact GET to be
+            # explicitly allowed and credential-ready in target configuration.
+            # The staged effective catalog remains independently mandatory.
+            if source is not None and config.value!=ExtensionConfig(loads_strict(source['configuration'])).value:
+                target_rows=[r for r in runtime.catalog_for(DEFAULT_ACTOR)['operations']
+                    if all(r[k]==expected[k] for k in ('service','operation','target'))]
+                check(len(target_rows)==1 and target_rows[0]['policy']=='ALLOW'
+                      and target_rows[0]['ready'],'RELEASE_PRESTOP_PROBE_TARGET_POLICY')
             validate_with(op.params,expected['params'],limit=32768)
             ctx=Context(runtime,provider,op,{**expected,'requestId':str(uuid.uuid4())},
                 'execute',authenticated_actor=DEFAULT_ACTOR)
-            ctx.safe(validate_with(op.result,op.execute(ctx)))
+            try:
+                ctx.safe(validate_with(op.result,op.execute(ctx)))
+            except Denied as exc:
+                if str(exc)=='INTEGRATION_UPSTREAM_FAILED':
+                    raise Denied('MIRROR_READ_UPSTREAM_'+_probe_failure_code(exc)) from None
+                raise
         check(client.catalog()==catalog and witness()==before,'RELEASE_FROZEN_PROBE_WITNESS_CHANGED')
-    return {'status':'READ_PROBES_PASS','count':len(probes),'mutationEffectsVerified':False}
+    return {'status':'PRESTOP_READ_PROBES_PASS' if source is not None else 'READ_PROBES_PASS',
+            'count':len(probes),'mutationEffectsVerified':False}
 
 
 def scaffold(root, service):

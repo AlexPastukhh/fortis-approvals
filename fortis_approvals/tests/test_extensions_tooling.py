@@ -53,10 +53,16 @@ class ToolingTests(unittest.TestCase):
         self.assertEqual(result['status'],'READY');self.assertEqual(result['operations'],[])
 
     def test_frozen_probe_only_reviewed_allow_get_with_exact_witness(self):
+        self._probe_fixture()
+
+    def test_expanding_prestop_exact_normal_read(self):
+        self._probe_fixture(expanding=True)
+
+    def _probe_fixture(self, *, expanding=False):
         from contextlib import nullcontext
         from types import SimpleNamespace
         from unittest.mock import Mock
-        from fortis_approvals.extensions.cli import frozen_probe, DEFAULT_ACTOR
+        from fortis_approvals.extensions.cli import frozen_probe, prestop_probe, DEFAULT_ACTOR
         from fortis_approvals.extensions.runtime import ExtensionRuntime, ExtensionConfig
         from fortis_approvals.extensions.vault import Secret
         from fortis_approvals.integrations.mirror.tests.test_extension import sample
@@ -75,27 +81,113 @@ class ToolingTests(unittest.TestCase):
         probe={'service':'mirror','operation':'get_repository','target':'fortis-approvals','params':{}}
         value={'configurationDigest':runtime.digest,'interlockDigest':'a'*64,
                'profileDigest':'b'*64,'probes':[probe]}
-        delivery={'profileDigest':value['profileDigest'],'maintenancePhase':'STAGED_TARGET_FROZEN'}
         holds={'holds':[{'blockedOperations':[]}]}
         gate=Mock()
-        gate.verify_startup.return_value=({'phase':'STAGED_TARGET_FROZEN'},holds,
-                                         {'interlockDigest':value['interlockDigest']})
-        successor=SimpleNamespace(_raw=json.dumps({'latestPin':True,'frozenHandoff':{}}),
-                                  _maintenance_gate=lambda *_:gate)
+        phase={'phase':'STAGED_TARGET_FROZEN'}
+        marker={'active':False,'markerPresent':False}
+        projection={'interlockDigest':value['interlockDigest']}
+        gate.verify_startup.return_value=(phase,holds,projection)
+        gate.verify_running_source_delivery.return_value=(phase,holds,projection)
+        # Exercise the actual delivery reader and mount admission, not a
+        # mocked success receipt. Only the OS mount table and sealed peer
+        # transport are simulated; the inode and directory are real.
+        from fortis_approvals.extensions.successor_runtime import ProtectedRegistrySuccessor
+        from fortis_approvals.integrations.registry_contracts import merge_evidence, semantic_contract as sc
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root=Path(directory.name).resolve()
+        root.chmod(0o2750)
+        row=root.stat()
+        successor=object.__new__(ProtectedRegistrySuccessor)
+        successor._raw=json.dumps({'latestPin':True,'frozenHandoff':{},
+            'successorDigest':'d'*64,'companionDigest':'e'*64})
+        successor._maintenance_gate=lambda *_:gate
+        transport=Mock(generation='f'*64)
+        binding={'device':row.st_dev,'inode':row.st_ino,
+                 'policyAuthorityDigest':'d'*64,'interlockDigest':value['interlockDigest']}
+        transport.profile.side_effect=lambda **_: {
+            'sourceDelivery':dict(binding),'profileDigest':value['profileDigest'],
+            'sourceRevision':11,'sourceCheckpoint':{'registryDigest':sc.digest(holds)}}
+        reader=SimpleNamespace(_successor_config=successor,_reader=(row.st_uid,),
+            _registry=(None,None,row.st_gid),_instance='fixture',_scope='fixture',
+            _semantic_transport=transport,_semantic_profile_digest=value['profileDigest'])
+        if expanding:
+            from fortis_approvals.extensions.cli import expanding_prestop_probe
+            from fortis_approvals.extensions.maintenance_interlock_reader import MaintenanceGate, InterlockReservations
+            from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+            instance=str(uuid.uuid4());scope='6'*64;generation='f'*64
+            phase.update(schemaVersion=1,registryInstanceId=instance,scopeDigest=scope,
+                sequence=0,previousDigest=None,phase='NORMAL',generation=generation,
+                attempt=None,proofDigest=None)
+            projection.update(mc.latest_projection(phase,committed=True,registry_digest=None))
+            value['interlockDigest']=binding['interlockDigest']=projection['interlockDigest']
+            holds.update(instanceId=instance,scopeDigest=scope,snapshotRevision=0,eventDigest='7'*64,holds=[])
+            reader._instance=instance;reader._scope=scope
+            gate=MaintenanceGate(instance_id=instance,scope_digest=scope,generation=generation,
+                read_interlock=lambda:(phase,projection['interlockDigest']),read_holds=lambda:holds,
+                shared_reservations=InterlockReservations(),read_latest=lambda:(phase,projection))
+            marker.update(active=True,markerPresent=True)
+        mount_mode={'readonly':True}
+        original_read=Path.read_bytes
+        def read_bytes(path):
+            if path==Path('/proc/self/mountinfo'):
+                mode='ro' if mount_mode['readonly'] else 'rw'
+                return f'1 2 0:1 / {root} {mode} - tmpfs fixture {mode}\n'.encode()
+            return original_read(path)
         with patch.dict(os.environ,{'FORTIS_EXTENSIONS_CONFIG':json.dumps(config),
                                      'FORTIS_RELEASE_NONCE':str(uuid.uuid4())}), \
              patch('os.geteuid',return_value=10001), \
              patch('fortis_approvals.extensions.runtime.CredentialVault',return_value=vault), \
              patch('fortis_approvals.extensions.staging.ReleaseGate.record_status',
-                   return_value={'active':False,'markerPresent':False}), \
+                   return_value=marker), \
              patch('fortis_approvals.extensions.maintenance_interlock_reader.InterlockReservations.reserve',
                    side_effect=lambda:nullcontext()), \
              patch('fortis_approvals.r7_unified_server._installed_policy_source_digest',return_value='c'*64), \
-             patch('fortis_approvals.r7_registry_reader_mount.load_owner_registry_reader',
-                   return_value=SimpleNamespace(_successor_config=successor)), \
-             patch('fortis_approvals.r7_registry_reader_mount.reviewed_successor_delivery',
-                   return_value=delivery), \
+             patch('fortis_approvals.r7_registry_reader_mount.load_owner_registry_reader', \
+                   return_value=reader), \
+             patch('fortis_approvals.r7_registry_reader_mount._load_sealed_registry_reader', \
+                   return_value=(reader,{'schemaVersion':5},value['profileDigest'])), \
+             patch('fortis_approvals.r7_registry_reader_mount._check_live_peer'), \
+             patch('fortis_approvals.r7_registry_reader_mount.reviewed_registry_reader_mount_digest', \
+                   return_value=value['profileDigest']), \
+             patch('fortis_approvals.extensions.successor_runtime.read_latest_interlock', \
+                   return_value=(phase,projection)), \
+             patch.object(merge_evidence,'MOUNT',root), \
+             patch.object(Path,'read_bytes',read_bytes), \
+             patch.object(os,'statvfs',side_effect=lambda _:SimpleNamespace( \
+                 f_flag=os.ST_RDONLY if mount_mode['readonly'] else 0)), \
              patch.object(MirrorPinnedAPI,'call',return_value=sample()) as upstream:
+            if expanding:
+                source={'nonce':os.environ['FORTIS_RELEASE_NONCE'],'sourceDigest':'9'*64,
+                    'profileDigest':value['profileDigest'],'configurationDigest':runtime.digest,
+                    'configuration':json.dumps(config)}
+                pre={'probe':value,'source':source,'normalDigest':value['interlockDigest']}
+                self.assertEqual(expanding_prestop_probe(pre,client),
+                    {'status':'PRESTOP_READ_PROBES_PASS','count':1,'mutationEffectsVerified':False})
+                with self.assertRaises(Denied):
+                    prestop_probe({'probe':value,'source':source},client)
+                marker.update(active=False,markerPresent=False)
+                with self.assertRaisesRegex(Denied,'RELEASE_PRESTOP_PROBE_SOURCE_INACTIVE'):
+                    expanding_prestop_probe(pre,client)
+                marker.update(active=True,markerPresent=True)
+                def drift(*a,**k):
+                    projection['state']='Pending'
+                    return sample()
+                upstream.side_effect=drift
+                with self.assertRaises(Denied):
+                    expanding_prestop_probe(pre,client)
+                self.assertEqual(upstream.call_count,2)
+                return
+            mount_mode['readonly']=False
+            with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):
+                frozen_probe(value,client)
+            upstream.assert_not_called()
+            mount_mode['readonly']=True
+            binding['inode']+=1
+            with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_BINDING_CHANGED'):
+                frozen_probe(value,client)
+            upstream.assert_not_called()
+            binding['inode']-=1
             self.assertEqual(frozen_probe(value,client),
                 {'status':'READ_PROBES_PASS','count':1,'mutationEffectsVerified':False})
             self.assertEqual(upstream.call_args.args,('get_repo',))
@@ -110,6 +202,67 @@ class ToolingTests(unittest.TestCase):
             with self.assertRaisesRegex(Denied,'RELEASE_FROZEN_PROBE_RESTRICTED'):
                 frozen_probe(value,client)
             self.assertEqual(upstream.call_count,1)
+            # Same actual RO delivery guard, but now an activated incumbent
+            # with a sealed Check. A staged/non-active/changed source cannot
+            # be treated as a successful pre-stop probe.
+            source={'nonce':os.environ['FORTIS_RELEASE_NONCE'],'sourceDigest':'9'*64,
+                'profileDigest':value['profileDigest'],'configurationDigest':runtime.digest,
+                'configuration':json.dumps(config)}
+            pre={'probe':value,'source':source}
+            holds['holds'][0]['blockedOperations']=[]
+            with self.assertRaisesRegex(Denied,'RELEASE_PRESTOP_PROBE_SOURCE_INACTIVE'):
+                prestop_probe(pre,client)
+            marker.update(active=True,markerPresent=True)
+            with self.assertRaisesRegex(Denied,'RELEASE_FROZEN_PROBE_RESTRICTED'):
+                prestop_probe(pre,client)
+            phase['phase']='CHECK_SEALED'
+            with patch('fortis_approvals.r7_registry_reader_mount.load_owner_registry_reader',
+                       return_value=reader) as load:
+                self.assertEqual(prestop_probe(pre,client),
+                    {'status':'PRESTOP_READ_PROBES_PASS','count':1,'mutationEffectsVerified':False})
+                self.assertEqual(load.call_args.kwargs,{'expected_release_nonce':source['nonce'],
+                    'expected_source_digest':source['sourceDigest']})
+            self.assertEqual(upstream.call_count,2)
+            holds['holds'][0]['blockedOperations']=[{'service':'mirror','operation':'get_repository'}]
+            with self.assertRaisesRegex(Denied,'RELEASE_FROZEN_PROBE_RESTRICTED'):
+                prestop_probe(pre,client)
+            holds['holds'][0]['blockedOperations']=[]
+            def drift(*a,**k):
+                phase['phase']='NORMAL'
+                return sample()
+            upstream.side_effect=drift
+            with self.assertRaisesRegex(Denied,'RELEASE_FROZEN_PROBE_RESTRICTED'):
+                prestop_probe(pre,client)
+            phase['phase']='CHECK_SEALED'
+            from urllib.error import URLError
+            def unavailable(*a,**k):
+                try:
+                    raise URLError(TimeoutError('synthetic sensitive diagnostic'))
+                except URLError:
+                    raise Denied('INTEGRATION_UPSTREAM_FAILED') from None
+            upstream.side_effect=unavailable
+            with self.assertRaisesRegex(Denied,'^MIRROR_READ_UPSTREAM_TIMEOUT$'):
+                prestop_probe(pre,client)
+            self.assertEqual(upstream.call_count,4)
+            client.call.assert_not_called()
+            client.result.assert_not_called()
+
+    def test_probe_diagnostic_classifies_without_raw_text(self):
+        import socket,ssl
+        from urllib.error import HTTPError,URLError
+        from fortis_approvals.extensions.cli import _probe_failure_code
+        for cause,expected in [(HTTPError('https://private',403,'private',{},None),'HTTP_403'),
+                               (URLError(ssl.SSLError('private')),'TLS'),
+                               (URLError(socket.gaierror('private')),'DNS'),
+                               (ConnectionError('private'),'CONNECTION'),
+                               (ValueError('private'),'RESPONSE_INVALID'),
+                               (RuntimeError('private'),'UNCLASSIFIED')]:
+            with self.subTest(expected=expected):
+                try:
+                    try:raise cause
+                    except Exception:raise Denied('INTEGRATION_UPSTREAM_FAILED') from None
+                except Denied as exc:
+                    self.assertEqual(_probe_failure_code(exc),expected)
 
     def test_frozen_probe_preflight_preserves_exact_retained_set(self):
         from fortis_approvals.extensions.cli import check_frozen_probes

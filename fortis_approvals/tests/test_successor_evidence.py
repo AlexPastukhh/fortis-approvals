@@ -130,6 +130,223 @@ class ImpactTests(unittest.TestCase):
                 'catalogSha256':sha(raw),'catalogBlobSha':hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest(),
                 'paths':paths,'pathsDigest':sc.digest(paths)}
 
+    def test_expanding_receiver_roots_readback(self):
+        from types import SimpleNamespace
+        from fortis_approvals.registry.owner_functional_v1_bootstrap import inspect_expanding_receiver_roots
+        roots={k:self.root/k for k in ('validator-mount','socket','evidence')}
+        for k,mode in zip(roots,(0o700,0o2710,0o2750)):
+            roots[k].mkdir()
+            roots[k].chmod(mode)
+        self.git.run(['clone','--bare',self.code,roots['validator-mount']/'validator.git'],
+                     cwd=self.root,protocols='file')
+        config={'readerUid':os.geteuid(),'readerGid':os.getegid(),
+                'sourceWrite':{'validatorRevision':self.pin}}
+        original=Path.read_bytes
+        def read(path):
+            if path==Path('/proc/self/mountinfo'):
+                return ''.join(f'{i+1} 0 0:1 / {r} ro - tmpfs fixture ro\n'
+                               for i,r in enumerate(roots.values())).encode()
+            return original(path)
+        def check():
+            return inspect_expanding_receiver_roots(config,validator=roots['validator-mount'],
+                                                   socket=roots['socket'],evidence=roots['evidence'])
+        with patch.object(Path,'read_bytes',read),patch.object(os,'statvfs',return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            result=check()
+            self.assertEqual(result,{k:{'device':r.stat().st_dev,'inode':r.stat().st_ino}
+                                    for k,r in zip(('validator','socket','evidence'),roots.values())})
+            (roots['socket']/'unexpected').touch()
+            with self.assertRaisesRegex(Denied,'SOURCE_EXPANDING_RECEIVER_ROOT_CHANGED'):
+                check()
+            (roots['socket']/'unexpected').unlink()
+            roots['evidence'].chmod(0o700)
+            with self.assertRaises(Denied):
+                check()
+
+    def test_enrollment_preview_produces_review_content_before_merge(self):
+        self._enrollment_edge_fixture(preview_only=True)
+
+    def test_premerge_registry_input_adapter(self):
+        self._enrollment_edge_fixture(preview_only=True, preview_adapter=True)
+
+    def test_enrollment_edge_verifier_rederives_git_evidence(self):
+        self._enrollment_edge_fixture()
+
+    def _enrollment_edge_fixture(self, *, preview_only=False, preview_adapter=False):
+        # Real local bundle, catalog, validator and merge tree; provider and
+        # owner observations are explicitly synthetic test fixtures.
+        import base64
+        from types import SimpleNamespace
+        from fortis_approvals.registry import protected_transition as pt, source_event_journal as sources
+        from fortis_approvals.integrations.registry_contracts.maintenance_contract import paired_subjects
+        from fortis_approvals.integrations.registry.read_contract import REPOSITORY
+        repo=self.repo=REPOSITORY
+        self.verifier.repository=repo
+        subjects=list(paired_subjects(repo).values())
+        template=self.catalog['targets'][0]
+        self.catalog['buildUnits']=[{'id':'app-image','artifactType':'docker-image','recipe':'src.py','inputs':['src.py']}]
+        self.catalog['targets']=[]
+        for subject in subjects:
+            row=copy.deepcopy(template);row.pop('inputs');row['buildUnit']='app-image'
+            row['id']=subject['targetId'];row['deployment']['environments']=[subject['environment']]
+            self.catalog['targets'].append(row)
+        self.binding={'bindings':[{'targetId':r['targetId'],'environment':r['environment'],'componentId':r['targetId']} for r in subjects],
+                      'components':[{'id':r['targetId'],'resources':[r['targetId']+'-state'],'requires':[]} for r in subjects]}
+        self.catalog_text=json.dumps(self.catalog)
+        (self.source/'release/targets.yaml').write_text(self.catalog_text)
+        self.base=self.commit(self.source)
+        (self.source/'src.py').write_text('raise RuntimeError("fixture must not execute")\n')
+        self.head=self.commit(self.source)
+        self.impact['releaseImpact']['targets']=[{'id':r['targetId'],'actions':['image-rebuild']} for r in subjects]
+        self.profile=from_resolved_catalog(self.catalog,_resolved(self.binding,self.catalog),
+            repository=repo,catalog_sha256=sha(self.catalog_text.encode()),build_pins={})
+        self.verifier.binding=sc.canonical(self.binding);self.verifier.profile_digest=sc.digest(self.profile)
+        observed={**self.observation(),'number':299}
+        impact=self.verifier.verify(observed)
+        merge=(self.base if preview_only else self.git.text(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+            'commit-tree',observed['treeSha'],'-p',self.base,'-p',self.head,'-m','test-only merge'],cwd=self.source))
+        self.git.run(['branch','transfer',merge],cwd=self.source)
+        bundle=self.root/'next.bundle'
+        self.git.run(['bundle','create',bundle,'refs/heads/transfer'],cwd=self.source)
+        root=self.root/'enrollment-input';root.mkdir(mode=0o700)
+        validator=self.root/'validator-mount';validator.mkdir(mode=0o700)
+        self.git.run(['clone','--bare',self.code,validator/'validator.git'],cwd=self.root,protocols='file')
+        ci={k:observed[k] for k in ('repository','number','baseSha','headSha')}
+        runs=[];checks=[]
+        for w in WORKFLOWS:
+            run=len(runs)+1;jobs=[]
+            for name in w.jobs:
+                ident=len(checks)+1;jobs.append({'id':ident,'name':name,'status':'completed','conclusion':'success'})
+                checks.append({'name':name,'checkRunId':ident,'runId':run,'attempt':1,'workflowId':w.ident,
+                    'headSha':self.head,'conclusion':'success','appId':15368,'appSlug':'github-actions'})
+            runs.append({'workflowPath':w.path,'workflowSha256':w.sha256,'runId':run,'attempt':1,'workflowId':w.ident,'jobs':jobs})
+        ci.update(schemaVersion=1,policyDigest='a'*64,rulesDigest='b'*64,compositionDigest='c'*64,
+                  runs=runs,checks=checks,validatorRevision=self.pin,validatedImpactDigest=sc.digest(impact))
+        p={k:observed[k] for k in ('repository','number','baseSha','headSha','treeSha','catalogSha256','bodyDigest','impactDigest','pathsDigest')}
+        p.update({k:impact[k] for k in ('profileDigest','classification','targets','dependencies')},
+                 expectedSourceRevision=11,ciDigest=sc.digest(ci),dependencyDigest=sc.digest([]))
+        o={k:p[k] for k in ('repository','number','headSha','treeSha','catalogSha256','bodyDigest','impactDigest','pathsDigest','ciDigest')}
+        o.update(mergeSha=merge,mainSha=merge,parents=[self.base,self.head])
+        instance=str(uuid.uuid4());scope={'repository':repo}
+        prior={'operationId':str(uuid.uuid4()),'eventDigest':'d'*64}
+        view=dict(sourceCursor=self.base,sourceRevision=11,snapshotRevision=15,eventDigest='e'*64,
+                  catalogSha256=p['catalogSha256'],profileDigest=p['profileDigest'],
+                  sourceTransitionPending=False,sourceOperations={prior['operationId']:(None,prior,0)})
+        domain=SimpleNamespace(store=SimpleNamespace(scope=scope,instance_id=instance),
+            snapshot=lambda:view,_maintenance_snapshot=lambda v:{'holds':[]},source_preflight=lambda p:None)
+        config={'scope':scope,'instanceId':instance,'sourceWrite':{'policyAuthorityDigest':'1'*64,
+                'validatorRevision':self.pin,'impactBinding':self.binding,'buildPins':{}}}
+        checkpoint=pt.enrollment_checkpoint(domain,view)
+        r=dict(schemaVersion=1,checkpoint=checkpoint,proposal=p,task='registry-ordinary-release-ready-20261130',
+            actionRevision='8b82564728c55807c57d1c9e1f0f974ea14fd6d6',predecessorAuthorityDigest='1'*64,
+            successorAuthorityDigest='2'*64,contextDigest='3'*64,semanticDigest='4'*64,authorityWitnessDigest='5'*64)
+        if preview_only:
+            self.git.run(['branch','-f','transfer',self.head],cwd=self.source)
+            head_bundle=self.root/'head.bundle'
+            self.git.run(['bundle','create',head_bundle,'refs/heads/transfer'],cwd=self.source)
+            params=dict(proposal=p,ci=ci,body=observed['body'],head_bundle=head_bundle.read_bytes(),
+                action_revision=r['actionRevision'],predecessor_authority=r['predecessorAuthorityDigest'],
+                successor_authority=r['successorAuthorityDigest'],context_digest=r['contextDigest'],
+                semantic_digest=r['semanticDigest'],authority_witness_digest=r['authorityWitnessDigest'])
+            if preview_adapter:
+                # Real Git/CI/impact rederivation, exact private input files and
+                # protected adapter. The already-accounted domain readback is
+                # a fixture here; the linked controller test uses real journals.
+                from contextlib import nullcontext
+                from fortis_approvals.registry import owner_functional_v1_bootstrap as boot
+                from fortis_approvals.registry import release_event_journal as rej
+                from fortis_approvals.extensions import maintenance_interlock_reader as ir
+                from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+                from fortis_approvals import r7_registry_reader_mount as mount
+                from fortis_approvals.registry.release_domain import key
+                view['states']={key(sub):{} for sub in subjects}
+                config['sourceWrite'].update(latestPin=True,target='fortis-approvals')
+                pins={'generation':'a'*64,'legacyWitness':'b'*64,'transitionDigest':'c'*64,
+                      'peerKeyDigest':'d'*64,'frameKeyDigest':'e'*64,'internalActor':'internal'}
+                normal={'phase':'NORMAL'}
+                # The phase projection is a physical host-boundary fixture,
+                # not a new grant or fabricated live publication.
+                projection={'phase':'NORMAL','state':'Committed'}
+                keyroot=self.root/'preview-keys';keyroot.mkdir(mode=0o700)
+                for name,raw in (('semantic-peer.key',b'x'*32),('semantic-frame.key',b'y'*32)):
+                    (keyroot/name).write_bytes(raw);(keyroot/name).chmod(0o600)
+                path=root/'enrollment-head.bundle';path.write_bytes(head_bundle.read_bytes());path.chmod(0o600)
+                en={'sourceDigest':'f'*64,'semantic':[{'actor':'owner','service':'registry','operation':'get_component',
+                    'target':'fortis-approvals','subject':subjects[0]}],'context':[],
+                    'semanticDigest':'4'*64,'contextDigest':'3'*64}
+                witness={'fixture':True}
+                spec={'schema':'fortis-first-enrollment-preview-v1','proposal':p,'ci':ci,'body':observed['body'],
+                      'actionRevision':r['actionRevision'],'headBundleDigest':sha(path.read_bytes()),
+                      'incumbentAdmission':{},'enrollment':en,'peerKeyDigest':sha(b'x'*32),'frameKeyDigest':sha(b'y'*32)}
+                gw={'root':{},'result':'EXPANDING_GATEWAY_REVIEW_ONLY','authorityWitness':witness,
+                    'companionDigest':'6'*64,'enrollment':{**en,'authorityDigest':'2'*64},
+                    'predecessorAuthorityDigest':'1'*64,'successorAuthorityDigest':'2'*64,'deploymentAuthorized':False}
+                with patch.object(boot,'_successor_inputs',return_value=(config,root,pins)), \
+                     patch.object(rej,'ReleaseEventJournal',return_value=object()), \
+                     patch.object(pt,'_corrective_snapshot_copy',side_effect=lambda *a,**kw:nullcontext(object())), \
+                     patch.object(pt,'staged_domain',return_value=domain), \
+                     patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)), \
+                     patch.object(ir,'read_latest_interlock',return_value=(normal,projection)), \
+                     patch.object(mc,'latest_projection',return_value=projection), \
+                     patch.object(mount,'_check_owner_readonly_mount'), \
+                     patch.object(pt,'VALIDATOR_MOUNT',validator),patch.object(pt,'_check_owner_readonly_mount'), \
+                     patch.object(sources,'_ENROLLMENT_BASE',self.base):
+                    out=boot.preview_expanding_registry('0'*64,normal=normal,spec=spec,gateway=gw,evidence_root=root,key_root=keyroot)
+                    expected={**r,'authorityWitnessDigest':sc.digest(witness)}
+                    self.assertEqual(out['reviewContent'],expected)
+                    self.assertEqual(out['reviewContentDigest'],sc.digest(expected))
+                    self.assertFalse(out['deploymentAuthorized'])
+                    with self.assertRaisesRegex(Denied,'BUNDLE_CHANGED'):
+                        boot.preview_expanding_registry('0'*64,normal=normal,spec={**spec,'headBundleDigest':'0'*64},gateway=gw,evidence_root=root,key_root=keyroot)
+                    view['states']={}
+                    with self.assertRaisesRegex(Denied,'DOMAIN_SCOPE_CHANGED'):
+                        boot.preview_expanding_registry('0'*64,normal=normal,spec=spec,gateway=gw,evidence_root=root,key_root=keyroot)
+                    self.assertEqual(list(root.iterdir()),[path])
+                return
+            with patch.object(pt,'VALIDATOR_MOUNT',validator),patch.object(pt,'_check_owner_readonly_mount'),patch.object(sources,'_ENROLLMENT_BASE',self.base):
+                result=pt.preview_enrollment_review(config,domain,**params)
+                self.assertEqual(result,{'result':'ENROLLMENT_REVIEW_CONTENT_ONLY',
+                    'reviewContent':r,'reviewContentDigest':sc.digest(r),'deploymentAuthorized':False})
+                for changed in ({'body':observed['body']+'drift'}, {'head_bundle':bundle.read_bytes()},
+                                {'action_revision':'0'*40}):
+                    with self.assertRaises(Denied):
+                        pt.preview_enrollment_review(config,domain,**{**params,**changed})
+                view['sourceCursor']='0'*40
+                with self.assertRaises(Denied):pt.preview_enrollment_review(config,domain,**params)
+            self.assertEqual(list(root.iterdir()),[])
+            return
+        def put(name,value):
+            raw=value if isinstance(value,bytes) else sc.canonical(value).encode()
+            path=root/name;path.write_bytes(raw);path.chmod(0o600);return sha(raw)
+        proof={'schema':'fortis-registry-enrollment-edge-v1','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
+               'reviewContentDigest':sc.digest(r),'reviewedAt':100}
+        r['ownerReviewProofDigest']=put('enrollment-owner-review.json',proof)
+        review_pin=put('enrollment-review.json',r)
+        pr={'number':299,'state':'closed','merged':True,'draft':False,'merge_commit_sha':merge,
+            'head':{'sha':self.head,'ref':'task/'+r['task'],'repo':{'full_name':repo}},
+            'base':{'sha':self.base,'ref':'main','repo':{'full_name':repo}},
+            'merged_by':{'login':repo.split('/')[0]},'body':observed['body'],'merged_at':'1970-01-01T00:01:41Z'}
+        e=dict(schemaVersion=1,reviewDigest=review_pin,observation=o,ci=ci,body=observed['body'],
+               bundleSha256=put('enrollment-main.bundle',bundle.read_bytes()),
+               ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=101)
+        epin=put('enrollment-evidence.json',e)
+        with patch.object(pt,'VALIDATOR_MOUNT',validator),patch.object(pt,'_check_owner_readonly_mount'),patch.object(sources,'_ENROLLMENT_BASE',self.base):
+            def verify(pin=epin):
+                return pt.reviewed_enrollment_edge(root,config,domain,review_digest=review_pin,evidence_digest=pin)
+            out=verify()
+            self.assertEqual(out['observation']['mergeSha'],merge)
+            self.assertEqual(out['kind'],sources.ENROLLMENT_EDGE);self.assertIsNone(out['parentRequestId'])
+            self.assertEqual(verify(),out)
+            # Even newly pinned evidence cannot replace the reviewed exact CI.
+            bad=copy.deepcopy(e);bad['ci']['checks'][0]['appId']=1
+            with self.assertRaises(Denied):verify(put('enrollment-evidence.json',bad))
+            put('enrollment-evidence.json',e)
+            # Bundle bytes and expected predecessor are independently checked.
+            put('enrollment-main.bundle',bundle.read_bytes()+b'x')
+            with self.assertRaises(Denied):verify()
+            put('enrollment-main.bundle',bundle.read_bytes())
+            view['snapshotRevision']+=1
+            with self.assertRaises(Denied):verify()
+
     def test_exact_v2_impact_profile_and_no_pr_execution(self):
         out=self.verifier.verify(self.observed)
         self.assertEqual(out['validatorRevision'],self.pin)
@@ -1435,8 +1652,19 @@ class ImpactTests(unittest.TestCase):
         # full Registry journal replay is covered by the linked lineage test.
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True)
 
+    def test_premerge_expanding_authority_from_sealed_core(self):
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, preview_authority=True)
+
+    def test_readonly_admission_scratch_compilation(self):
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, replay_admission=True)
+
+    def test_expanding_controller_linked_staged_return(self):
+        if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller=True)
+
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
-                            kernel_peer=False, corrective=False, rebind_seal=False):
+                            kernel_peer=False, corrective=False, rebind_seal=False, preview_authority=False,
+                            linked_controller=False, replay_admission=False):
         """Real source components with isolated Git, virtual passkey and synthetic GitHub."""
         from time import perf_counter
         from fortis_approvals.core import Authenticator
@@ -2345,12 +2573,226 @@ class ImpactTests(unittest.TestCase):
             for root in (prep_root,target_root):root.mkdir(mode=0o700)
             files2={**files,'profile.json':sc.canonical(g2).encode(),'successor.json':sc.canonical(c2).encode(),
                     'planner.key':b'l'*32,'semantic-frame.key':b'm'*32}
-            for name,raw in files2.items():
-                path=prep_root/name;path.write_bytes(raw);path.chmod(0o600)
             normal=plan['records'][-1]
             for phase_name in ('BACKUP_FROZEN','PROMOTE_FROZEN','COMPLETION_PENDING','NORMAL'):
                 normal=mc.validate_transition(normal,{**normal,'phase':phase_name,'sequence':normal['sequence']+1,
                     'previousDigest':sc.digest(normal),'proofDigest':'1'*64})
+            from contextlib import nullcontext
+            # First expansion uses the real sealed incumbent Core and its
+            # history, but synthetic reviewed merge and pair observations.
+            from fortis_approvals.integrations.registry_contracts.transition_contract import ENROLLMENT_BASE
+            from fortis_approvals.extensions.successor_runtime import ProtectedRegistrySuccessor
+            exp_old=ProtectedRegistrySuccessor(final['successor'],source_digest=final['gateway']['gatewaySourceDigest'])
+            exp_context=exp_old.context.metadata()['grants']
+            exp_semantic=exp_old.semantic.metadata()['grants']
+            extra=next(row for row in exp_semantic if row['service']=='registry' and row['operation']=='get_component')
+            # Pick a valid, absent read scope on the existing operation.
+            expanded=exp_semantic+[{**extra,'subject':{'repository':repo,'targetId':'expanding-fixture','environment':'production'}}]
+            newsource=g2['gatewaySourceDigest']
+            def pin(rows):return sc.digest({'schemaVersion':1,'sourceDigest':newsource,'grants':sorted(rows,key=sc.canonical)})
+            witness=snapshot(core,lambda db:authority_witness(core,db))
+            if linked_controller:
+                from fortis_approvals.tests.test_registry_source_lineage import SourceLineageTests
+                from fortis_approvals.tests.expanding_controller_fixture import exercise
+                other=SourceLineageTests()
+                self.addCleanup(other.doCleanups)
+                other.setUp(owner_scope=owner_scope,instance_id=registry_instance)
+                other._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,
+                    rebind=True,postmerge=5,enrollment_edge=True,linked_driver=lambda *args:exercise(
+                    self,*args,core=core,gateway_root=final_root,gateway_profile=final['gateway'],
+                    old_composition=final['successor'],new_source=newsource,old_peer=socket_peer,
+                    validator=self.code))
+                return
+            if replay_admission:
+                source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
+                code=source.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
+                env={'__name__':'offline_admission_fixture'}
+                exec(compile(code,'<admission-readback>','exec'),env)
+                with (patch.object(mount,'_check_owner_readonly_mount'),
+                      patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)),
+                      patch.object(server,'_owner_release_unified_policy',return_value=opt_in),
+                      patch.object(server,'runtime_endpoints',return_value=(gateway_origin,gateway_host)),
+                      patch.object(env['GitHubHTTPTransport'],'request',side_effect=AssertionError('network forbidden'))):
+                    replay_reader,_,_=mount._load_sealed_registry_reader(final_root,final['gateway']['releaseNonce'],final['gateway']['gatewaySourceDigest'])
+                    history=sc.loads_strict(replay_reader._policy_history._raw)
+                    result=env['compile_admission'](replay_reader,history,core.authority.sha,region='eu',organizations=('pilot',),
+                        project_key='pilot',github_pilot=github_config,extensions=extensions,release_nonce=final['gateway']['releaseNonce'],
+                        publisher_profile=None,publisher_grant=None,machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner))
+                self.assertEqual(sc.digest(result),core.authority.sha)
+                self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),witness)
+                return
+            if preview_authority:
+                from fortis_approvals.extensions.composite_authority import ContextEnrollment
+                from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+                admission={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL']
+                    for k,v in sorted(core.authority.baseline.items(),key=lambda row:repr(row[0]))],
+                    'choices':[[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())],
+                    'scope':core.authority.scope_binding}
+                en={'sourceDigest':newsource,'semantic':expanded,'semanticDigest':pin(expanded),
+                    'context':exp_context,'contextDigest':pin(exp_context)}
+                next_context=ContextEnrollment.from_reviewed_rows(exp_context,source_digest=newsource,expected_digest=en['contextDigest'])
+                next_semantic=SemanticEnrollment(expanded,source_digest=newsource,expected_digest=en['semanticDigest'])
+                from fortis_approvals.extensions.owner_policy_engine_v2 import PolicyAdmission
+                expected=PolicyAdmission(core,dict(core.authority.choices),scope_binding={
+                    **core.authority.scope_binding,'compositeContext':next_context.sha,'semanticScope':next_semantic.sha}).sha
+                def preview(**changes):
+                    args=dict(incumbent_nonce=final['gateway']['releaseNonce'],
+                        incumbent_source_digest=final['gateway']['gatewaySourceDigest'],
+                        incumbent_profile_digest=sc.digest(final['gateway']),incumbent_admission=admission,
+                        enrollment=en,new_source_digest=newsource,incumbent_core=Path(core.path),
+                        normal=normal,root=final_root)
+                    with (patch.object(mount,'_check_owner_readonly_mount'),
+                          patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)),
+                          patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)),
+                          patch.object(ir,'read_latest_interlock',return_value=(normal,mc.latest_projection(normal,committed=True,registry_digest=None)))):
+                        return mount.preview_expanding_gateway_authority(**{**args,**changes})
+                result=preview()
+                self.assertEqual(result['authorityWitness'],witness)
+                self.assertEqual(result['successorAuthorityDigest'],expected)
+                self.assertEqual(result['enrollment']['authorityDigest'],expected)
+                self.assertFalse(result['deploymentAuthorized'])
+                with self.assertRaises(Denied):preview(incumbent_admission={**admission,'choices':[]})
+                with self.assertRaises(Denied):preview(enrollment={**en,'semantic':exp_semantic,'semanticDigest':pin(exp_semantic)})
+                self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),witness)
+                return
+            ec={**checkpoint,'sourceRevision':11,'snapshotRevision':20,'sourceCursor':ENROLLMENT_BASE,
+                'catalogSha256':items['gateway']['source']['catalogSha256'],'instanceId':normal['registryInstanceId'],
+                'scopeDigest':normal['scopeDigest']}
+            review={'schemaVersion':1,'checkpoint':ec,'proposal':{'expectedSourceRevision':11},
+                'task':'registry-ordinary-release-ready-20261130','actionRevision':'4'*40,
+                'predecessorAuthorityDigest':final['successor']['successorDigest'],'successorAuthorityDigest':'6'*64,
+                'authorityWitnessDigest':sc.digest(witness),'contextDigest':pin(exp_context),'semanticDigest':pin(expanded),
+                'ownerReviewProofDigest':'5'*64}
+            edge={'schemaVersion':4,'instanceId':ec['instanceId'],'operationId':str(uuid.uuid4()),
+                'sourceRevision':12,'sourceCursor':'f'*40,'eventDigest':'3'*64,'requestDigest':'2'*64,
+                'kind':'OWNER_REVIEWED_ENROLLMENT_EDGE','deploymentAuthorized':False,'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}
+            ea={'schemaVersion':1,'attemptId':str(uuid.uuid4()),'targetNonce':str(uuid.uuid4()),
+                'sourceRecordDigest':'1'*64,'targetGeneration':'e'*64,'recordedAt':300,
+                'normalDigest':sc.digest(normal),'originalCheckpoint':ec,'gatewayReceiptDigest':'b'*64,
+                'reviewDigest':sc.digest(review),'evidenceDigest':'c'*64,'edgeReceipt':edge,
+                **{k:review[k] for k in ('authorityWitnessDigest','predecessorAuthorityDigest','successorAuthorityDigest')}}
+            ei=copy.deepcopy(items)
+            for row in ei.values():row['source']['sourceSha']=edge['sourceCursor']
+            ep=mc.expanding_pair(normal,ea,{**checkpoint,'sourceRevision':12,'snapshotRevision':21,
+                'sourceCursor':edge['sourceCursor']},ei,checked['artifacts'])
+            eh={**holds,'snapshotRevision':23,'holds':[]};er=[]
+            for role,h,row in zip(('registry','gateway'),holds['holds'],receipts):
+                ident=mc.paired_operation_id(ep['attemptId'],role)
+                eh['holds'].append({**h,'source':ei[role]['source'],'attemptId':ident,'pairId':ep['attemptId'],'pairDigest':sc.digest(ep)})
+                er.append({**row,'operationId':ident,'recordedAt':ea['recordedAt']})
+            eplan=mc.expanding_phase_plan(normal,ea,ep,er,eh)
+            first={'authorization':ea,'normal':normal,'pair':ep,'begin':{'receipts':er,'holdSnapshot':eh},'phasePlan':eplan}
+            enroll={'sourceDigest':newsource,'semantic':expanded,'semanticDigest':review['semanticDigest'],
+                'context':exp_context,'contextDigest':review['contextDigest'],'authorityDigest':ea['successorAuthorityDigest'],
+                'edge':{'reviewDigest':ea['reviewDigest'],'evidenceDigest':ea['evidenceDigest'],'sourceReceipt':edge,
+                    'predecessorAuthorityDigest':ea['predecessorAuthorityDigest']}}
+            ek=self.root/'expanding-gateway-keys';ek.mkdir(mode=0o700)
+            et=self.root/'expanding-gateway-final';et.mkdir(mode=0o700)
+            for name,raw in (('planner.key',b'x'*32),('semantic-frame.key',b'y'*32)):
+                (ek/name).write_bytes(raw);(ek/name).chmod(0o600)
+            rr=mc.staged_registry_profile({**final['registry'],'semantic':{**final['registry']['semantic'],
+                'enrollment':enroll,'peerKeyDigest':sha(b'x'*32),'frameKeyDigest':sha(b'y'*32)},
+                'sourceWrite':{**final['registry']['sourceWrite'],'policyAuthorityDigest':ea['successorAuthorityDigest']}},
+                handoff=eplan['handoff'],staged_record=eplan['records'][-1])
+            def expand(verify,**changes):
+                args=dict(incumbent_nonce=final['gateway']['releaseNonce'],incumbent_source_digest=final['gateway']['gatewaySourceDigest'],
+                    incumbent_profile_digest=sc.digest(final['gateway']),incumbent_registry=final['registry'],
+                    incumbent_registry_digest=sc.digest(final['registry']),registry_profile=rr,registry_profile_digest=sc.digest(rr),
+                    first=first,review=review,authority_witness=witness,companion_digest=final['successor']['companionDigest'],
+                    incumbent_core=Path(core.path),new_source_digest=newsource,verify_only=verify,
+                    expected_target={'device':et.stat().st_dev,'inode':et.stat().st_ino},root=final_root,target=et,key_root=ek)
+                with (patch.object(mount,'_check_owner_readonly_mount'),
+                      patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)),
+                      patch.object(mount,'_exact_mountinfo',return_value=True),
+                      patch.object(mount.os,'statvfs',side_effect=lambda path:SimpleNamespace(f_flag=os.ST_RDONLY if verify or Path(path)!=et else 0)),
+                      patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)),
+                      patch.object(ir,'read_latest_interlock',return_value=(normal,mc.latest_projection(normal,committed=True,registry_digest=None)))):
+                    return mount.prepare_expanding_gateway_material(**{**args,**changes})
+            with self.assertRaises(Denied):expand(False,authority_witness={**witness,'choicesDigest':'0'*64})
+            self.assertFalse(list(et.iterdir()))
+            exp=expand(False)
+            self.assertEqual(exp,expand(True))
+            self.assertEqual(exp,expand(False))
+            self.assertEqual(exp['registryProfileDigest'],sc.digest(rr))
+            self.assertFalse(exp['deploymentAuthorized'])
+            self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),before)
+            # Actual stopped-state Return proof on a private Core copy. The
+            # full receipt helper is exercised separately by release fixtures;
+            # here substitute only the outer non-Core receipt and mount facts.
+            from fortis_approvals.deploy import github_pilot_helpers as helper
+            import sqlite3
+            from contextlib import closing
+            from fortis_approvals.extensions.staging import ReleaseGate
+            source_volume=self.root/'expanding-return-source'
+            target_volume=self.root/'expanding-return-target'
+            for volume in (source_volume,target_volume):
+                (volume/'private').mkdir(parents=True)
+                with closing(sqlite3.connect(Path(core.path).absolute().as_uri()+'?mode=ro',uri=True)) as src:
+                    with closing(sqlite3.connect(volume/'private/approvals.sqlite')) as dst:src.backup(dst)
+            def outer_receipt(volume,**kwargs):
+                path=Path(volume)/'private/approvals.sqlite'
+                with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as db:
+                    digest=db.execute('SELECT authority FROM owner_local_policy_v2_meta WHERE id=1').fetchone()[0]
+                return {'sha256':{'approvals.sqlite':sha(path.read_bytes()),'owner.sqlite':'1'*64},
+                        'summary':{'localPolicy':digest,'native':{'preservedClaimedIds':[]}}}
+            auth={**ea,'gatewayReceiptDigest':sc.digest(outer_receipt(source_volume))}
+            proof_input={'action':'expanding_gateway_return','authorization':auth,'authorityWitness':witness,
+                'companionDigest':final['successor']['companionDigest'],'configurationDigest':'4'*64,
+                'targetPresent':True,'preserveUncertainIds':[],'preserveClaimedIds':[]}
+            def return_proof():
+                with (patch.object(mount,'_check_owner_readonly_mount'),
+                      patch.object(helper,'inspect_state',side_effect=outer_receipt)):
+                    return helper.expanding_gateway_return(proof_input,source=source_volume,target=target_volume)
+            # Use the exact original bytes for the before-epoch branch.
+            target_db=target_volume/'private/approvals.sqlite'
+            shutil.copy2(source_volume/'private/approvals.sqlite',target_db)
+            readback=return_proof()
+            self.assertEqual(readback['targetAuthorityDigest'],auth['predecessorAuthorityDigest'])
+            self.assertEqual(readback['targetReceiptDigest'],auth['gatewayReceiptDigest'])
+            epoch_choices=sc.canonical([[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())])
+            with sqlite3.connect(target_db) as db:
+                db.execute('INSERT INTO owner_local_policy_v2_authority_epochs(through_revision,old_authority,new_authority,old_choices) VALUES(?,?,?,?)',
+                    (witness['policy']['revision'],auth['predecessorAuthorityDigest'],auth['successorAuthorityDigest'],epoch_choices))
+                db.execute('UPDATE owner_local_policy_v2_meta SET authority=? WHERE id=1',(auth['successorAuthorityDigest'],))
+            self.assertEqual(return_proof()['targetAuthorityDigest'],auth['successorAuthorityDigest'])
+            marker=target_volume/'.fortis-release-activation.json'
+            marker.write_text('invalid but present')
+            with self.assertRaisesRegex(RuntimeError,'PILOT_EXPANDING_RETURN_ACTIVATED'):return_proof()
+            marker.unlink()
+            with sqlite3.connect(target_db) as db:
+                db.execute('CREATE TABLE unexpected_effect(value TEXT)')
+                db.execute('INSERT INTO unexpected_effect VALUES (?)',('changed',))
+            with self.assertRaisesRegex(RuntimeError,'PILOT_EXPANDING_RETURN_COMPANION_CHANGED'):return_proof()
+            self.assertEqual(sc.digest(outer_receipt(source_volume)),auth['gatewayReceiptDigest'])
+            key_root=self.root/'ordinary-gateway-keys';key_root.mkdir(mode=0o700)
+            for name in ('planner.key','semantic-frame.key'):
+                (key_root/name).write_bytes(files2[name]);(key_root/name).chmod(0o600)
+            def produce(verify,**changes):
+                with (patch.object(mount,'_check_owner_readonly_mount'),
+                      patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)),
+                      patch.object(mount,'_exact_mountinfo',return_value=True),
+                      patch.object(mount.os,'statvfs',side_effect=lambda path:SimpleNamespace(f_flag=os.ST_RDONLY if verify or Path(path)!=prep_root else 0)),
+                      patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)),
+                      patch.object(ir,'read_latest_interlock',return_value=(normal,{'registryDigest':None}))):
+                    args=dict(incumbent_nonce=final['gateway']['releaseNonce'],
+                        incumbent_source_digest=final['gateway']['gatewaySourceDigest'],
+                        incumbent_profile_digest=sc.digest(final['gateway']),
+                        registry_profile=final['registry'],registry_profile_digest=sc.digest(final['registry']),
+                        new_source_digest=g2['gatewaySourceDigest'],nonce=g2['releaseNonce'],
+                        peer_key_digest=g2['plannerKeySha256'],frame_key_digest=g2['semanticFrameKeySha256'],
+                        companion_digest=final['successor']['companionDigest'],incumbent_core=Path(core.path),
+                        normal=normal,verify_only=verify,expected_target={'device':prep_root.stat().st_dev,'inode':prep_root.stat().st_ino},
+                        root=final_root,target=prep_root,key_root=key_root)
+                    return mount.prepare_ordinary_gateway_material(**{**args,**changes})
+            with self.assertRaises(Denied):produce(False,companion_digest='0'*64)
+            self.assertFalse(list(prep_root.iterdir()))
+            produced=produce(False)
+            self.assertEqual(produced,produce(True))
+            self.assertEqual(produced,produce(False))
+            self.assertEqual(produced['profileDigest'],sc.digest(g2))
+            self.assertEqual(produced['registryProfileDigest'],sc.digest(r2))
+            self.assertFalse(produced['deploymentAuthorized'])
+            self.assertEqual({p.name:p.read_bytes() for p in prep_root.iterdir()},files2)
             with patch.object(mount,'_check_owner_readonly_mount'),patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)):
                 gateway2=mount.reviewed_bootstrap_gateway(expected_release_nonce=g2['releaseNonce'],
                     expected_source_digest=g2['gatewaySourceDigest'],incumbent_nonce=final['gateway']['releaseNonce'],
@@ -2826,6 +3268,100 @@ class RetainedEnrollmentTests(unittest.TestCase):
                           'child':['other',*context[0]['child'][1:]]}]
         with self.assertRaisesRegex(Denied,'COMPOSITE_CONTEXT_PIN_MISMATCH'):
             ProtectedRegistrySuccessor({**retained,'context':changed_context},source_digest=new)
+
+    def test_expanded_profile_keeps_exact_edge_and_new_enrollment_on_next_release(self):
+        # Only sealed material projection and history pins; no first host
+        # handoff or publication is simulated by this test.
+        from fortis_approvals.extensions.composite_authority import MergeContextGrant
+        from fortis_approvals.extensions.composite_contract import definition
+        from fortis_approvals.extensions.composite_successor import ReviewedHistoryEvidence
+        from fortis_approvals.extensions.successor_runtime import (
+            ProtectedRegistrySuccessor, _project_retained_profiles,
+            _registry_enrollment_projection, _RETAINED_288_ENROLLMENT_SOURCE)
+        from fortis_approvals.integrations.registry.read_contract import REPOSITORY
+        old=_RETAINED_288_ENROLLMENT_SOURCE
+        new='9'*64
+        repo=REPOSITORY;target='fortis-approvals'
+        context=[MergeContextGrant('owner',target,'github','merge_pull_request',target,repo,
+                   definition('release','merge_and_register').definition_digest).record()]
+        old_rows=[{'actor':'owner','service':'registry','operation':'list_components',
+                   'target':target,'subject':{'repository':repo}}]
+        rows=old_rows+[{**old_rows[0],'operation':'get_component'}]
+        def metadata(grants,source):
+            return {'schemaVersion':1,'sourceDigest':source,'grants':sorted(grants,key=sc.canonical)}
+        old_context=metadata(context,old);old_sem=metadata(old_rows,old)
+        witness={'coreHistoryDigest':'a'*64,'policy':{'revision':1,'authorityDigest':'b'*64,
+                 'historyDigest':'a'*64},'unchangedPolicyDigest':'a'*64,'choicesDigest':'a'*64,
+                 'epochCount':1,'epochDigest':'a'*64,'previousEpochDigest':'a'*64,'lastEpoch':None}
+        previous={'schemaVersion':1,'witness':witness,'policyEvents':{'count':1,'digest':'a'*64},
+                  'legacyDigest':'NONE'}
+        incumbent={**witness,'epochCount':2,'policy':{**witness['policy'],'authorityDigest':'c'*64}}
+        review={'schemaVersion':1,'checkpoint':{},'proposal':{'expectedSourceRevision':11},
+                'task':'registry-ordinary-release-ready-20261130','actionRevision':'d'*40,
+                'predecessorAuthorityDigest':'c'*64,'successorAuthorityDigest':'d'*64,
+                'contextDigest':sc.digest(metadata(context,new)),
+                'semanticDigest':sc.digest(metadata(rows,new)),
+                'authorityWitnessDigest':sc.digest(incumbent),'ownerReviewProofDigest':'e'*64}
+        history={**previous,'schemaVersion':2,'witness':incumbent,'enrollmentAddition':{
+            'previousHistory':previous,'previousHistoryDigest':sc.digest(previous),
+            'previousContext':old_context,'previousContextDigest':sc.digest(old_context),
+            'previousSemantic':old_sem,'previousSemanticDigest':sc.digest(old_sem),
+            'review':review,'reviewDigest':sc.digest(review)}}
+        evidence=ReviewedHistoryEvidence(history,expected_digest=sc.digest(history))
+        instance=str(uuid.uuid4());attempt=str(uuid.uuid4());scope={'repository':repo}
+        edge={'reviewDigest':sc.digest(review),'evidenceDigest':'e'*64,
+              'predecessorAuthorityDigest':'c'*64,
+              'sourceReceipt':{'schemaVersion':4,'instanceId':instance,'operationId':str(uuid.uuid4()),
+                 'sourceRevision':12,'sourceCursor':'e'*40,'eventDigest':'e'*64,'requestDigest':'f'*64,
+                 'kind':'OWNER_REVIEWED_ENROLLMENT_EDGE','deploymentAuthorized':False,
+                 'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}}
+        c={'schemaVersion':3,'repository':repo,'target':target,'ownerPrincipal':'owner',
+           'context':context,'contextDigest':review['contextDigest'],'semantic':rows,
+           'semanticDigest':review['semanticDigest'],'successorDigest':'d'*64,'companionDigest':'1'*64,
+           'interlockDigest':'2'*64,'transition':True,'latestPin':True,
+           'retainedEnrollmentSourceDigest':new,'enrollmentEdge':edge,
+           'frozenHandoff':{'role':'staged_target','attemptId':attempt,'restrictionDigest':'3'*64,
+                            'interlockDigest':'2'*64,'registryDigest':'4'*64},
+           'validatorRevision':'a'*40,'impactBinding':{},'buildPins':{},'ciPolicy':{},
+           'ciPolicyDigest':sc.digest({})}
+        first=ProtectedRegistrySuccessor(c,source_digest=new)
+        first.verify_enrollment_history(evidence)
+        with self.assertRaises(Denied):
+            first.verify_enrollment_history(ReviewedHistoryEvidence(previous,expected_digest=sc.digest(previous)))
+        for changes in ({'transition':False},{'retainedEnrollmentSourceDigest':old},
+                        {'enrollmentEdge':{**edge,'sourceReceipt':{**edge['sourceReceipt'],'sourceRevision':13}}}):
+            with self.assertRaises(Denied):
+                ProtectedRegistrySuccessor({**c,**changes},source_digest=new)
+        bad={**c,'enrollmentEdge':{**edge,'reviewDigest':'0'*64}}
+        with self.assertRaises(Denied):
+            ProtectedRegistrySuccessor(bad,source_digest=new).verify_enrollment_history(evidence)
+        r={'schemaVersion':3,'instanceId':instance,'scope':scope,'socketPath':'/run/fixture/socket',
+           'semantic':{'successorProfileDigest':'5'*64,'generation':'6'*64,'internalActor':'internal',
+                       'peerKeyDigest':'7'*64,'frameKeyDigest':'8'*64,
+                       'enrollment':_registry_enrollment_projection(c)},
+           'sourceWrite':{k:c[k] for k in ('latestPin','target','interlockDigest','validatorRevision',
+                                           'impactBinding','buildPins')}}
+        r['sourceWrite'].update(ownerActor='owner',policyAuthorityDigest=c['successorDigest'])
+        g={'schemaVersion':5,'instanceId':instance,'scopeDigest':sc.digest(scope),
+           'gatewaySourceDigest':new,'releaseNonce':str(uuid.uuid4()),'successorSha256':sc.digest(c),
+           'semanticProfileDigest':'5'*64,'semanticGeneration':'6'*64,'semanticInternalActor':'internal',
+           'socketPath':r['socketPath'],'plannerKeySha256':'7'*64,'semanticFrameKeySha256':'8'*64,
+           'policyHistorySha256':sc.digest(history)}
+        args=dict(expected_gateway_digest=sc.digest(g),expected_registry_digest=sc.digest(r),
+                  expected_gateway_source_digest=new,new_source_digest='a'*64,nonce=str(uuid.uuid4()),
+                  peer_key_digest='b'*64,frame_key_digest='c'*64,staged=True)
+        projected=_project_retained_profiles(g,r,c,**args)
+        self.assertFalse(projected['successor']['transition'])
+        self.assertEqual(projected['successor']['enrollmentEdge'],edge)
+        self.assertEqual(projected['successor']['retainedEnrollmentSourceDigest'],new)
+        self.assertEqual(projected['gateway']['policyHistorySha256'],sc.digest(history))
+        self.assertEqual(projected['registry']['semantic']['enrollment'],r['semantic']['enrollment'])
+        ProtectedRegistrySuccessor(projected['successor'],source_digest='a'*64).verify_enrollment_history(evidence)
+        wrong=copy.deepcopy(r);wrong['semantic'].pop('enrollment')
+        with self.assertRaisesRegex(Denied,'R7_REGISTRY_ENROLLMENT_PAIR_CHANGED'):
+            _project_retained_profiles(g,wrong,c,**{**args,'expected_registry_digest':sc.digest(wrong)})
+        self.assertTrue(c['transition'])
+        self.assertEqual(r['semantic']['peerKeyDigest'],'7'*64)
 
 
 class CITests(unittest.TestCase):

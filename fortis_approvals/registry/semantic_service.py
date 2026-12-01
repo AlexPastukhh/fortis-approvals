@@ -13,9 +13,11 @@ _MAX_RESPONSE = 262144
 
 
 class SemanticRegistry:
-    def __init__(self, domain, *, authorize, clock):
+    def __init__(self, domain, *, authorize, clock, authorize_context=None):
         sc.need(type(domain) is ReleaseDomain and callable(authorize) and callable(clock))
+        sc.need(authorize_context is None or callable(authorize_context))
         self.domain,self.authorize,self.clock=domain,authorize,clock
+        self.authorize_context=authorize_context
 
     def _allowed(self, actor, operation, subject):
         return self.authorize(actor,operation,subject) is True
@@ -93,7 +95,11 @@ class SemanticRegistry:
                 if len(visible)!=len(states):
                     result={'status':'UNKNOWN','stateFreeze':None,'blockedOperations':None,'holds':None}
                 else:
-                    holds=[s['activeAttempt'] for s in visible if s['activeAttempt'] is not None]
+                    # Public hold rows identify the subject independently of
+                    # the internal activeAttempt DTO. Gateway checks scope on
+                    # each returned subject before releasing aggregate data.
+                    holds=[{**s['activeAttempt'],'subject':s['subject']}
+                           for s in visible if s['activeAttempt'] is not None]
                     ops={canonical(op):op for h in holds for op in h['maintenance']['blockedOperations']}
                     # Local candidate restrictions are not actual effective
                     # enforcement or a protected controller interlock.
@@ -114,22 +120,62 @@ class SemanticRegistry:
         sc.need(len(canonical(output).encode('utf-8')) <= _MAX_RESPONSE,'REGISTRY_SEMANTIC_RESPONSE_LIMIT')
         return output
 
-    def owner_write(self, actor, operation, params, *, operation_id, assertion_source, parent_id=None):
+    def _ordinary_begin_only(self, items):
+        # Mandatory/global holds need the protected controller's paired
+        # begin/close. A semantic actor must not create one that ordinary
+        # reporting cannot close. This does not change historical replay.
+        if self.authorize_context is not None:
+            profiles=self.domain.snapshot()['profiles']
+            for item in items:
+                maintenance=profiles[key(item['subject'])]['maintenance']
+                sc.need(maintenance is not None and not maintenance['beginRequired']
+                        and not maintenance['stateFreeze'],'REGISTRY_PROTECTED_BEGIN_REQUIRED')
+
+    def owner_write(self, actor, operation, params, *, operation_id, assertion_source, parent_id=None, group=None, effect_guard=None):
         sc.need(operation in ('begin_release','report_release_result'))
         p=sc.validate_params(operation,params)
-        self._repo(actor,operation,p['subject']['repository'])
-        self._require(actor,operation,p['subject'])
+        if self.authorize_context is not None and parent_id is not None:
+            # Sequential report children are bound to the exact approved
+            # parent expansion; a parent UUID alone is not a context grant.
+            from ..integrations.registry_contracts.semantic_wire import expand_group
+            sc.need(operation=='report_release_result','REGISTRY_GROUP_ATOMIC_REQUIRED')
+            sc.fields(group,('params','ordinal'))
+            expansion=expand_group('registry','report_release_results',parent_id,group['params'])
+            ordinal=group['ordinal']
+            sc.need(type(ordinal) is int and 0<=ordinal<len(expansion['steps']),
+                    'REGISTRY_GROUP_CONTEXT_CHANGED')
+            step=expansion['steps'][ordinal]
+            sc.need(step['stepId']==operation_id and step['params']==p
+                    and all(self.authorize_context(actor,'report_release_results',child) is True
+                            for child in expansion['steps']),
+                    'REGISTRY_GROUP_CONTEXT_CHANGED')
+        else:
+            sc.need(group is None or (self.authorize_context is None and parent_id is not None),
+                    'REGISTRY_GROUP_CONTEXT_CHANGED')
+            self._repo(actor,operation,p['subject']['repository'])
+            self._require(actor,operation,p['subject'])
+        if operation=='begin_release':self._ordinary_begin_only([p])
         # This is the local trusted service boundary only. The real provider
         # must enforce current protected interlock and grant at effect time.
         return self.domain.owner_event(operation,p,actor=actor,assertion_source=assertion_source,
-                   operation_id=operation_id,parent_id=parent_id,recorded_at=int(self.clock()))
+                   operation_id=operation_id,parent_id=parent_id,recorded_at=int(self.clock()),
+                   effect_guard=effect_guard)
 
-    def begin_group(self, actor, params, *, operation_ids, parent_id, assertion_source):
+    def begin_group(self, actor, params, *, operation_ids, parent_id, assertion_source, effect_guard=None):
         p=sc.validate_params('begin_release_group',params)
-        for item in p['items']:
-            subject=item['subject']
-            self._repo(actor,'begin_release_group',subject['repository'])
-            self._require(actor,'begin_release_group',subject)
-            self._require(actor,'begin_release',subject)
+        if self.authorize_context is not None:
+            from ..integrations.registry_contracts.semantic_wire import expand_group
+            expansion=expand_group('registry','begin_release_group',parent_id,p)
+            sc.need(operation_ids==[step['stepId'] for step in expansion['steps']]
+                    and all(self.authorize_context(actor,'begin_release_group',step) is True
+                            for step in expansion['steps']),'REGISTRY_GROUP_CONTEXT_CHANGED')
+        else:
+            for item in p['items']:
+                subject=item['subject']
+                self._repo(actor,'begin_release_group',subject['repository'])
+                self._require(actor,'begin_release_group',subject)
+                self._require(actor,'begin_release',subject)
+        self._ordinary_begin_only(p['items'])
         return self.domain.begin_group(p['items'],actor=actor,assertion_source=assertion_source,
-                operation_ids=operation_ids,parent_id=parent_id,recorded_at=int(self.clock()))
+                operation_ids=operation_ids,parent_id=parent_id,recorded_at=int(self.clock()),
+                effect_guard=effect_guard)
