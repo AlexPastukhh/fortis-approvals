@@ -232,17 +232,40 @@ function Assert-OnlyWriter {
     foreach ($C in @(Inspect-Containers $Ids)) {
         if ($C.State.Status -cin @('created','exited','dead')) { continue }
         foreach ($M in @($C.Mounts)) {
-            $Alias=($M.Name -ceq $Volume -or $M.Source -ceq $Root)
-            if ($M.Source) {
-                $Alias=$Alias -or $M.Source.StartsWith($Root + '/',[StringComparison]::Ordinal) -or
-                    $Root.StartsWith($M.Source.TrimEnd('/') + '/',[StringComparison]::Ordinal)
+            if ($null -eq $M) { throw 'PILOT_CONTAINER_INVENTORY_INVALID' }
+            $NameField=$M.PSObject.Properties['Name']
+            $SourceField=$M.PSObject.Properties['Source']
+            $RWField=$M.PSObject.Properties['RW']
+            if ($null -eq $SourceField -or $SourceField.Value -isnot [string] -or
+                $null -eq $RWField -or $RWField.Value -isnot [bool]) {
+                throw 'PILOT_CONTAINER_INVENTORY_INVALID'
             }
-            if ($Alias -and $M.RW -and $C.Id -cne $AllowedId) { throw 'PILOT_UNEXPECTED_STATE_WRITER' }
+            $MountSource=$SourceField.Value
+            if ($null -ne $NameField -and $NameField.Value -isnot [string]) {
+                throw 'PILOT_CONTAINER_INVENTORY_INVALID'
+            }
+            if ($null -eq $NameField -or -not $NameField.Value) {
+                # Docker bind/tmpfs MountPoint DTOs legitimately omit Name.
+                # Never accept an unnamed volume or an unknown mount shape.
+                $TypeField=$M.PSObject.Properties['Type']
+                if ($null -eq $TypeField -or $TypeField.Value -isnot [string] -or
+                    $TypeField.Value -cnotin @('bind','tmpfs') -or
+                    ($TypeField.Value -ceq 'bind' -and -not $MountSource)) {
+                    throw 'PILOT_CONTAINER_INVENTORY_INVALID'
+                }
+            }
+            $Alias=(($null -ne $NameField -and $NameField.Value -ceq $Volume) -or $MountSource -ceq $Root)
+            if ($MountSource) {
+                $Alias=$Alias -or $MountSource.StartsWith($Root + '/',[StringComparison]::Ordinal) -or
+                    $Root.StartsWith($MountSource.TrimEnd('/') + '/',[StringComparison]::Ordinal)
+            }
+            if ($Alias -and $RWField.Value -and $C.Id -cne $AllowedId) { throw 'PILOT_UNEXPECTED_STATE_WRITER' }
         }
     }
 }
 function Assert-ContainerInventorySelfTest {
     # No Docker or owner state: exercise the real batch parser and writer guard.
+    Set-StrictMode -Version Latest
     $FixtureIds=@(1..129 | ForEach-Object { '{0:x64}' -f $_ })
     $FixtureList=$FixtureIds
     $FixtureMode='valid'
@@ -290,22 +313,48 @@ function Assert-ContainerInventorySelfTest {
     } catch { if ($_.Exception.Message -cne 'PILOT_CONTAINER_INVENTORY_INVALID') { throw } }
     $FixtureList=$Pair
     $FixtureRows[$Pair[0]].State.Status='running'
-    $FixtureRows[$Pair[0]].Mounts=@(@{Name='fixture-state';Source='/var/lib/docker/volumes/fixture-state/_data';RW=$true})
+    $FixtureRows[$Pair[0]].Mounts=@(@{Type='volume';Name='fixture-state';Source='/unrelated';RW=$true})
     Assert-OnlyWriter 'fixture-state' $Pair[0]
     try {
         Assert-OnlyWriter 'fixture-state'
         throw 'INVENTORY_SELFTEST_ACCEPTED_WRITER'
     } catch { if ($_.Exception.Message -cne 'PILOT_UNEXPECTED_STATE_WRITER') { throw } }
-    $FixtureRows[$Pair[0]].Mounts[0].Name=''
-    $FixtureRows[$Pair[0]].Mounts[0].Source='/var/lib/docker/volumes'
-    $FixtureRows[$Pair[0]].State.Status='paused'
-    try {
-        Assert-OnlyWriter 'fixture-state'
-        throw 'INVENTORY_SELFTEST_ACCEPTED_ALIAS_WRITER'
-    } catch { if ($_.Exception.Message -cne 'PILOT_UNEXPECTED_STATE_WRITER') { throw } }
-    $FixtureRows[$Pair[0]].Mounts[0].RW=$false
+    # Actual bind mount DTOs omit Name; a named volume with an empty Name
+    # is not a faithful reproduction. Round-trip through the batch JSON parser.
+    $FixtureRows[$Pair[0]].Mounts=@(@{Type='bind';Source='/unrelated';RW=$true})
     Assert-OnlyWriter 'fixture-state'
-    $FixtureRows[$Pair[0]].Mounts[0].RW=$true
+    $FixtureRows[$Pair[0]].Mounts=@(@{Type='tmpfs';Source='';RW=$true})
+    Assert-OnlyWriter 'fixture-state'
+    $FixtureRows[$Pair[0]].Mounts=@(@{Type='bind';Source='';RW=$true})
+    $FixtureRows[$Pair[0]].State.Status='paused'
+    foreach ($AliasSource in @('/var/lib/docker/volumes','/var/lib/docker/volumes/fixture-state/_data',
+        '/var/lib/docker/volumes/fixture-state/_data/subdir')) {
+        $FixtureRows[$Pair[0]].Mounts[0].Source=$AliasSource
+        try {
+            Assert-OnlyWriter 'fixture-state'
+            throw 'INVENTORY_SELFTEST_ACCEPTED_ALIAS_WRITER'
+        } catch { if ($_.Exception.Message -cne 'PILOT_UNEXPECTED_STATE_WRITER') { throw } }
+        Assert-OnlyWriter 'fixture-state' $Pair[0]
+        $FixtureRows[$Pair[0]].Mounts[0].RW=$false
+        Assert-OnlyWriter 'fixture-state'
+        $FixtureRows[$Pair[0]].Mounts[0].RW=$true
+    }
+    foreach ($MalformedMount in @(
+        @{Type='volume';Source='/unrelated';RW=$true},
+        @{Type='unknown';Source='/unrelated';RW=$true},
+        @{Type='bind';Name=$false;Source='/unrelated';RW=$true},
+        @{Type='bind';Source='';RW=$true},
+        @{Type='bind';RW=$true},
+        @{Type='bind';Source='/var/lib/docker/volumes/fixture-state/_data'},
+        @{Type='bind';Source='/var/lib/docker/volumes/fixture-state/_data';RW='false'}
+    )) {
+        $FixtureRows[$Pair[0]].Mounts=@($MalformedMount)
+        try {
+            Assert-OnlyWriter 'fixture-state'
+            throw 'INVENTORY_SELFTEST_ACCEPTED_MALFORMED_MOUNT'
+        } catch { if ($_.Exception.Message -cne 'PILOT_CONTAINER_INVENTORY_INVALID') { throw } }
+    }
+    $FixtureRows[$Pair[0]].Mounts=@(@{Type='bind';Source='/var/lib/docker/volumes';RW=$true})
     $FixtureRows[$Pair[0]].State.Status='exited'
     Assert-OnlyWriter 'fixture-state'
     Write-Host 'FORTIS_CONTAINER_INVENTORY_SELFTEST_PASS'

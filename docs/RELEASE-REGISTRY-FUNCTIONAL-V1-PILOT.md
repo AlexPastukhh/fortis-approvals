@@ -3187,7 +3187,16 @@ private owner ACL record and emits only its path, file digest, authority
 digest and deploymentAuthorized=false. This is not a policy edit or grant.
 PreviewEnrollment consumes that separately pinned record; the protected
 preview input must not supply a second incumbentAdmission. Fresh protected
-readback is mandatory on drift. Actual #298/Windows execution is pending.
+readback is mandatory on drift. The first actual Windows readback stopped
+in the shared Assert-OnlyWriter guard at the publisher-mount preflight:
+Docker bind/tmpfs mount DTOs may omit Name under StrictMode. The source
+correction reads that optional field explicitly, retains named-volume and
+exact/ancestor/descendant Source alias detection, and rejects malformed
+unnamed mounts or missing/non-boolean RW. The real batch-parser SelfTest
+covers the absent-property DTO, unrelated mounts, writable aliases,
+read-only aliases and the exact allowed writer. Corrected-source CI and a
+fresh authorized protected Windows readback remain required; the failed
+checkout and records are retained.
 
 The first enrollment's immutable premerge review retains its complete Core
 authority witness, including coreHistoryDigest. The required postmerge
@@ -3217,8 +3226,10 @@ silently dropping an already-admitted identity. Any unexpected preactivation cha
 is STOP, never a replacement of the premerge owner review. The isolated
 linked test executes native Core/worker/Git sync, Check, material, epoch
 reopen and advancing Return; provider and physical host facts are fixtures,
-not actual acceptance. The two opt-in PS7 controller tests are separate local
-evidence; normal CI does not set their environment variables.
+not actual acceptance. The base offline suite does not set the opt-in PS7
+fixture flags; Release Validation V1 now invokes the linked cases as a
+mandatory isolated exact-event-HEAD gate through the existing Source CI
+test-source.sh entrypoint, separate from authoritative Release Impact.
 
 
 PrepareOrdinary consumes a separately authorized, already-provisioned inactive
