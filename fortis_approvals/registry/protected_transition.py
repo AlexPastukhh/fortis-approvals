@@ -1614,8 +1614,15 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     review=_pinned_bootstrap_material(root,'enrollment-review.json',edge['reviewDigest'])
     evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',edge['evidenceDigest'])
-    version=review['schemaVersion']
-    sc.need(receipt['schemaVersion']==(5 if version==2 else 4),'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    # Select the retained contract from the already replayed journal, not
+    # an optional field of the historical review material. New batches must
+    # carry an explicit v2 review and receipt; legacy material stays unchanged.
+    version=row[0]['transition']['schemaVersion']
+    sc.need(type(version) is int and version in (1,2)
+            and receipt['schemaVersion']==(5 if version==2 else 4)
+            and review.get('schemaVersion',1)==version
+            and evidence.get('schemaVersion',1)==version,
+            'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     if version==2:
         transition.enrollment_review_fields(review)
         sc.fields(evidence,('schemaVersion','reviewDigest','delivery'))
@@ -1643,7 +1650,14 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
             and observation==row[0]['observation'],
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     proof=_pinned_bootstrap_material(root,'enrollment-owner-review.json',review['ownerReviewProofDigest'])
-    _enrollment_owner_decision(review,evidence,proof)
+    if version==2:
+        _enrollment_owner_decision(review,evidence,proof)
+    else:
+        sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
+                and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
+                and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
+                and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
+                and 0<proof['reviewedAt']<evidence['mergedAt'],'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     sc.hex_id(bundle_pin,64)
     return {'enrollment-review.json':edge['reviewDigest'],
             'enrollment-evidence.json':edge['evidenceDigest'],
