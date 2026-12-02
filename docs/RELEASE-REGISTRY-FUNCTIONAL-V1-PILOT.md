@@ -3333,3 +3333,29 @@ format is retained for historical compatibility. Later automated composite
 merge/registration and a wider ordinary manual accounting redesign are out
 of scope; current goal is the first functional delivery. Local tests are
 source evidence, not a Windows release or authorization to activate.
+
+#### Corrective third edge — source checkpoint
+
+The historical #299/#300 Check and failed Apply/Return do not authorize a
+new installation. Keep both real edges and their original receipts. After
+independent review, a genuine corrective merge with paired image-rebuild
+impact and its actual native sync may form a third terminal edge. Capture
+a fresh post-sync witness and build a new exact three-edge material; do not
+reuse the obsolete Check, Apply, owner decision, attempt or failed clone.
+
+The Check requestDigest is the digest of the terminal request (v1 single
+request or v2 final request), matching the State RW/RO edgeReceipt. The
+review/evidence digest and existing batch validation still bind every
+intermediate edge. The linked controller regression uses the real Check
+producer, three isolated merges and native syncs, State write with lost
+ACK followed by RO readback, preserved original prefix, and forward paired
+lifecycle. The historical v1 forward/Return and two-edge v2 journal tests
+remain. The existing required source-CI validation runner now includes the
+three-edge scenario.
+
+The paired Gateway delta invalidates stale Registry plans on selection or
+snapshot change, rejects late/mismatched results and shows explicit
+DENY/UNKNOWN with no discovery when Registry capability is unavailable.
+No new grants, server fingerprints or architecture. CI/Impact acceptance,
+independent review, actual merge/sync, fresh protected material and Check
+review, and separate owner Apply remain distinct gates.

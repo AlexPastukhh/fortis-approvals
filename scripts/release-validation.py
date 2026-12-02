@@ -27,6 +27,8 @@ CASES = (
      "test_successor_evidence.RetainedEnrollmentTests.test_expanded_profile_keeps_exact_edge_and_new_enrollment_on_next_release"),
     ("expanding_forward", "Expanding controller activation, Backup, Promote, NORMAL and next ordinary compatibility",
      "test_successor_evidence.ImpactTests.test_expanding_controller_linked_forward"),
+    ("expanding_manual_forward", "Three-edge manual v2 Check, State RW/RO lost ACK and paired lifecycle",
+     "test_successor_evidence.ImpactTests.test_expanding_controller_linked_manual_forward"),
     ("expanding_return", "Finite expanding sync, Check, staged Return and fresh attempt",
      "test_successor_evidence.ImpactTests.test_expanding_controller_linked_staged_return"),
 )
@@ -54,6 +56,10 @@ MILESTONES = {
         ("Return and fresh Check", "LINKED_RETURN_AND_EXACT_EDGE_RETRY_PASS"),
     ),
 }
+MILESTONES["expanding_manual_forward"] = MILESTONES["expanding_forward"] + (
+    ("Manual post-sync witness", "LINKED_MANUAL_POST_SYNC_WITNESS_PASS"),
+    ("State RW/RO and lost ACK", "LINKED_MANUAL_STATE_RW_RO_LOST_ACK_PASS"),
+)
 
 
 def git(*args, cwd=None):

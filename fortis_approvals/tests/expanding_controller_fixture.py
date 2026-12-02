@@ -48,7 +48,7 @@ def rootpin(path):return dict(device=path.stat().st_dev,inode=path.stat().st_ino
 def read(path):return json.loads(path.read_text())
 
 def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
-             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False):
+             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False,manual_edges=0):
     root=lin.root/'linked';root.mkdir(mode=0o700)
     from fortis_approvals.tests.test_registry_source_lineage import original_298_source
     old_checkout=original_298_source(root/'original-298-source')
@@ -96,52 +96,55 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     checkpoint=pt.enrollment_checkpoint(lin.domain,baseline)
     # Synthetic provider observations: same reviewed historical fixture as
     # test_enrollment_edge_on_completed_298_format_clone, no fake live facts.
-    p,o=req['proposal'],req['observation']
     from test_native_workflow import git
     fx=lin._linked_sync_git
-    test.assertEqual(p['baseSha'],fx.base)
+    test.assertEqual(req['proposal']['baseSha'],fx.base)
     local_seed=fx.root/'seed'
-    git(local_seed,'checkout','-b','task/registry-ordinary-release-ready-20261130')
-    (local_seed/'enrollment.txt').write_text('isolated enrollment edge\n')
-    git(local_seed,'add','enrollment.txt')
-    git(local_seed,'commit','-m','fixture enrollment')
-    head=git(local_seed,'rev-parse','HEAD')
-    tree=git(local_seed,'rev-parse',head+'^{tree}')
-    git(local_seed,'checkout','main')
-    git(local_seed,'merge','--no-ff','-m','fixture owner merge',head)
-    merge=git(local_seed,'rev-parse','HEAD')
-    p.update(headSha=head,treeSha=tree)
-    o.update(headSha=head,treeSha=tree,mergeSha=merge,mainSha=merge,parents=[fx.base,head])
-    git(local_seed,'update-ref','refs/heads/transfer',merge)
-    bundle=root/'native-sync.bundle'
-    git(local_seed,'bundle','create',str(bundle),'refs/heads/transfer')
-    body='linked isolated enrollment edge';p['bodyDigest']=o['bodyDigest']=sha(body.encode())
-    runs=[];checks=[]
-    for i,(path,jobs) in enumerate((('source-ci.yml',('offline-tests','audit-projections')),('release-impact.yml',('release-impact',))),1):
-        job_rows=[]
-        for j,name in enumerate(jobs,1):
-            n=i*10+j;job_rows.append(dict(name=name,id=n,status='completed',conclusion='success'))
-            checks.append(dict(name=name,checkRunId=n,runId=i,attempt=1,workflowId=i,headSha=p['headSha'],conclusion='success',appId=15368,appSlug='github-actions'))
-        runs.append(dict(workflowPath='.github/workflows/'+path,workflowSha256='a'*64,jobs=job_rows,runId=i,attempt=1,workflowId=i))
     impact={'fixture':'provider Git boundary'}
-    ci={'schemaVersion':1,**{k:p[k] for k in ('repository','number','baseSha','headSha')},'policyDigest':'1'*64,
-        'rulesDigest':'2'*64,'runs':runs,'checks':checks,'validatorRevision':writer['validatorRevision'],
-        'validatedImpactDigest':sc.digest(impact),'compositionDigest':'4'*64}
-    p['ciDigest']=o['ciDigest']=sc.digest(ci)
-    review=dict(schemaVersion=1,checkpoint=checkpoint,proposal=p,task='registry-ordinary-release-ready-20261130',
-        actionRevision='5'*40,predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor),
-        contextDigest=pin(ctx),semanticDigest=pin(sem),authorityWitnessDigest=sc.digest(witness))
+    edges=[];bundles={};provider_prs={}
+    base=fx.base
+    for index in range(manual_edges or 1):
+        p,o=copy.deepcopy(req['proposal']),copy.deepcopy(req['observation'])
+        task='registry-ordinary-release-ready-20261130' if index==0 else f'manual-delivery-fixture-{index+1}'
+        merged_at=2001+index
+        p.update(number=p['number']+index,baseSha=base,expectedSourceRevision=baseline['sourceRevision']+index)
+        git(local_seed,'checkout','-b','task/'+task)
+        (local_seed/'enrollment.txt').write_text(f'isolated enrollment edge {index}\n')
+        git(local_seed,'add','enrollment.txt')
+        git(local_seed,'commit','-m','fixture enrollment')
+        head=git(local_seed,'rev-parse','HEAD')
+        tree=git(local_seed,'rev-parse',head+'^{tree}')
+        git(local_seed,'checkout','main')
+        git(local_seed,'merge','--no-ff','-m','fixture owner merge',head)
+        merge=git(local_seed,'rev-parse','HEAD')
+        p.update(headSha=head,treeSha=tree)
+        o.update(number=p['number'],headSha=head,treeSha=tree,mergeSha=merge,mainSha=merge,parents=[base,head])
+        git(local_seed,'update-ref','refs/heads/transfer',merge)
+        bundle=root/f'native-sync-{index}.bundle'
+        git(local_seed,'bundle','create',str(bundle),'refs/heads/transfer')
+        bundles[merge]=bundle
+        body='linked isolated enrollment edge';p['bodyDigest']=o['bodyDigest']=sha(body.encode())
+        runs=[];checks=[]
+        for i,(path,jobs) in enumerate((('source-ci.yml',('offline-tests','audit-projections')),('release-impact.yml',('release-impact',))),1):
+            job_rows=[]
+            for j,name in enumerate(jobs,1):
+                n=i*10+j;job_rows.append(dict(name=name,id=n,status='completed',conclusion='success'))
+                checks.append(dict(name=name,checkRunId=n,runId=i,attempt=1,workflowId=i,headSha=head,conclusion='success',appId=15368,appSlug='github-actions'))
+            runs.append(dict(workflowPath='.github/workflows/'+path,workflowSha256='a'*64,jobs=job_rows,runId=i,attempt=1,workflowId=i))
+        ci={'schemaVersion':1,**{k:p[k] for k in ('repository','number','baseSha','headSha')},'policyDigest':'1'*64,
+            'rulesDigest':'2'*64,'runs':runs,'checks':checks,'validatorRevision':writer['validatorRevision'],
+            'validatedImpactDigest':sc.digest(impact),'compositionDigest':'4'*64}
+        p['ciDigest']=o['ciDigest']=sc.digest(ci)
+        pr={'number':p['number'],'state':'closed','merged':True,'draft':False,'merge_commit_sha':merge,
+            'head':{'sha':head,'ref':'task/'+task,'repo':{'full_name':p['repository']}},
+            'base':{'sha':base,'ref':'main','repo':{'full_name':p['repository']}},
+            'merged_by':{'login':p['repository'].split('/')[0]},'body':body,
+            'merged_at':datetime.fromtimestamp(merged_at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+        provider_prs[p['number']]=pr
+        edges.append(dict(proposal=p,observation=o,ci=ci,body=body,task=task,
+            ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=merged_at))
+        base=merge
     evroot=root/'evidence';evroot.mkdir(mode=0o700)
-    review['ownerReviewProofDigest']=put(evroot/'enrollment-owner-review.json',dict(schema='fortis-registry-enrollment-edge-v1',
-        decision='APPROVE_EXACT_ENROLLMENT_EDGE',reviewContentDigest=sc.digest(review),reviewedAt=2000))
-    revpin=put(evroot/'enrollment-review.json',review)
-    pr={'number':p['number'],'state':'closed','merged':True,'draft':False,'merge_commit_sha':o['mergeSha'],
-        'head':{'sha':p['headSha'],'ref':'task/'+review['task'],'repo':{'full_name':p['repository']}},
-        'base':{'sha':p['baseSha'],'ref':'main','repo':{'full_name':p['repository']}},
-        'merged_by':{'login':p['repository'].split('/')[0]},'body':body,
-        'merged_at':datetime.fromtimestamp(2001,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
-    evpin=put(evroot/'enrollment-evidence.json',dict(schemaVersion=1,reviewDigest=revpin,observation=o,ci=ci,body=body,
-        bundleSha256=put(evroot/'enrollment-main.bundle',bundle.read_bytes()),ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=2001))
     # Real Core -> WorkspaceAdapter -> Store claim -> Worker Git bundle/ff
     # -> DONE -> confirmed Core result. Only provider and transport are fixtures.
     from fortis_approvals.workflow.adapters import WorkspaceAdapter
@@ -154,9 +157,10 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     class BundleEndpoint:
         def post(self,path,params):
             test.assertEqual(path,'/v1/git/fetch')
-            test.assertEqual(params,dict(repository=REPO,ref='main',expectedSha=merge))
-            raw=bundle.read_bytes()
-            return dict(repository=REPO,ref='main',sha=merge,bundleSha256=sha(raw),bundle=base64.b64encode(raw).decode())
+            expected=params['expectedSha']
+            test.assertEqual(params,dict(repository=REPO,ref='main',expectedSha=expected))
+            raw=bundles[expected].read_bytes()
+            return dict(repository=REPO,ref='main',sha=expected,bundleSha256=sha(raw),bundle=base64.b64encode(raw).decode())
     worker=Worker(owner=owner,repositories={REPO:fx.primary},worktrees={REPO:fx.worktrees},gateway=BundleEndpoint())
     store=Store(gs/'private/native-git')
     native=core.adapters['github']
@@ -172,23 +176,30 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         store.finish(actor,ident,job['claim'],result,error)
     def get_pr(method,path,**kw):
         test.assertEqual(method,'GET')
-        test.assertTrue(path.endswith('/pulls/'+str(p['number'])),path)
-        return {**pr,'title':'isolated enrollment','html_url':'https://github.com/'+p['repository']+'/pull/'+str(p['number'])}
-    binding=dict(number=p['number'],baseSha=fx.base,headSha=head,mergeSha=merge,mergedAt=2001)
-    payload=dict(requestId=uid(),service='workspace',operation='update_main_from_pr',target=REPO,
-        params=dict(number=p['number'],expectedHeadSha=fx.base,expectedPrHeadSha=head,expectedMergeSha=merge),
-        expectedVersion=0,reason='Isolated reviewed source sync')
+        test.assertIn('/pulls/',path)
+        pr=provider_prs[int(path.rsplit('/',1)[1])]
+        return {**pr,'title':'isolated enrollment','html_url':'https://github.com/'+pr['base']['repo']['full_name']+'/pull/'+str(pr['number'])}
     gate=MaintenanceGate(instance_id=normal['registryInstanceId'],scope_digest=normal['scopeDigest'],
         generation=normal['generation'],read_interlock=lambda:(normal,sc.digest(normal)),
         read_holds=lin.domain.maintenance_snapshot)
-    with patch.dict(core.adapters,{'workspace':adapter}),patch.object(core,'_maintenance',gate), \
-         patch.object(native,'_api',side_effect=get_pr),patch.object(native,'_ref',return_value={'object':{'sha':merge}}), \
-         patch.object(store,'enqueue',side_effect=execute_job):
-        test.assertEqual(core._policy(ACTOR,payload),'ALLOW')
-        result=core.submit(ACTOR,payload)
-    test.assertEqual(result['state'],'EXECUTED',result)
-    test.assertEqual(result['result']['data']['headSha'],merge)
-    test.assertEqual(git(fx.primary,'rev-parse','HEAD'),merge)
+    # Each edge is a real synthetic Git merge and a real isolated Core/native
+    # sync. Review v2 is constructed only after the actual terminal sync.
+    for edge in edges:
+        p,o=edge['proposal'],edge['observation']
+        merge=o['mergeSha']
+        binding=dict(number=p['number'],baseSha=p['baseSha'],headSha=p['headSha'],mergeSha=merge,mergedAt=edge['mergedAt'])
+        witness=snapshot(core,lambda db:authority_witness(core,db))
+        payload=dict(requestId=uid(),service='workspace',operation='update_main_from_pr',target=REPO,
+            params=dict(number=p['number'],expectedHeadSha=p['baseSha'],expectedPrHeadSha=p['headSha'],expectedMergeSha=merge),
+            expectedVersion=0,reason='Isolated reviewed source sync')
+        with patch.dict(core.adapters,{'workspace':adapter}),patch.object(core,'_maintenance',gate), \
+             patch.object(native,'_api',side_effect=get_pr),patch.object(native,'_ref',return_value={'object':{'sha':merge}}), \
+             patch.object(store,'enqueue',side_effect=execute_job):
+            test.assertEqual(core._policy(ACTOR,payload),'ALLOW')
+            result=core.submit(ACTOR,payload)
+        test.assertEqual(result['state'],'EXECUTED',result)
+        test.assertEqual(result['result']['data']['headSha'],merge)
+        test.assertEqual(git(fx.primary,'rev-parse','HEAD'),merge)
     with closing(sqlite3.connect(core.path)) as src,closing(sqlite3.connect(gs/'private/approvals.sqlite')) as dst:src.backup(dst)
     def derive(private,expected=None):
         with closing(sqlite3.connect((private/'approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
@@ -219,6 +230,25 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         with test.assertRaises(Denied,msg=kind):derive(drift,sync)
         with test.assertRaises(Denied,msg=kind):derive_manual(drift,expected=manual_sync)
     print('LINKED_NATIVE_SYNC_AND_DRIFT_DENIAL_PASS',flush=True)
+    if manual_edges:
+        witness=manual_sync['witness'];sync=manual_sync
+        companion=sc.digest(snapshot(core,inspect_companion))
+        history=snapshot(core,lambda db:ReviewedHistory(core,db,expected_witness_digest=sc.digest(witness)))
+    final=edges[-1];p,o=final['proposal'],final['observation'];merge=o['mergeSha']
+    bundle_sha=put(evroot/'enrollment-main.bundle',bundles[merge].read_bytes())
+    review=dict(schemaVersion=2 if manual_edges else 1,checkpoint=checkpoint,proposal=p,task=final['task'],
+        actionRevision='5'*40,predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor),
+        contextDigest=pin(ctx),semanticDigest=pin(sem),authorityWitnessDigest=sc.digest(witness))
+    delivery=dict(edges=edges,bundleSha256=bundle_sha)
+    if manual_edges:review['deliveryDigest']=sc.digest(delivery)
+    version=review['schemaVersion']
+    review['ownerReviewProofDigest']=put(evroot/'enrollment-owner-review.json',dict(schema=f'fortis-registry-enrollment-edge-v{version}',
+        decision='APPROVE_EXACT_ENROLLMENT_EDGE',reviewContentDigest=sc.digest(review),reviewedAt=final['mergedAt']+1 if manual_edges else 2000))
+    revpin=put(evroot/'enrollment-review.json',review)
+    evidence=dict(schemaVersion=2,reviewDigest=revpin,delivery=delivery) if manual_edges else dict(schemaVersion=1,
+        reviewDigest=revpin,observation=o,ci=final['ci'],body=final['body'],bundleSha256=bundle_sha,
+        ownerMergeBase64=final['ownerMergeBase64'],mergedAt=final['mergedAt'])
+    evpin=put(evroot/'enrollment-evidence.json',evidence)
     receipt=h.inspect_state(gs,github=True,native=True,**ident)
     en=dict(sourceDigest=new_source,semantic=sem,semanticDigest=pin(sem),context=ctx,contextDigest=pin(ctx),authorityDigest=sc.digest(successor))
     keys=root/'keys';keys.mkdir(mode=0o700)
@@ -277,6 +307,10 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         import fortis_approvals.r7_unified_server as server
         st.enter_context(patch.object(tr,'ENROLLMENT_BASE',baseline['sourceCursor']))
         st.enter_context(patch.object(pt,'_verify_git',return_value=impact))
+        if manual_edges:
+            # Keep the actual manual batch validation and bundle import; only
+            # the already isolated provider/Impact verifier is a fixture seam.
+            st.enter_context(patch.object(pt,'_verify_imported_git',return_value=impact))
         st.enter_context(patch.object(pt,'_retained_source_evidence',side_effect=retained))
         st.enter_context(patch.object(boot,'_successor_inputs',side_effect=config))
         st.enter_context(patch.object(boot,'STATE_PATH',original.path))
@@ -286,10 +320,26 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         st.enter_context(patch.object(mount,'GatewayRegistryUnixCandidateRead',side_effect=lambda **_:copy.copy(old_peer)))
         st.enter_context(patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)))
         st.enter_context(patch.object(server,'_installed_policy_source_digest',return_value=new_source))
-        request=pt.reviewed_enrollment_edge(evroot,cfg,lin.domain,review_digest=revpin,evidence_digest=evpin)
+        registry_check=boot.inspect_expanding_registry(old_r_pin,normal=normal,review_digest=revpin,
+            evidence_digest=evpin,source_sha=merge,gateway_receipt=receipt,evidence_root=evroot,key_root=keys,
+            peer_key_digest=spec['peerKeyDigest'],frame_key_digest=spec['frameKeyDigest'])
+        # Seed the durable fixture only from the actual Check producer. The
+        # PowerShell driver independently runs the real controller binding,
+        # compares it, then consumes the same digest in State RW/RO.
+        test.assertEqual(registry_check['review'],review)
+        test.assertEqual(registry_check['syncBinding'],sync['binding'])
+        if manual_edges:
+            broken=copy.deepcopy(delivery)
+            broken['edges'][0]['proposal']['expectedSourceRevision']+=1
+            with test.assertRaises(Denied):
+                pt._manual_delivery(cfg,lin.domain,broken,bundles[merge].read_bytes(),action_revision=review['actionRevision'])
+            with test.assertRaises(Denied):
+                boot.inspect_expanding_registry(old_r_pin,normal=normal,review_digest=revpin,
+                    evidence_digest='0'*64,source_sha=merge,gateway_receipt=receipt,evidence_root=evroot,key_root=keys,
+                    peer_key_digest=spec['peerKeyDigest'],frame_key_digest=spec['frameKeyDigest'])
         x=dict(schema='fortis-first-enrollment-check-v1',inputPath=str(spec_path),inputHash=input_hash.upper(),spec=spec,normal=normal,authorization=auth,
             artifacts=artifacts,roots=root_pins,registryProfile=cfg,registryProfileDigest=old_r_pin,review=review,
-            requestDigest=sc.digest(request))
+            requestDigest=registry_check['requestDigest'])
         binding=dict(primaryPointerHash=sha(primary.read_bytes()),expandingCheck=x,sourceRecord=str(source_record),sourceHash=source_hash,sourceSha=o['mergeSha'],
             confirmWorkerQuiescent=True,allowUncertainGrowth=False,acceptUnverifiedRestore=False,preserveApprovedRequest=False,
             registryReleaseNonce=new_nonce,image=gimage,registryProfileDigest=old_g_pin)
@@ -319,6 +369,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             'fortis-registry-read-'+old_id:roots['socket'],'fortis-registry-source-evidence-'+old_id:old_delivery,
             'fortis-r7-maintenance-interlock-v3':inter,'fortis-r7-maintenance-anchor-v3':latest}
         lost=set()
+        state_calls=[]
         if forward:
             backup_gateway=root/'gateway-backup';backup_gateway.mkdir(mode=0o700)
             volumes['fortis-gateway-backup-'+new_run]=backup_gateway
@@ -362,6 +413,14 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             target_domain=pt.staged_domain(journal,roots['registry'],rcfg['semantic'])
             test.assertEqual(target_domain.maintenance_snapshot()['holds'],[])
             test.assertEqual(target_domain.snapshot()['sourceCursor'],merge)
+            test.assertEqual(target_domain.snapshot()['sourceRevision'],baseline['sourceRevision']+(manual_edges or 1))
+            accounted=target_domain.snapshot()['sourceOperations']
+            test.assertEqual({k:accounted[k] for k in baseline['sourceOperations']},baseline['sourceOperations'])
+            if manual_edges:
+                new_rows=sorted((v for k,v in accounted.items() if k not in baseline['sourceOperations']),key=lambda v:v[1]['sourceRevision'])
+                test.assertEqual(len(new_rows),manual_edges)
+                test.assertTrue(all(v[1]['schemaVersion']==5 for v in new_rows))
+                test.assertEqual(new_rows[-1][1]['requestDigest'],registry_check['requestDigest'])
             print('LINKED_FORWARD_NORMAL_JOURNAL_PASS',flush=True)
             # A new ordinary edge, not a repeat of the just-installed Desired.
             # Provider/owner approval is an explicit isolated input; the real
@@ -385,7 +444,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                 target_domain.register_source(next_req)
             next_view=target_domain.snapshot()
             test.assertEqual(next_view['sourceCursor'],next_sha)
-            test.assertEqual(next_view['sourceRevision'],baseline['sourceRevision']+2)
+            test.assertEqual(next_view['sourceRevision'],baseline['sourceRevision']+(manual_edges or 1)+1)
             gprofile=read(roots['gateway']/'profile.json')
             gcomp=read(roots['gateway']/'successor.json')
             next_nonce=uid()
@@ -683,7 +742,14 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 output=io.StringIO()
                 with patch.object(sys,'stdin',io.StringIO(msg['input'])),redirect_stdout(output):
                     exec(compile(code,'<actual-controller-helper>','exec'),{})
-                return json.loads(output.getvalue())
+                actual=json.loads(output.getvalue())
+                if manual_edges and value.get('role')=='State':
+                    verify=value['verifyOnly']
+                    test.assertEqual(writable,set() if verify else {mounts['/state-target']})
+                    state_calls.append(verify)
+                    if not verify and state_calls==[False]:
+                        raise OSError('LINKED_LOST_STATE_ACK')
+                return actual
         fixture=dict(forward=forward,root=str(root),source=source,check=str(check_path),checkHash=check_hash,attempt=str(attempt_path),
             pointer=str(pointer),primary=str(primary),sourcePointer=str(source_pointer),image=gimage,registryImage=rimage,oldRegistryImage='sha256:'+'2'*64,
             oldNonce=old_nonce,newNonce=new_nonce,oldSourceDigest=gp['gatewaySourceDigest'],volumes=list(volumes),
@@ -710,6 +776,11 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             if proc.poll() is None:proc.kill();proc.wait()
             proc.stdin.close();proc.stdout.close()
         test.assertEqual(lin.domain.snapshot(),baseline)
+        if manual_edges:
+            test.assertEqual(state_calls[:2],[False,True])
+            test.assertEqual(state_calls.count(False),1)
+            test.assertIn('RELEASE_EXPANDING_BEGIN_READBACK',''.join(output))
+            print('LINKED_MANUAL_STATE_RW_RO_LOST_ACK_PASS',flush=True)
         if forward:
             test.assertEqual(lost,set())
             test.assertEqual(next_context['domain'].snapshot(),next_context['view'])

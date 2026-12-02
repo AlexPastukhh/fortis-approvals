@@ -1736,9 +1736,13 @@ class ImpactTests(unittest.TestCase):
         if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller='forward')
 
+    def test_expanding_controller_linked_manual_forward(self):
+        if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller='forward', manual_edges=3)
+
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
                             kernel_peer=False, corrective=False, rebind_seal=False, preview_authority=False,
-                            linked_controller=False, replay_admission=False):
+                            linked_controller=False, replay_admission=False, manual_edges=0):
         """Real source components with isolated Git, virtual passkey and synthetic GitHub."""
         from time import perf_counter
         from fortis_approvals.core import Authenticator
@@ -2675,7 +2679,7 @@ class ImpactTests(unittest.TestCase):
                     rebind=True,postmerge=5,enrollment_edge=True,linked_driver=lambda *args:exercise(
                     self,*args,core=core,gateway_root=final_root,gateway_profile=final['gateway'],
                     old_composition=final['successor'],new_source=newsource,old_peer=socket_peer,
-                    validator=self.code,forward=linked_controller=='forward'))
+                    validator=self.code,forward=linked_controller=='forward',manual_edges=manual_edges))
                 return
             if replay_admission:
                 source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
