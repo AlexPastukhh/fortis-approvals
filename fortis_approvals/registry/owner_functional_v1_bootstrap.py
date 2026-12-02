@@ -1197,7 +1197,7 @@ def inspect_expanding_registry(expected_profile_sha256, *, normal, review_digest
             sc.need(final['observation']['mergeSha']==source_sha,'SOURCE_EXPANDING_CHECK_SOURCE_CHANGED')
         phase()
     return {'profile':config,'profileDigest':expected_profile_sha256,
-            'checkpoint':cp,'review':review,'syncBinding':sync_binding,'requestDigest':sc.digest(request),
+            'checkpoint':cp,'review':review,'syncBinding':sync_binding,'requestDigest':sc.digest(final),
             'gatewayReceiptDigest':sc.digest(gateway_receipt),'deploymentAuthorized':False}
 
 
