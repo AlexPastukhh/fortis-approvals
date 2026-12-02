@@ -70,12 +70,77 @@ class AutoOwnerSourceTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ORDINARY_PREPARE_DTO_MOUNTS_SEQUENCE_PASS',result.stdout)
         self.assertIn('ORDINARY_PREPARE_ROOT_ALIAS_PREWRITE_PASS',result.stdout)
+        # Compare the actual controller argv against the real loader defaults,
+        # not a second literal of the controller's mount destinations.
+        from fortis_approvals import powershell_owner_mount as machine
+        from fortis_approvals.integrations.github import publisher_owner_mount as publisher
+        from fortis_approvals import r7_registry_reader_mount as reader
+        from fortis_approvals.extensions import maintenance_interlock_reader as maintenance
+        from inspect import signature
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from fortis_approvals.tests.test_powershell_owner_mount import PROFILE, FakeTransport
+        machine_path=str(signature(machine.load_machine_shell_mount).parameters['root'].default)
+        publisher_path=str(signature(publisher.load_owner_publisher_mount).parameters['root'].default)
+        self.assertEqual(machine_path,str(machine.MOUNT))
+        self.assertEqual(publisher_path,str(publisher.MOUNT))
+        rows=[json.loads(line.split(' ',1)[1]) for line in result.stdout.splitlines()
+              if line.startswith('ADMISSION_MOUNT_ARGUMENTS ')]
+        self.assertEqual(len(rows),4)
+        self.assertEqual({(r['publisher'],r['machine']) for r in rows},
+                         {(False,False),(False,True),(True,False),(True,True)})
+        for row in rows:
+            with self.subTest(publisher=row['publisher'],machine=row['machine']):
+                expected={'/incumbent':'incumbent-state',str(reader.MOUNT):'incumbent-reader',
+                          '/run/fortis-secrets':'fixture-vault',
+                          str(maintenance.MOUNT):'fortis-r7-maintenance-interlock-v3',
+                          str(maintenance.LATEST_MOUNT):'fortis-r7-maintenance-anchor-v3'}
+                if row['publisher']:expected[publisher_path]='fortis-r7-publisher-activation'
+                if row['machine']:expected[machine_path]='fortis-r7-machine-powershell'
+                args=row['arguments']
+                self.assertEqual(args[:args.index('--mount')],
+                    ['run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
+                     '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','768m',
+                     '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700'])
+                mounted=[args[i+1] for i,a in enumerate(args) if a=='--mount']
+                self.assertCountEqual(mounted,
+                    [f'type=volume,source={v},target={k},readonly,volume-nocopy' for k,v in expected.items()])
+                # Project only optional mounted roots from the captured argv
+                # into a disposable directory; exercise real loaders with
+                # synthetic credentials and an inert machine TLS transport.
+                with TemporaryDirectory() as tmp:
+                    root=Path(tmp)
+                    for spec in mounted:
+                        fields=dict(x.split('=',1) for x in spec.split(',') if '=' in x)
+                        target=root/fields['target'].lstrip('/')
+                        if fields['source']=='fortis-r7-machine-powershell':
+                            target.mkdir(parents=True,mode=0o700)
+                            files={n:(json.dumps(PROFILE) if n=='profile.json' else 'synthetic-stand-in')
+                                   for n in machine.FILES}
+                        elif fields['source']=='fortis-r7-publisher-activation':
+                            target.mkdir(parents=True,mode=0o700)
+                            files={'profile.json':json.dumps(dict(schemaVersion=1,enabled=True,
+                                actor=publisher.ACTOR,repository=publisher.REPOSITORY,revision='a'*64,
+                                validatorRevision='b'*40,registryDelegation=True)), 'grant':'a'*64}
+                        else:continue
+                        for name,content in files.items():
+                            f=target/name;f.write_text(content);f.chmod(0o600)
+                    with patch.object(machine,'MachineShellTransport',return_value=FakeTransport()):
+                        adapter=machine.load_machine_shell_mount(expected_actor=PROFILE['actor'],
+                            root=root/machine_path.lstrip('/'))
+                    profile,grant=publisher.load_owner_publisher_mount(root=root/publisher_path.lstrip('/'))
+                    self.assertEqual(adapter is not None,row['machine'])
+                    self.assertEqual(profile is not None,row['publisher'])
+                    self.assertEqual(grant is not None,row['publisher'])
+                    if adapter is not None:self.assertIsNone(adapter.core)
 
     def test_expanding_retains_incumbent_optional_owner_mounts(self):
         admission=SOURCE.split('function Read-EnrollmentAdmission {',1)[1].split('\nfunction ',1)[0]
         preview=SOURCE.split('function Read-ExpandingPremergeInput {',1)[1].split('\nfunction ',1)[0]
-        self.assertIn("if($PublisherVolume){$Mounts['/run/r7-publisher-activation']=$PublisherVolume}",admission)
-        self.assertIn("if($MachineVolume){$Mounts['/run/r7-machine-powershell']=$MachineVolume}",admission)
+        from fortis_approvals.powershell_owner_mount import MOUNT as machine_mount
+        from fortis_approvals.integrations.github.publisher_owner_mount import MOUNT as publisher_mount
+        self.assertIn("if($PublisherVolume){$Mounts['"+str(publisher_mount)+"']=$PublisherVolume}",admission)
+        self.assertIn("if($MachineVolume){$Mounts['"+str(machine_mount)+"']=$MachineVolume}",admission)
         self.assertIn("(publisher_profile is not None)==p['publisherMounted']",admission)
         self.assertIn("(machine_shell is not None)==p['machineMounted']",admission)
         self.assertIn('(Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)',preview)

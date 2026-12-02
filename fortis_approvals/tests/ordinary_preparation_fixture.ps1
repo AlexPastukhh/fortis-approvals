@@ -70,3 +70,37 @@ $script:Calls.Clear();$script:Roots.gateway=$script:Roots.registry
 try{ $null=Invoke-OrdinaryPreparation $Source; throw 'ALIAS_ACCEPTED' }catch{if($_.Exception.Message -cne 'RELEASE_ORDINARY_PREPARE_ROOT_ALIAS'){throw}}
 if(($script:Calls -join ',') -cne 'registry:inspect,gateway:inspect'){throw 'ALIAS_PREWRITE_FAILED'}
 'ORDINARY_PREPARE_ROOT_ALIAS_PREWRITE_PASS'
+
+# Exercise the actual protected RO controller function up to its Python-Code
+# boundary. All owner/host observations and the response are synthetic.
+$node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-EnrollmentAdmission'},$true)
+. ([scriptblock]::Create($node.Extent.Text))
+$Source.runtime.image='sha256:944cdd191e92b34828be81a68b92f2003056bd98e5f31503c36eb52aa56d8be4'
+$Source.runtime.vaultVolume='fixture-vault'
+$script:CP=@{sourceRevision=11;sourceCursor='a15358777a5a240ebe570baab43e26e31d6f3a46'}
+$script:Authority='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'
+function Read-OrdinarySuccessorSource { @{gateway=@{Config=@{Env=@('FORTIS_FIXTURE=synthetic','OTHER=ignored')}}} }
+function Image-RegistrySuccessor-Preflight {param($ImageId,$ReleaseNonce,$InterlockDigest,[switch]$LatestPin) @{registryCheckpoint=$script:CP;sourceDelivery=@{policyAuthorityDigest=$script:Authority}}}
+function Read-PublisherActivationVolume {param($P) $script:Publisher}
+function Read-MachinePowerShellVolume {param($P) $script:Machine}
+function Python-Code {
+    param($Arguments,$Code,$InputText)
+    $D=ConvertFrom-Json $InputText
+    if($Arguments[-1] -cne $Source.runtime.image -or -not $Code.Contains('server.main()') -or
+        $D.nonce -cne $Source.runtime.registryReleaseNonce -or $D.profileDigest -cne $Source.runtime.registryProfileDigest -or
+        $D.publisherMounted -ne [bool]$script:Publisher -or $D.machineMounted -ne [bool]$script:Machine -or
+        $D.environment.FORTIS_FIXTURE -cne 'synthetic' -or $D.environment.PSObject.Properties['OTHER']){
+        throw 'ADMISSION_HELPER_INPUT_CHANGED'
+    }
+    $script:AdmissionArgs=@($Arguments)
+    ConvertTo-Json @{result='INCUMBENT_ADMISSION_READ_ONLY';deploymentAuthorized=$false
+        authorityWitness=@{policy=@{authorityDigest=$script:Authority}};incumbentAdmission=@{};companionDigest=('a'*64)} -Compress -Depth 12
+}
+foreach($Publisher in @('','fortis-r7-publisher-activation')){
+    foreach($Machine in @('','fortis-r7-machine-powershell')){
+        $script:Publisher=$Publisher;$script:Machine=$Machine;$script:AdmissionArgs=@()
+        $R=Read-EnrollmentAdmission $Source
+        if($R.deploymentAuthorized -ne $false -or -not $script:AdmissionArgs.Count){throw 'ADMISSION_HELPER_NOT_EXERCISED'}
+        'ADMISSION_MOUNT_ARGUMENTS '+(ConvertTo-Json @{publisher=[bool]$Publisher;machine=[bool]$Machine;arguments=$script:AdmissionArgs} -Compress -Depth 6)
+    }
+}

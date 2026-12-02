@@ -6053,7 +6053,7 @@ function Read-EnrollmentAdmission {
     }
     # Source admission already checked the exact protected mount digests.
     if($PublisherVolume){$Mounts['/run/r7-publisher-activation']=$PublisherVolume}
-    if($MachineVolume){$Mounts['/run/r7-machine-powershell']=$MachineVolume}
+    if($MachineVolume){$Mounts['/run/fortis-machine-powershell']=$MachineVolume}
     $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','768m',
         '--tmpfs','/tmp:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001,mode=0700')

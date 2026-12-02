@@ -3194,9 +3194,19 @@ correction reads that optional field explicitly, retains named-volume and
 exact/ancestor/descendant Source alias detection, and rejects malformed
 unnamed mounts or missing/non-boolean RW. The real batch-parser SelfTest
 covers the absent-property DTO, unrelated mounts, writable aliases,
-read-only aliases and the exact allowed writer. Corrected-source CI and a
-fresh authorized protected Windows readback remain required; the failed
-checkout and records are retained.
+read-only aliases and the exact allowed writer. That correction passed exact
+source CI; the second authorized Windows readback progressed to the scratch
+runtime replay and stopped at ADMISSION_REPLAY_RUNTIME_CHANGED. The replay
+helper used /run/r7-machine-powershell, whereas the incumbent loader reads
+only /run/fortis-machine-powershell. The source correction uses the existing
+fixed loader path, without changing volume identity, read-only/no-copy mode
+or the replay predicates. The mandatory ordinary adapter fixture now calls
+the actual admission controller with synthetic host observations, checks
+all mount arguments against loader paths and exercises the real optional
+loaders on synthetic roots for all four presence combinations (machine TLS
+transport stubbed). This is not an actual host replay or admission record.
+Fresh exact-head CI and a separately authorized protected Windows readback
+remain required; both failed checkouts and their records are retained.
 
 The first enrollment's immutable premerge review retains its complete Core
 authority witness, including coreHistoryDigest. The required postmerge
