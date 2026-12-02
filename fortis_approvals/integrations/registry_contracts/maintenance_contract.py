@@ -580,7 +580,7 @@ def staged_registry_profile(registry, *, handoff, staged_record):
 # exclusion and obtain the actual receipts on the inactive copy before
 # publishing any of these records. Do not use this plan for ordinary delivery.
 def expanding_pair(normal, authorization, checkpoint, items, artifacts):
-    from .transition_contract import ENROLLMENT_BASE, ENROLLMENT_REVISION
+    from .transition_contract import ENROLLMENT_BASE, ENROLLMENT_REVISION, enrollment_receipt_revision
     normal=validate_record(normal)
     auth=authorization
     sc.fields(auth,('schemaVersion','attemptId','sourceRecordDigest','targetGeneration',
@@ -603,6 +603,7 @@ def expanding_pair(normal, authorization, checkpoint, items, artifacts):
     receipt=auth['edgeReceipt']
     sc.fields(receipt,('schemaVersion','instanceId','operationId','sourceRevision','sourceCursor',
                        'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
+    enrollment_receipt_revision(receipt)
     sc.uuid_id(receipt['operationId']);sc.hex_id(receipt['sourceCursor'],40)
     for k in ('eventDigest','requestDigest'):sc.hex_id(receipt[k],64)
     sc.need(normal['phase']=='NORMAL' and auth['normalDigest']==sc.digest(normal)
@@ -613,7 +614,6 @@ def expanding_pair(normal, authorization, checkpoint, items, artifacts):
             and cp['snapshotRevision']>=cp['sourceRevision']
             and cp['instanceId']==receipt['instanceId']==normal['registryInstanceId']
             and cp['scopeDigest']==normal['scopeDigest']
-            and receipt['schemaVersion']==4 and receipt['sourceRevision']==ENROLLMENT_REVISION+1
             and receipt['sourceCursor']!=cp['sourceCursor']
             and receipt['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE'
             and receipt['deploymentAuthorized'] is False
@@ -621,7 +621,7 @@ def expanding_pair(normal, authorization, checkpoint, items, artifacts):
             'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
     sc.need(checkpoint['sourceRevision']==receipt['sourceRevision']
             and checkpoint['sourceCursor']==receipt['sourceCursor']
-            and checkpoint['snapshotRevision']==cp['snapshotRevision']+1
+            and checkpoint['snapshotRevision']==cp['snapshotRevision']+receipt['sourceRevision']-cp['sourceRevision']
             and checkpoint['profileDigest']==cp['profileDigest'],
             'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
     for item in items.values():

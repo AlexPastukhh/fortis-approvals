@@ -94,14 +94,20 @@ class ReviewedEnrollmentAddition:
         need(type(previous_context) is ContextEnrollment
              and type(previous_semantic) is SemanticEnrollment,
              'COMPOSITE_ENROLLMENT_PREDECESSOR_REQUIRED')
-        fields(review, ('schemaVersion','checkpoint','proposal','task','actionRevision',
-                       'predecessorAuthorityDigest','successorAuthorityDigest',
-                       'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'))
-        hex_id(expected_digest,64)
-        need(type(review['schemaVersion']) is int and review['schemaVersion']==1
-             and digest(review)==expected_digest
-             and review['task']=='registry-ordinary-release-ready-20261130',
-             'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        if review.get('schemaVersion')==2:
+            from ..integrations.registry_contracts.transition_contract import enrollment_review_fields
+            enrollment_review_fields(review)
+            hex_id(expected_digest,64)
+            need(digest(review)==expected_digest,'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        else:
+            fields(review, ('schemaVersion','checkpoint','proposal','task','actionRevision',
+                           'predecessorAuthorityDigest','successorAuthorityDigest',
+                           'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'))
+            hex_id(expected_digest,64)
+            need(type(review['schemaVersion']) is int and review['schemaVersion']==1
+                 and digest(review)==expected_digest
+                 and review['task']=='registry-ordinary-release-ready-20261130',
+                 'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
         for k in ('predecessorAuthorityDigest','successorAuthorityDigest',
                   'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'):
             hex_id(review[k],64)

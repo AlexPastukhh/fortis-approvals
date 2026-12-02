@@ -1275,9 +1275,76 @@ def enrollment_checkpoint(domain, view):
             'instanceId':domain.store.instance_id,'scopeDigest':sc.digest(domain.store.scope)}
 
 
+def _manual_delivery(config, domain, delivery, bundle, *, action_revision):
+    """Verify real first-parent merges, their individual CI/impact and exact final tree."""
+    sc.fields(delivery,('edges','bundleSha256'))
+    edges=delivery['edges']
+    sc.need(type(edges) is list and 1<=len(edges)<=sources.MAX_MANUAL_ENROLLMENT_EDGES
+            and type(bundle) is bytes and 0<len(bundle)<=MAX_BUNDLE
+            and hashlib.sha256(bundle).hexdigest()==delivery['bundleSha256'],
+            'SOURCE_MANUAL_DELIVERY_CHANGED')
+    cp=enrollment_checkpoint(domain,domain.snapshot())
+    sc.need(cp['sourceCursor']==sources._ENROLLMENT_BASE
+            and cp['sourceRevision']==sources._ENROLLMENT_REVISION,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    base=cp['sourceCursor'];last_time=0;last_number=298
+    writer=config['sourceWrite']
+    checked=[]
+    for index,edge in enumerate(edges):
+        sc.fields(edge,('proposal','observation','ci','body','task','ownerMergeBase64','mergedAt'))
+        p=lineage.proposal(edge['proposal']);o=lineage.observation(edge['observation'],p)
+        sc.need(p['baseSha']==base and p['expectedSourceRevision']==cp['sourceRevision']+index
+                and p['repository']==domain.store.scope['repository']
+                and p['catalogSha256']==cp['catalogSha256'] and p['profileDigest']==cp['profileDigest']
+                and p['number']>last_number and type(edge['mergedAt']) is int and edge['mergedAt']>=last_time
+                and edge['mergedAt']>0 and type(edge['task']) is str
+                and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}',edge['task']),
+                'SOURCE_MANUAL_DELIVERY_CHAIN_CHANGED')
+        if index==0:domain.source_preflight(p)
+        _postmerge_owner_observation(edge,edge)
+        workflows=_reviewed_workflows(edge['ci'],p,writer['validatorRevision'])
+        sc.need(all(c.get('appId')==15368 and c.get('appSlug')=='github-actions'
+                    for c in edge['ci']['checks']),'SOURCE_ENROLLMENT_EDGE_CI_CHANGED')
+        checked.append((p,o,edge,workflows))
+        base=o['mergeSha'];last_number=p['number'];last_time=edge['mergedAt']
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    impacted={sc.canonical(row['subject']):row['actions'] for row in checked[-1][0]['targets']}
+    sc.need(all('image-rebuild' in impacted.get(sc.canonical(subject),[])
+                for subject in paired_subjects(checked[-1][0]['repository']).values()),
+            'SOURCE_ENROLLMENT_EDGE_PAIRED_IMPACT_REQUIRED')
+    _check_owner_readonly_mount(VALIDATOR_MOUNT)
+    with tempfile.TemporaryDirectory(prefix='registry-manual-delivery-') as path:
+        work=Path(path);git=Git(work/'git',protocols='file');repo=work/'source.git'
+        git.run(['init','--bare','--template=',repo])
+        b=work/'main.bundle';b.write_bytes(bundle)
+        import_source_bundle(git,repo,b,expected=base,target='main')
+        for p,o,edge,workflows in checked:
+            impact=_verify_imported_git(git,repo,work,config=config,base_catalog=cp['catalogSha256'],
+                action_revision=action_revision,proposal=p,observation=o,body=edge['body'],workflows=workflows)
+            sc.need(edge['ci']['validatedImpactDigest']==sc.digest(impact),'SOURCE_ENROLLMENT_EDGE_IMPACT_CHANGED')
+    sc.need(enrollment_checkpoint(domain,domain.snapshot())==cp,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    return edges
+
+
+def _enrollment_owner_decision(review,evidence,proof):
+    sc.fields(proof,('schema','decision','reviewContentDigest','reviewedAt'))
+    version=review['schemaVersion']
+    sc.need(proof['schema']=='fortis-registry-enrollment-edge-v'+str(version)
+            and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
+            and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
+            and type(proof['reviewedAt']) is int and proof['reviewedAt']>0,
+            'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+    if version==1:
+        sc.need(type(evidence['mergedAt']) is int and proof['reviewedAt']<evidence['mergedAt'],
+                'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+    else:
+        sc.need(type(evidence['delivery']['edges'][-1]['mergedAt']) is int
+                and proof['reviewedAt']>=evidence['delivery']['edges'][-1]['mergedAt'],
+                'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+
+
 def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle,
                               action_revision, predecessor_authority, successor_authority,
-                              context_digest, semantic_digest, authority_witness_digest):
+                              context_digest, semantic_digest, authority_witness_digest, delivery=None):
     """Produce exact review content BEFORE merge, never an approval or a merge fact.
 
     The caller must independently read the live incumbent and owner/provider facts.
@@ -1293,6 +1360,21 @@ def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle
                 semantic_digest,authority_witness_digest):
         sc.hex_id(pin,64)
     sc.hex_id(action_revision,40)
+    if delivery is not None:
+        sc.need(config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
+                and writer['policyAuthorityDigest']==predecessor_authority
+                and predecessor_authority!=successor_authority,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+        edges=_manual_delivery(config,domain,delivery,head_bundle,action_revision=action_revision)
+        final=edges[-1]
+        sc.need(p==final['proposal'] and ci==final['ci'] and body==final['body'],'SOURCE_MANUAL_DELIVERY_CHANGED')
+        content={'schemaVersion':2,'checkpoint':checkpoint,'proposal':p,'task':final['task'],
+                 'actionRevision':action_revision,'deliveryDigest':sc.digest(delivery),
+                 'predecessorAuthorityDigest':predecessor_authority,'successorAuthorityDigest':successor_authority,
+                 'contextDigest':context_digest,'semanticDigest':semantic_digest,
+                 'authorityWitnessDigest':authority_witness_digest}
+        transition.enrollment_review_fields(content,proof=False)
+        return {'result':'ENROLLMENT_REVIEW_CONTENT_ONLY','reviewContent':content,
+                'reviewContentDigest':sc.digest(content),'deploymentAuthorized':False}
     sc.need(config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
             and checkpoint['sourceCursor']==p['baseSha']==sources._ENROLLMENT_BASE
             and checkpoint['sourceRevision']==p['expectedSourceRevision']==sources._ENROLLMENT_REVISION
@@ -1352,6 +1434,24 @@ def reviewed_enrollment_edge(root, config, domain, *, review_digest, evidence_di
     _check_owner_readonly_mount(root)
     review=_pinned_bootstrap_material(root,'enrollment-review.json',review_digest)
     evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',evidence_digest)
+    if review.get('schemaVersion')==2:
+        transition.enrollment_review_fields(review)
+        sc.fields(evidence,('schemaVersion','reviewDigest','delivery'))
+        sc.need(evidence['schemaVersion']==2 and evidence['reviewDigest']==review_digest
+                and sc.digest(evidence['delivery'])==review['deliveryDigest']
+                and review['checkpoint']==enrollment_checkpoint(domain,domain.snapshot())
+                and config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
+                and config['sourceWrite']['policyAuthorityDigest']==review['predecessorAuthorityDigest']
+                and review['predecessorAuthorityDigest']!=review['successorAuthorityDigest'],
+                'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+        proof=_pinned_bootstrap_material(root,'enrollment-owner-review.json',review['ownerReviewProofDigest'])
+        bundle=_owner_runtime_bytes(root/'enrollment-main.bundle',MAX_BUNDLE)
+        edges=_manual_delivery(config,domain,evidence['delivery'],bundle,action_revision=review['actionRevision'])
+        sc.need(review['proposal']==edges[-1]['proposal'] and review['task']==edges[-1]['task'],
+                'SOURCE_MANUAL_DELIVERY_CHANGED')
+        _enrollment_owner_decision(review,evidence,proof)
+        return sources.manual_enrollment_requests(domain.store,domain.snapshot(),edges,
+            review_digest=review_digest,evidence_digest=evidence_digest,review=review)
     sc.fields(review,('schemaVersion','checkpoint','proposal','task','actionRevision',
                       'predecessorAuthorityDigest','successorAuthorityDigest',
                       'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'))
@@ -1388,13 +1488,7 @@ def reviewed_enrollment_edge(root, config, domain, *, review_digest, evidence_di
     sc.need(hashlib.sha256(raw).hexdigest()==review['ownerReviewProofDigest'],
             'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
     proof=sc.loads_strict(raw)
-    sc.fields(proof,('schema','decision','reviewContentDigest','reviewedAt'))
-    sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
-            and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
-            and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
-            and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
-            and 0<proof['reviewedAt']<evidence['mergedAt'],
-            'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+    _enrollment_owner_decision(review,evidence,proof)
     _postmerge_owner_observation({'proposal':p,'observation':o,'task':review['task'],
                                   'mergedAt':evidence['mergedAt']},evidence)
     workflows=_reviewed_workflows(evidence['ci'],p,writer['validatorRevision'])
@@ -1452,6 +1546,9 @@ def account_enrollment_clone(journal, root, config, *, target, evidence_root,
         before=staged_domain(copy,root,pins)
         request=reviewed_enrollment_edge(evidence_root,config,before,review_digest=review_digest,
                                         evidence_digest=evidence_digest)
+        requests=request if type(request) is list else [request]
+        request=requests[-1]
+        expected_requests={r['operationId']:r for r in requests}
         baseline=before.snapshot()
         expected=enrollment_checkpoint(before,baseline)
         if not list(target.parent.iterdir()):
@@ -1468,16 +1565,20 @@ def account_enrollment_clone(journal, root, config, *, target, evidence_root,
                 view=domain._project(db)
                 existing=view['sourceOperations'].get(request['operationId'])
                 sc.need(view['operations']==baseline['operations']
-                        and {k:v for k,v in view['sourceOperations'].items() if k!=request['operationId']}
+                        and {k:v for k,v in view['sourceOperations'].items() if k not in expected_requests}
                             ==baseline['sourceOperations']
                         and not domain._maintenance_snapshot(view)['holds'],
                         'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                 if existing is None:
+                    sc.need(not (set(view['sourceOperations']) & set(expected_requests)),
+                            'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                     sc.need(enrollment_checkpoint(domain,view)==expected,'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
-                    result=sources._append(clone,db,request,view['operations'])
+                    result=(sources.append_manual_enrollment(clone,db,requests,view['operations'])[-1]
+                            if request['transition']['schemaVersion']==2 else sources._append(clone,db,request,view['operations']))
                     domain._project(db)
                 else:
-                    sc.need(existing[0]==request,'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
+                    sc.need(all(view['sourceOperations'].get(k,(None,))[0]==r for k,r in expected_requests.items()),
+                            'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                     result=existing[1]
         except _CommitUncertain:
             pass
@@ -1488,10 +1589,11 @@ def account_enrollment_clone(journal, root, config, *, target, evidence_root,
             actual=domain.snapshot()
             row=actual['sourceOperations'].get(request['operationId'])
             if row is not None and row[0]==request and (result is None or row[1]==result):
-                sc.need(actual['sourceRevision']==baseline['sourceRevision']+1
+                sc.need(actual['sourceRevision']==baseline['sourceRevision']+len(requests)
+                        and all(actual['sourceOperations'].get(k,(None,))[0]==r for k,r in expected_requests.items())
                         and actual['sourceCursor']==request['observation']['mergeSha']
                         and actual['operations']==baseline['operations']
-                        and {k:v for k,v in actual['sourceOperations'].items() if k!=request['operationId']}
+                        and {k:v for k,v in actual['sourceOperations'].items() if k not in expected_requests}
                             ==baseline['sourceOperations'],'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                 return row[1]
         except _CommitUncertain:
@@ -1512,25 +1614,41 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     review=_pinned_bootstrap_material(root,'enrollment-review.json',edge['reviewDigest'])
     evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',edge['evidenceDigest'])
+    version=review['schemaVersion']
+    sc.need(receipt['schemaVersion']==(5 if version==2 else 4),'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    if version==2:
+        transition.enrollment_review_fields(review)
+        sc.fields(evidence,('schemaVersion','reviewDigest','delivery'))
+        delivery=evidence['delivery']
+        sc.need(evidence['schemaVersion']==2 and sc.digest(delivery)==review['deliveryDigest'],
+                'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+        edges=delivery['edges']
+        matching=sorted((v[0] for v in view['sourceOperations'].values()
+                         if v[0]['evidenceDigest']==edge['evidenceDigest']),
+                         key=lambda r:r['proposal']['expectedSourceRevision'])
+        sc.need(len(matching)==len(edges)==row[0]['transition']['batchSize']
+                and all(r['proposal']==e['proposal'] and r['observation']==e['observation']
+                        and r['transition']['reviewDigest']==edge['reviewDigest']
+                        for r,e in zip(matching,edges)) and matching[-1]==row[0],
+                'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+        observation=edges[-1]['observation'];bundle_pin=delivery['bundleSha256']
+    else:
+        observation=evidence['observation'];bundle_pin=evidence['bundleSha256']
     sc.need(review['proposal']==row[0]['proposal']
             and review['contextDigest']==enrollment['contextDigest']
             and review['semanticDigest']==enrollment['semanticDigest']
             and review['predecessorAuthorityDigest']==edge['predecessorAuthorityDigest']
             and review['successorAuthorityDigest']==enrollment['authorityDigest']
             and evidence['reviewDigest']==edge['reviewDigest']
-            and evidence['observation']==row[0]['observation'],
+            and observation==row[0]['observation'],
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     proof=_pinned_bootstrap_material(root,'enrollment-owner-review.json',review['ownerReviewProofDigest'])
-    sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
-            and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
-            and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
-            and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
-            and 0<proof['reviewedAt']<evidence['mergedAt'],'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
-    sc.hex_id(evidence['bundleSha256'],64)
+    _enrollment_owner_decision(review,evidence,proof)
+    sc.hex_id(bundle_pin,64)
     return {'enrollment-review.json':edge['reviewDigest'],
             'enrollment-evidence.json':edge['evidenceDigest'],
             'enrollment-owner-review.json':review['ownerReviewProofDigest'],
-            'enrollment-main.bundle':evidence['bundleSha256']}
+            'enrollment-main.bundle':bundle_pin}
 
 
 def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
@@ -1591,6 +1709,9 @@ def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
                     'SOURCE_EXPANDING_PAIR_ORIGINAL_CHANGED')
             request=reviewed_enrollment_edge(evidence_root,config,before,
                 review_digest=authorization['reviewDigest'],evidence_digest=authorization['evidenceDigest'])
+            requests=request if type(request) is list else [request]
+            request=requests[-1]
+            expected_requests={r['operationId']:r for r in requests}
             # If already begun, never send the clone back through source append.
             if not verify_only:
                 prior=None
@@ -1608,7 +1729,8 @@ def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
                 view=domain.snapshot()
                 row=view['sourceOperations'].get(request['operationId'])
                 sc.need(row is not None and row[0]==request
-                        and {k:v for k,v in view['sourceOperations'].items() if k!=request['operationId']}
+                        and all(view['sourceOperations'].get(k,(None,))[0]==r for k,r in expected_requests.items())
+                        and {k:v for k,v in view['sourceOperations'].items() if k not in expected_requests}
                             ==baseline['sourceOperations'],'SOURCE_EXPANDING_PAIR_ACCOUNT_CHANGED')
                 auth={**authorization,'edgeReceipt':row[1]}
                 ids=[mc.paired_operation_id(auth['attemptId'],role) for role in ('registry','gateway')]

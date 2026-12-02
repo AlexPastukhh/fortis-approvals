@@ -106,4 +106,43 @@ foreach($status in @('created','running','exited')){
     $row.Config.Entrypoint=@();$row.HostConfig|Add-Member -NotePropertyName CapAdd -NotePropertyValue @('')
     Expect-Guard {Assert-CorrectiveRegistryContainer $row $nonce $SuccessorRegistryImage $profile writer $SourceSha -Status $status -LatestPin} 'RELEASE_CORRECTIVE_REGISTRY_CONTAINER_CHANGED'
 }
+# Actual controller input branch: a legacy head vs. the final real merge
+# of a manual delivery. Stop at the next external boundary, never execute Docker.
+$script:Shape=''
+$EnrollmentPreviewSha256='1'*64
+$IncumbentAdmissionRecord='fixture-admission.json'
+function Read-PublisherActivationVolume { $null }
+function Read-MachinePowerShellVolume { $null }
+function Image-Registry-Source-Digest {param($ImageId) '2'*64}
+function Get-FileHash {param($LiteralPath,$Algorithm) @{Hash=$EnrollmentPreviewSha256}}
+function Read-Private {
+    param($Path)
+    if($Path.EndsWith('fixture-admission.json')){throw 'FIXTURE_PREVIEW_INPUT_GUARDS_PASSED'}
+    return $script:PreviewSpec
+}
+$OldBase='a15358777a5a240ebe570baab43e26e31d6f3a46'
+$script:PreviewSpec=ConvertFrom-Json (ConvertTo-Json -Depth 8 @{
+    schema='fortis-first-enrollment-preview-v1'
+    proposal=@{baseSha=$OldBase;headSha=$SourceSha}
+    enrollment=@{sourceDigest=('2'*64)}
+})
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'FIXTURE_PREVIEW_INPUT_GUARDS_PASSED'
+$script:PreviewSpec=ConvertFrom-Json (ConvertTo-Json -Depth 8 @{
+    schema='fortis-first-enrollment-preview-v2'
+    proposal=@{baseSha=('3'*40);headSha=('4'*40)}
+    delivery=@{edges=@(
+        @{proposal=@{baseSha=$OldBase};observation=@{mergeSha=('3'*40)}},
+        @{proposal=@{baseSha=('3'*40)};observation=@{mergeSha=$SourceSha}}
+    )}
+    enrollment=@{sourceDigest=('2'*64)}
+})
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'FIXTURE_PREVIEW_INPUT_GUARDS_PASSED'
+$script:PreviewSpec.delivery.edges[1].observation.mergeSha='4'*40
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
+$script:PreviewSpec.delivery.edges[1].observation.mergeSha=$SourceSha
+$script:PreviewSpec.delivery.edges[0].proposal.baseSha='9'*40
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
+$script:PreviewSpec.delivery.edges=@()
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_MANUAL_DELIVERY_CHAIN_CHANGED'
+'FORTIS_MANUAL_DELIVERY_CONTROLLER_INPUT_FIXTURES_PASS'
 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'

@@ -6254,8 +6254,17 @@ function Read-ExpandingPremergeInput {
     $Path=[IO.Path]::GetFullPath($EnrollmentPreviewRecord)
     $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
     $Spec=Read-Private $Path
-    if($Hash -ine $EnrollmentPreviewSha256 -or $Spec.schema -cne 'fortis-first-enrollment-preview-v1' -or
-       $Spec.proposal.headSha -cne $SourceSha -or $Spec.proposal.baseSha -cne $Old.Config.Labels.'org.opencontainers.image.revision' -or
+    $Manual=$Spec.schema -ceq 'fortis-first-enrollment-preview-v2'
+    $ExpectedBase=$Spec.proposal.baseSha
+    $ExpectedSource=$Spec.proposal.headSha
+    if($Manual){
+        $Edges=@($Spec.delivery.edges)
+        if($Edges.Count -lt 1 -or $Edges.Count -gt 8){throw 'RELEASE_MANUAL_DELIVERY_CHAIN_CHANGED'}
+        $ExpectedBase=$Edges[0].proposal.baseSha
+        $ExpectedSource=$Edges[-1].observation.mergeSha
+    }
+    if($Hash -ine $EnrollmentPreviewSha256 -or $Spec.schema -cnotin @('fortis-first-enrollment-preview-v1','fortis-first-enrollment-preview-v2') -or
+       $ExpectedSource -cne $SourceSha -or $ExpectedBase -cne $Old.Config.Labels.'org.opencontainers.image.revision' -or
        $Spec.enrollment.sourceDigest -cne (Image-Registry-Source-Digest -ImageId $script:Image)){
         throw 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
     }

@@ -282,7 +282,8 @@ class ProtectedRegistrySuccessor:
         if history.delivery_sync is not None:
             sc.need(history.delivery_sync['binding']['mergeSha']==edge['sourceReceipt']['sourceCursor'],
                     'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
-        sc.need(edge['reviewDigest']==expansion.sha
+        sc.need(edge['sourceReceipt']['schemaVersion']==(5 if review['schemaVersion']==2 else 4)
+                and edge['reviewDigest']==expansion.sha
                 and review['contextDigest']==self.context.sha
                 and review['semanticDigest']==self.semantic.sha
                 and review['successorAuthorityDigest']==config['successorDigest']

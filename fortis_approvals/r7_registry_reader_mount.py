@@ -662,8 +662,9 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
     sync_mode=auth['schemaVersion']==2
     sc.need(sync_mode==(delivery_sync is not None),'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
     if sync_mode:
-        from .extensions.bootstrap_delivery_history import verify_enrollment_delivery
+        from .extensions.bootstrap_delivery_history import verify_enrollment_delivery,enrollment_sync_binding
         binding=delivery_sync['binding']
+        sc.need(enrollment_sync_binding(binding)==(review['schemaVersion']==2),'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
         sc.need(all(binding[k]==review['proposal'][k] for k in ('number','baseSha','headSha'))
                 and binding['mergeSha']==auth['edgeReceipt']['sourceCursor']
                 and sc.digest(delivery_sync['witness'])==auth['deliveryWitnessDigest'],

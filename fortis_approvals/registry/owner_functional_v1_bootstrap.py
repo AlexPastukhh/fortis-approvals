@@ -1088,9 +1088,12 @@ def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway
     from ..integrations.registry_contracts import semantic_contract as sc,maintenance_contract as mc
     from ..extensions.maintenance_interlock_reader import read_latest_interlock,InterlockReservations
     from ..workflow.common import MAX_BUNDLE
+    manual=spec.get('schema')=='fortis-first-enrollment-preview-v2'
     sc.fields(spec,('schema','proposal','ci','body','actionRevision','headBundleDigest',
-                    'incumbentAdmission','enrollment','peerKeyDigest','frameKeyDigest'))
-    sc.need(spec['schema']=='fortis-first-enrollment-preview-v1','SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
+                    'incumbentAdmission','enrollment','peerKeyDigest','frameKeyDigest')+
+              (('delivery',) if manual else ()))
+    sc.need(spec['schema'] in ('fortis-first-enrollment-preview-v1','fortis-first-enrollment-preview-v2'),
+            'SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
     sc.fields(gateway,('root','result','authorityWitness','companionDigest','enrollment',
                        'predecessorAuthorityDigest','successorAuthorityDigest','deploymentAuthorized'))
     config,root,pins=_successor_inputs(expected_profile_sha256)
@@ -1143,7 +1146,7 @@ def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway
                 predecessor_authority=gateway['predecessorAuthorityDigest'],
                 successor_authority=gateway['successorAuthorityDigest'],
                 context_digest=spec['enrollment']['contextDigest'],semantic_digest=spec['enrollment']['semanticDigest'],
-                authority_witness_digest=sc.digest(gateway['authorityWitness']))
+                authority_witness_digest=sc.digest(gateway['authorityWitness']),delivery=spec.get('delivery'))
         phase()
     return {**result,'profile':config,'profileDigest':expected_profile_sha256}
 
@@ -1184,9 +1187,14 @@ def inspect_expanding_registry(expected_profile_sha256, *, normal, review_digest
             cp=enrollment_checkpoint(domain,domain.snapshot())
             review=_pinned_bootstrap_material(evidence_root,'enrollment-review.json',review_digest)
             evidence=_pinned_bootstrap_material(evidence_root,'enrollment-evidence.json',evidence_digest)
+            manual=review['schemaVersion']==2
+            requests=request if manual else [request]
+            final=requests[-1]
             sync_binding={**{k:review['proposal'][k] for k in ('number','baseSha','headSha')},
-                          'mergeSha':request['observation']['mergeSha'],'mergedAt':evidence['mergedAt']}
-            sc.need(request['observation']['mergeSha']==source_sha,'SOURCE_EXPANDING_CHECK_SOURCE_CHANGED')
+                          'mergeSha':final['observation']['mergeSha'],
+                          'mergedAt':evidence['delivery']['edges'][-1]['mergedAt'] if manual else evidence['mergedAt']}
+            if manual:sync_binding['reviewedAfterSync']=True
+            sc.need(final['observation']['mergeSha']==source_sha,'SOURCE_EXPANDING_CHECK_SOURCE_CHANGED')
         phase()
     return {'profile':config,'profileDigest':expected_profile_sha256,
             'checkpoint':cp,'review':review,'syncBinding':sync_binding,'requestDigest':sc.digest(request),

@@ -3290,3 +3290,46 @@ bundle are required; reuse of inactive roots/keys is conditional on their
 exact identity, content, permissions, no holders/effects, current receipts
 and separate owner approval. No repeat provisioning by default, no retag as
 new source, no owner-review proof, no merge authorization.
+
+### Manual first delivery after an actual merge (source candidate)
+
+The manual GitHub UI route no longer requires an enrollment decision before
+merge. The retained #298 installation and every previous journal/receipt
+remain valid. The earlier #299 merge and a subsequent correction merge must
+be independently observed and accounted in order, not reverted, combined into
+one invented event or assigned a fabricated premerge review.
+
+The finite first-expansion path accepts the existing protected preview input
+with schema `fortis-first-enrollment-preview-v2` and an additional
+`delivery = {edges, bundleSha256}`. Each edge supplies the exact proposal,
+observation, CI DTO, original body, task, provider merge response and actual
+merge time. The final main bundle must verify every real merge parent pair,
+tree, catalog, workflow and pinned Release Impact. The first edge starts at
+the installed cursor; the final merge matches both candidate image revision
+labels. The final proposal is still the paired image-rebuild impact. The
+controller produces version-2 review content only, bound to the complete
+delivery digest, incumbent authority/checkpoint and exact new enrollment.
+Owner decision follows the actual merge/sync and precedes Check/Apply.
+The final protected evidence is version 2, with the same immutable delivery,
+review digest and original owner decision. No caller-supplied deliverySync.
+
+The offline inactive clone accounts consecutive real edges in one transaction.
+Intermediate source events are OWNER_ACCOUNTED_MANUAL_MERGE; the terminal
+event remains OWNER_REVIEWED_ENROLLMENT_EDGE. New receipts have schemaVersion
+5, distinct from retained version-4 receipts, which keep revision 12 exactly.
+Replay rejects partial, reordered or differently bound batches. The actual
+final source revision and paired snapshot revision advance by the batch
+length. The existing owner controller, source-only native sync receipt,
+Core/worker integrity, old grants, protected authority epoch, exclusion,
+Return and ordinary reseal remain required. For the new route the review's
+full Core witness is captured after the last actual sync, rather than
+manufacturing a premerge prefix. No Core mutation between review and Check.
+Bounded at eight edges and the existing private-material limits; no general
+bootstrap repair framework, no new RPC or automatic deployment.
+
+This supersedes the earlier requirement to approve the first enrollment
+before GitHub UI merge for the manual path only. The premerge version-1
+format is retained for historical compatibility. Later automated composite
+merge/registration and a wider ordinary manual accounting redesign are out
+of scope; current goal is the first functional delivery. Local tests are
+source evidence, not a Windows release or authorization to activate.
