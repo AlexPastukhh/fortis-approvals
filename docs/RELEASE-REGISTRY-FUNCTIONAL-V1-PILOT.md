@@ -3260,3 +3260,33 @@ snapshot. Snapshot drift or duplicate subjects clears stale selection and
 requires a fresh read. Single-row begin/report use the same local preview and
 admission flow as batch selection; mandatory paired holds remain controller
 only. Browser/actual scoped access acceptance remains open.
+
+### Docker inspect metadata at the owner controller boundary
+
+On the #299 premerge candidate, Docker omitted the empty Registry image
+Entrypoint field. The build helper initially stopped; after its separate
+recovery, the actual owner PreviewEnrollment also stopped because the
+controller inherited StrictMode from the launcher. The owning shared guard
+now admits only omitted, null or a genuinely empty array on valid Config
+objects, never filtered falsey entries or malformed scalars. All affected
+Preview, Check, ordinary preparation and recovery image guards and the
+corrective container guard use the same check; the latter and the common
+public projection also check optional CapAdd. Structural public inspection
+permits absent Health for a non-healthy/created container, without changing
+the Python live healthy or required healthcheck policy. No scope, policy,
+Dockerfile or workflow change. The existing mandatory PS5.1 source fixture
+exercises real JSON DTOs through the controller functions under inherited
+StrictMode; target host Preview and exact-head CI remain separate proofs.
+
+The prior owner admission, premerge images and inactive roots are historical
+evidence at the accepted observation, not proof for the next exact revision.
+Native publication appends Core requests/events; the original admission
+witness includes their full digest. Retain the original record and obtain a
+fresh protected admission observation after the exact publication if the
+full witness changed; verify unchanged authority/choices/companion/phase
+and exact authorized publication suffix, never edit the old witness or
+suppress the equality check. New image revisions and exact reviewed-head
+bundle are required; reuse of inactive roots/keys is conditional on their
+exact identity, content, permissions, no holders/effects, current receipts
+and separate owner approval. No repeat provisioning by default, no retag as
+new source, no owner-review proof, no merge authorization.

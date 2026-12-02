@@ -161,8 +161,35 @@ function Helper {
     }
     return ((Private-Process $Arguments (ConvertTo-Json -InputObject $Payload -Depth 25 -Compress)) | ConvertFrom-Json)
 }
+# Docker may omit these empty array fields. Only a real object and an
+# absent, null, or genuinely empty array value can satisfy the no-effect guard.
+# Never filter falsey entries or treat malformed scalars as empty.
+function Test-InspectEmptyArrayField {
+    param($Object,[ValidateSet('Entrypoint','CapAdd')][string]$Name)
+    if($Object -is [Collections.IDictionary]){
+        if(-not $Object.Contains($Name)){return $true}
+        $Value=$Object[$Name]
+    }elseif($Object -is [pscustomobject]){
+        $Field=$Object.PSObject.Properties[$Name]
+        if($null -eq $Field){return $true}
+        if($Field.MemberType -ne [Management.Automation.PSMemberTypes]::NoteProperty){return $false}
+        $Value=$Field.Value
+    }else{return $false}
+    return ($null -eq $Value -or ($Value -is [array] -and $Value.Count -eq 0))
+}
 function Public-Inspect {
     param($C)
+    if(-not (Test-InspectEmptyArrayField $C.Config Entrypoint)){throw 'PILOT_ENTRYPOINT_INVALID'}
+    if(-not (Test-InspectEmptyArrayField $C.HostConfig CapAdd)){throw 'PILOT_CAP_ADD_INVALID'}
+    # Structural admission of stopped/created containers need not have a
+    # Health observation. The Python consumer still requires healthy for live admission.
+    $HealthStatus=''
+    $HealthField=$C.State.PSObject.Properties['Health']
+    if($null -ne $HealthField -and $null -ne $HealthField.Value){
+        $Health=$HealthField.Value
+        if($Health -isnot [pscustomobject] -or $Health.Status -isnot [string]){throw 'PILOT_HEALTH_INSPECT_INVALID'}
+        $HealthStatus=$Health.Status
+    }
     # NetworkMode alone does not reveal a later docker network connect.
     # Send only endpoint name and immutable network ID into the trusted Guard.
     $Endpoints=[ordered]@{}
@@ -176,9 +203,9 @@ function Public-Inspect {
     }
     return [ordered]@{ Id=$C.Id; Name=$C.Name; Image=$C.Image; Mounts=$C.Mounts
         NetworkSettings=[ordered]@{Networks=$Endpoints}
-        State=[ordered]@{ Status=$C.State.Status; Health=[ordered]@{ Status=$C.State.Health.Status } }
+        State=[ordered]@{ Status=$C.State.Status; Health=[ordered]@{ Status=$HealthStatus } }
         Config=[ordered]@{ User=$C.Config.User; WorkingDir=$C.Config.WorkingDir; Healthcheck=$C.Config.Healthcheck
-            Cmd=$C.Config.Cmd; Entrypoint=$C.Config.Entrypoint
+            Cmd=$C.Config.Cmd; Entrypoint=@()
             Env=@($C.Config.Env | Where-Object { $_.StartsWith('FORTIS_') }) }
         HostConfig=($C.HostConfig | Select-Object ReadonlyRootfs,Privileged,AutoRemove,Init,
             CapDrop,CapAdd,SecurityOpt,NetworkMode,PidsLimit,Memory,MemorySwap,ShmSize,Tmpfs,RestartPolicy,PortBindings,

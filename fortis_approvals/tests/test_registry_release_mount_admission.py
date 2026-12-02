@@ -157,7 +157,7 @@ class RegistryExactMountAdmissionTests(unittest.TestCase):
         # Python-Code supplies the entire executable and args (not an
         # entrypoint override followed by a duplicate python argument).
         self.assertNotIn("'--entrypoint','python'",check)
-        self.assertIn('Config.Entrypoint',check)
+        self.assertIn('Test-InspectEmptyArrayField $RegistryInfo.Config Entrypoint',check)
         # Both actual Check invocations must mount the final empty root.
         gateway_args=check.split('$GatewayArgs=@(',1)[1].split('$GatewayInput=',1)[0]
         registry_args=check.split('$RegistryArgs=@(',1)[1].split('$Artifacts=',1)[0]

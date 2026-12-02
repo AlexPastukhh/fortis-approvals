@@ -1,6 +1,12 @@
 # Isolated PowerShell driver; no Docker or host command can leave this script.
 param([string]$FixturePath)
 $ErrorActionPreference='Stop'
+# Load the same owning metadata guard used by the controller, not a mock.
+$metadataAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../deploy/Run-GitHub-Pilot-E2E.ps1'),[ref]$null,[ref]$null)
+$metadataNode=$metadataAst.Find({param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Test-InspectEmptyArrayField'},$false)
+if(-not $metadataNode){throw 'METADATA_GUARD_MISSING'}
+. ([scriptblock]::Create($metadataNode.Extent.Text))
+
 $script:FixtureConfig=Get-Content -Raw -LiteralPath $FixturePath|ConvertFrom-Json
 $ReleaseBase=$script:FixtureConfig.root;$script:RecordPath=$script:FixtureConfig.attempt;$AttemptPointer=$script:FixtureConfig.pointer;$script:Image=$script:FixtureConfig.image
 $script:PreserveApprovedRequest=$false

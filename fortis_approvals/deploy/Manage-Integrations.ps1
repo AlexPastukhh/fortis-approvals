@@ -541,7 +541,7 @@ function Read-ObservatoryBoundary {
        $C.Config.User -cne '1000:1000' -or
        -not [bool]$C.HostConfig.ReadonlyRootfs -or
        -not ($C.HostConfig.CapDrop -contains 'ALL') -or
-       $C.HostConfig.CapAdd -or
+       (-not (Test-InspectEmptyArrayField $C.HostConfig CapAdd)) -or
        $Attached.Count -ne 1 -or $Attached[0] -cne $Name -or
        [string]$C.NetworkSettings.Networks.PSObject.Properties[$Name].Value.NetworkID -cne $Id -or
        ($Published -and @($Published.PSObject.Properties).Count -gt 0)){
@@ -1686,7 +1686,7 @@ function Invoke-BootstrapFrozenPair {
     $RegistryInfo=@(Docker-Json @('image','inspect',$Pair.registryImage))[0]
     if($RegistryInfo.Id -cne $Pair.registryImage -or $RegistryInfo.Config.User -cne '20002:20002' -or
        $RegistryInfo.Config.Labels.'org.opencontainers.image.revision' -cne $Intent.check.binding.sourceSha -or
-       @($RegistryInfo.Config.Entrypoint|Where-Object{$_}).Count){
+       (-not (Test-InspectEmptyArrayField $RegistryInfo.Config Entrypoint))){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_IMAGE_CHANGED'
     }
     $Seed=Read-BootstrapSeedSource $Source
@@ -5609,8 +5609,8 @@ function Read-BootstrapCompatibility {
     Assert-CorrectiveTargetHolders $script:RegistryBoundReleaseNonce @() -PreparedProfiles
     $RegistryInfo=@(Docker-Json @('image','inspect',$BootstrapRegistryImage))[0]
     $GatewayInfo=@(Docker-Json @('image','inspect',$script:Image))[0]
-    if($GatewayInfo.Id -cne $script:Image -or @($GatewayInfo.Config.Entrypoint | Where-Object {$_}).Count -or
-       @($RegistryInfo.Config.Entrypoint | Where-Object {$_}).Count){
+    if($GatewayInfo.Id -cne $script:Image -or (-not (Test-InspectEmptyArrayField $GatewayInfo.Config Entrypoint)) -or
+       (-not (Test-InspectEmptyArrayField $RegistryInfo.Config Entrypoint))){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_IMAGE_CHANGED'
     }
     if($RegistryInfo.Id -cne $BootstrapRegistryImage -or $RegistryInfo.Config.User -cne '20002:20002' -or
@@ -6238,7 +6238,7 @@ function Read-ExpandingPremergeInput {
        $NewG.Os -cne 'linux' -or $NewG.Architecture -cne 'amd64' -or
        $NewR.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
        $NewG.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
-       @($NewR.Config.Entrypoint|Where-Object{$_}).Count -or @($NewG.Config.Entrypoint|Where-Object{$_}).Count){
+       (-not (Test-InspectEmptyArrayField $NewR.Config Entrypoint)) -or (-not (Test-InspectEmptyArrayField $NewG.Config Entrypoint))){
         throw 'RELEASE_EXPANDING_PREMERGE_IMAGE_CHANGED'
     }
     # Retain already-admitted identities; never enable a new one.
@@ -6321,8 +6321,8 @@ function Read-ExpandingCompatibility {
        $NewR.Id -cne $SuccessorRegistryImage -or $NewR.Config.User -cne '20002:20002' -or
        $NewR.Os -cne 'linux' -or $NewR.Architecture -cne 'amd64' -or
        $NewR.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha -or
-       $NewG.Id -cne $script:Image -or @($NewR.Config.Entrypoint|Where-Object{$_}).Count -or
-       @($NewG.Config.Entrypoint|Where-Object{$_}).Count){
+       $NewG.Id -cne $script:Image -or (-not (Test-InspectEmptyArrayField $NewR.Config Entrypoint)) -or
+       (-not (Test-InspectEmptyArrayField $NewG.Config Entrypoint))){
         throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
     }
     $Path=[IO.Path]::GetFullPath($ExpandingEnrollmentRecord)
@@ -6772,7 +6772,7 @@ function Invoke-OrdinaryPreparation {
         $Info=@(Docker-Json @('image','inspect',$ImageId))[0]
         $Uid=if($ImageId -ceq $SuccessorRegistryImage){'20002:20002'}else{'10001:10001'}
         if($Info.Id -cne $ImageId -or $Info.Os -cne 'linux' -or $Info.Architecture -cne 'amd64' -or
-           $Info.Config.User -cne $Uid -or @($Info.Config.Entrypoint|Where-Object{$_}).Count -or
+           $Info.Config.User -cne $Uid -or (-not (Test-InspectEmptyArrayField $Info.Config Entrypoint)) -or
            $Info.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha){throw 'RELEASE_ORDINARY_PREPARE_IMAGE_CHANGED'}
     }
     $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Normal.digest -LatestPin
@@ -6931,10 +6931,10 @@ function Read-OrdinarySuccessorCompatibility {
     Assert-CorrectiveTargetHolders $script:RegistryBoundReleaseNonce @() -PreparedProfiles
     $Target=@(Docker-Json @('image','inspect',$SuccessorRegistryImage))[0]
     $GatewayInfo=@(Docker-Json @('image','inspect',$script:Image))[0]
-    if($GatewayInfo.Id -cne $script:Image -or @($GatewayInfo.Config.Entrypoint|Where-Object{$_}).Count -or
+    if($GatewayInfo.Id -cne $script:Image -or (-not (Test-InspectEmptyArrayField $GatewayInfo.Config Entrypoint)) -or
        $Target.Id -cne $SuccessorRegistryImage -or $Target.Config.User -cne '20002:20002' -or
        $Target.Os -cne 'linux' -or $Target.Architecture -cne 'amd64' -or
-       @($Target.Config.Entrypoint|Where-Object{$_}).Count -or
+       (-not (Test-InspectEmptyArrayField $Target.Config Entrypoint)) -or
        $Target.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha){
         throw 'RELEASE_SUCCESSOR_ORDINARY_IMAGE_CHANGED'
     }
@@ -7641,11 +7641,11 @@ function Assert-CorrectiveRegistryContainer {
        $C.Config.User -cne '20002:20002' -or $C.HostConfig.NetworkMode -cne 'none' -or
        $C.HostConfig.RestartPolicy.Name -cne $Restart -or $C.HostConfig.RestartPolicy.MaximumRetryCount -ne 0 -or
        $C.HostConfig.Init -ne $true -or $C.HostConfig.ReadonlyRootfs -ne $true -or
-       $C.HostConfig.Privileged -ne $false -or @($C.HostConfig.CapAdd|Where-Object{$_}).Count -ne 0 -or
+       $C.HostConfig.Privileged -ne $false -or (-not (Test-InspectEmptyArrayField $C.HostConfig CapAdd)) -or
        (@($C.HostConfig.CapDrop) -join ',') -cne 'ALL' -or
        (@($C.HostConfig.SecurityOpt) -join ',') -cne 'no-new-privileges:true' -or
        $C.HostConfig.PidsLimit -ne 64 -or $C.HostConfig.Memory -ne 536870912 -or
-       $C.Path -cne 'python' -or @($C.Config.Entrypoint|Where-Object{$_}).Count -ne 0 -or
+       $C.Path -cne 'python' -or (-not (Test-InspectEmptyArrayField $C.Config Entrypoint)) -or
        -not (Same-Json @($C.Config.Cmd) $Cmd) -or
        -not (Same-Json @($C.Args) @($Cmd[1..($Cmd.Count-1)])) -or @($C.Mounts).Count -ne $(if($LatestPin){7}else{6})){
         throw 'RELEASE_CORRECTIVE_REGISTRY_CONTAINER_CHANGED'
