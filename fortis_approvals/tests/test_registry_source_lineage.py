@@ -448,6 +448,10 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
         self._bootstrap_offline_pair_exact_check_and_lost_ack(
             exceptional=True,continuation=True,rebind=True,postmerge=5,enrollment_edge=True)
 
+    def test_two_manual_merges_on_completed_298_format_clone(self):
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(
+            exceptional=True,continuation=True,rebind=True,postmerge=5,enrollment_edge=True,manual_delivery=True)
+
     def _exercise_expanding_cancellation(self, first, baseline, original, normal, read_latest):
         import os, stat, subprocess, sys
         from types import SimpleNamespace
@@ -561,7 +565,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
         self.assertIn('ORIGINAL_298_STARTUP_CONTRACT_PASS',old_run.stdout)
         return cancelled
 
-    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False,enrollment_edge=False,linked_driver=None):
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False,enrollment_edge=False,linked_driver=None,manual_delivery=False):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -1243,8 +1247,34 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     'successorAuthorityDigest':'6'*64,'contextDigest':enrollment_digest(context_rows),
                     'semanticDigest':enrollment_digest(semantic_rows),
                     'authorityWitnessDigest':'9'*64}
-                proof={'schema':'fortis-registry-enrollment-edge-v1','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
-                       'reviewContentDigest':sc.digest(review_edge),'reviewedAt':2000}
+                if manual_delivery:
+                    # Two separate real-format provider observations, no invented
+                    # Core parents. Git/host boundary mocked in this linked DB test.
+                    first_p,first_o=copy.deepcopy(p),copy.deepcopy(o)
+                    first_ci=copy.deepcopy(ci)
+                    p['number']=300;p['baseSha']=first_o['mergeSha'];p['expectedSourceRevision']=12
+                    p['headSha']='a'*40;p['treeSha']='b'*40
+                    o.update(number=300,headSha=p['headSha'],treeSha=p['treeSha'],
+                             mergeSha='c'*40,mainSha='c'*40,parents=[p['baseSha'],p['headSha']])
+                    ci.update(number=300,baseSha=p['baseSha'],headSha=p['headSha'])
+                    for c in ci['checks']:c['headSha']=p['headSha']
+                    p['ciDigest']=o['ciDigest']=sc.digest(ci)
+                    review_edge.update(schemaVersion=2,task='manual-delivery-fixture')
+                    def observed(proposal,observation,checks,task,at):
+                        pr={'number':proposal['number'],'state':'closed','merged':True,'draft':False,
+                            'merge_commit_sha':observation['mergeSha'],
+                            'head':{'sha':proposal['headSha'],'ref':'task/'+task,'repo':{'full_name':proposal['repository']}},
+                            'base':{'sha':proposal['baseSha'],'ref':'main','repo':{'full_name':proposal['repository']}},
+                            'merged_by':{'login':proposal['repository'].split('/')[0]},
+                            'body':body,'merged_at':datetime.fromtimestamp(at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                        return dict(proposal=proposal,observation=observation,ci=checks,body=body,task=task,
+                                    ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=at)
+                    delivery={'edges':[observed(first_p,first_o,first_ci,'registry-ordinary-release-ready-20261130',2000),
+                                      observed(p,o,ci,review_edge['task'],2001)],
+                              'bundleSha256':hashlib.sha256(b'fixture bundle').hexdigest()}
+                    review_edge['deliveryDigest']=sc.digest(delivery)
+                proof={'schema':'fortis-registry-enrollment-edge-v2' if manual_delivery else 'fortis-registry-enrollment-edge-v1','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
+                       'reviewContentDigest':sc.digest(review_edge),'reviewedAt':2002 if manual_delivery else 2000}
                 evidence_root=self.root/'enrollment-input';evidence_root.mkdir(mode=0o700)
                 def put(name,value):
                     raw=value if isinstance(value,bytes) else sc.canonical(value).encode()
@@ -1260,6 +1290,9 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 ev={'schemaVersion':1,'reviewDigest':revpin,'observation':o,'ci':ci,'body':body,
                     'bundleSha256':put('enrollment-main.bundle',b'fixture bundle'),
                     'ownerMergeBase64':base64.b64encode(sc.canonical(pr).encode()).decode(),'mergedAt':2001}
+                if manual_delivery:
+                    ev={'schemaVersion':2,'reviewDigest':revpin,'delivery':delivery}
+                    stack.enter_context(patch.object(pt,'_manual_delivery',return_value=delivery['edges']))
                 evpin=put('enrollment-evidence.json',ev)
                 clone_dir=self.root/'enrollment-state';clone_dir.mkdir(mode=0o700)
                 clone_path=clone_dir/self.store.path.name
@@ -1286,11 +1319,12 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                         if store.path==clone_path:raise _CommitUncertain('fixture lost ACK')
                     with patch.object(ReleaseEventJournal,'_db',lost_ack):
                         receipt_edge=account_edge()
-                    self.assertEqual(receipt_edge['sourceRevision'],12)
+                    self.assertEqual(receipt_edge['sourceRevision'],13 if manual_delivery else 12)
+                    self.assertEqual(receipt_edge['schemaVersion'],5 if manual_delivery else 4)
                     self.assertFalse(receipt_edge['deploymentAuthorized'])
                     self.assertEqual(receipt_edge['kind'],src.ENROLLMENT_EDGE)
                     self.assertEqual(account_edge(),receipt_edge)
-                    self.assertEqual(verified.call_count,2)
+                    self.assertEqual(verified.call_count,0 if manual_delivery else 2)
                     from fortis_approvals.integrations.registry_contracts import transition_contract as tr
                     expansion_dir=self.root/'first-expanding-state';expansion_dir.mkdir(mode=0o700)
                     expansion_path=expansion_dir/clone_path.name
@@ -1373,8 +1407,14 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 self.domain=self.reopen()
                 now=self.domain.snapshot()
                 self.assertEqual(now['operations'],baseline['operations'])
-                self.assertEqual({k:v for k,v in now['sourceOperations'].items() if k!=receipt_edge['operationId']},
+                self.assertEqual({k:v for k,v in now['sourceOperations'].items() if k in baseline['sourceOperations']},
                                  baseline['sourceOperations'])
+                self.assertEqual(len(now['sourceOperations'])-len(baseline['sourceOperations']),2 if manual_delivery else 1)
+                if manual_delivery:
+                    extra=[v for k,v in now['sourceOperations'].items() if k not in baseline['sourceOperations']]
+                    self.assertEqual([v[0]['kind'] for v in extra],[src.MANUAL_MERGE,src.ENROLLMENT_EDGE])
+                    self.assertEqual([v[1]['sourceRevision'] for v in extra],[12,13])
+                    with self.assertRaises(Denied):self.domain.register_source(extra[0][0])
                 row=now['sourceOperations'][receipt_edge['operationId']][0]
                 self.assertIsNone(row['parentRequestId'])
                 with self.assertRaises(Denied):self.domain.register_source(row)

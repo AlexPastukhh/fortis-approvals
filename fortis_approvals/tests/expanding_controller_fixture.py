@@ -197,6 +197,18 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     sync=derive(gs/'private')
     test.assertNotEqual(sc.digest(sync['witness']),sc.digest(witness))
     test.assertEqual(sync['witness'],snapshot(core,lambda db:authority_witness(core,db)))
+    # Manual delivery reviews the already-completed sync, not a fabricated
+    # historical premerge review. Exercise the actual same Core/worker rows.
+    manual_binding={**binding,'reviewedAfterSync':True}
+    def derive_manual(private,reviewed=sync['witness'],expected=None):
+        with closing(sqlite3.connect((private/'approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+            db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+            return verify_enrollment_delivery(db,reviewed=reviewed,binding=manual_binding,expected=expected)
+    manual_sync=derive_manual(gs/'private')
+    test.assertEqual(manual_sync,{**sync,'binding':manual_binding})
+    test.assertEqual(derive_manual(gs/'private',expected=manual_sync),manual_sync)
+    with test.assertRaises(Denied):derive_manual(gs/'private',reviewed=witness)
+    print('LINKED_MANUAL_POST_SYNC_WITNESS_PASS',flush=True)
     for kind,table,sql in (
         ('prefix','approvals.sqlite',"UPDATE events SET at=at+1 WHERE seq=(SELECT MIN(seq) FROM events)"),
         ('policy','approvals.sqlite',"UPDATE owner_local_policy_v2_meta SET revision=revision+1"),
@@ -205,6 +217,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         drift=root/('drift-'+kind);shutil.copytree(gs/'private',drift)
         with sqlite3.connect(drift/table) as db:db.execute(sql)
         with test.assertRaises(Denied,msg=kind):derive(drift,sync)
+        with test.assertRaises(Denied,msg=kind):derive_manual(drift,expected=manual_sync)
     print('LINKED_NATIVE_SYNC_AND_DRIFT_DENIAL_PASS',flush=True)
     receipt=h.inspect_state(gs,github=True,native=True,**ident)
     en=dict(sourceDigest=new_source,semantic=sem,semanticDigest=pin(sem),context=ctx,contextDigest=pin(ctx),authorityDigest=sc.digest(successor))

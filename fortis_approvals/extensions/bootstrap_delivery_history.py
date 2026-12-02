@@ -381,6 +381,15 @@ def verify_postmerge_delivery_history(db,*,review,delivery):
     return bc.postmerge_delivery_projection(review,delivery)
 
 
+def enrollment_sync_binding(binding):
+    """Versioned distinction: review before merge vs. review after actual sync."""
+    manual='reviewedAfterSync' in binding
+    sc.fields(binding,('number','baseSha','headSha','mergeSha','mergedAt')+
+              (('reviewedAfterSync',) if manual else ()))
+    sc.need(not manual or binding['reviewedAfterSync'] is True,ERROR)
+    return manual
+
+
 def _enrollment_sync_row(db, binding, pin=None):
     """One exact native source-only sync, independently backed by its job.
 
@@ -390,7 +399,7 @@ def _enrollment_sync_row(db, binding, pin=None):
     import sqlite3
     from pathlib import Path
     from contextlib import closing
-    sc.fields(binding,('number','baseSha','headSha','mergeSha','mergedAt'))
+    enrollment_sync_binding(binding)
     sc.need(type(binding['number']) is int and binding['number']>0
             and type(binding['mergedAt']) is int and binding['mergedAt']>0,ERROR)
     for key in ('baseSha','headSha','mergeSha'):sc.hex_id(binding[key],40)
@@ -454,8 +463,14 @@ def verify_enrollment_delivery(db, *, reviewed, binding, expected=None, terminal
     _enrollment_sync_policy(row[1],reviewed['policy']['revision'])
     before=(row[0]-1,row[2][0]['seq']-1)
     after=(row[0],row[2][-1]['seq'])
-    sc.need(_prefix(db,witness,*before)==sc.digest(reviewed)
-            and _prefix(db,witness,*after)==sc.digest(witness),ERROR)
+    if enrollment_sync_binding(binding):
+        # Manual review observes the already completed final sync. No mutation
+        # is allowed between that observation and activation, and no historical
+        # receipt is fabricated or excluded from the reviewed prefix.
+        sc.need(witness==reviewed and _prefix(db,witness,*after)==sc.digest(reviewed),ERROR)
+    else:
+        sc.need(_prefix(db,witness,*before)==sc.digest(reviewed)
+                and _prefix(db,witness,*after)==sc.digest(witness),ERROR)
     _suffix(db,before,after,[row])
     if terminal:sc.need(_tip(db)==after,ERROR)
     result={'binding':binding,'sync':pin,'witness':witness}

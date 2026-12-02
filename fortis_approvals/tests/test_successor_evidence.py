@@ -171,7 +171,10 @@ class ImpactTests(unittest.TestCase):
     def test_enrollment_edge_verifier_rederives_git_evidence(self):
         self._enrollment_edge_fixture()
 
-    def _enrollment_edge_fixture(self, *, preview_only=False, preview_adapter=False):
+    def test_manual_delivery_rederives_two_actual_git_merges(self):
+        self._enrollment_edge_fixture(manual=True)
+
+    def _enrollment_edge_fixture(self, *, preview_only=False, preview_adapter=False, manual=False):
         # Real local bundle, catalog, validator and merge tree; provider and
         # owner observations are explicitly synthetic test fixtures.
         import base64
@@ -239,6 +242,73 @@ class ImpactTests(unittest.TestCase):
         r=dict(schemaVersion=1,checkpoint=checkpoint,proposal=p,task='registry-ordinary-release-ready-20261130',
             actionRevision='8b82564728c55807c57d1c9e1f0f974ea14fd6d6',predecessorAuthorityDigest='1'*64,
             successorAuthorityDigest='2'*64,contextDigest='3'*64,semanticDigest='4'*64,authorityWitnessDigest='5'*64)
+        if manual:
+            def edge(proposal,observation,checks,body,task,at):
+                from datetime import datetime,timezone
+                pr={'number':proposal['number'],'state':'closed','merged':True,'draft':False,
+                    'merge_commit_sha':observation['mergeSha'],
+                    'head':{'sha':proposal['headSha'],'ref':'task/'+task,'repo':{'full_name':repo}},
+                    'base':{'sha':proposal['baseSha'],'ref':'main','repo':{'full_name':repo}},
+                    'merged_by':{'login':repo.split('/')[0]},'body':body,
+                    'merged_at':datetime.fromtimestamp(at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                return dict(proposal=proposal,observation=observation,ci=checks,body=body,task=task,
+                            ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=at)
+            first=edge(p,o,ci,observed['body'],r['task'],101)
+            old_base=self.base
+            self.git.run(['checkout','--detach',merge],cwd=self.source)
+            self.base=merge
+            (self.source/'src.py').write_text('raise RuntimeError("second source must not execute")\n')
+            self.head=self.commit(self.source)
+            observed2={**self.observation(),'number':300}
+            impact2=self.verifier.verify(observed2)
+            merge2=self.git.text(['-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+                'commit-tree',observed2['treeSha'],'-p',merge,'-p',self.head,'-m','fixture second merge'],cwd=self.source)
+            self.git.run(['branch','-f','transfer',merge2],cwd=self.source)
+            finalbundle=self.root/'manual.bundle'
+            self.git.run(['bundle','create',finalbundle,'refs/heads/transfer'],cwd=self.source)
+            raw=finalbundle.read_bytes()
+            ci2=copy.deepcopy(ci);ci2.update(number=300,baseSha=merge,headSha=self.head,validatedImpactDigest=sc.digest(impact2))
+            for c in ci2['checks']:c['headSha']=self.head
+            p2={**p,**{k:observed2[k] for k in ('number','baseSha','headSha','treeSha','bodyDigest','impactDigest','pathsDigest')},
+                'expectedSourceRevision':12,'ciDigest':sc.digest(ci2)}
+            o2={k:p2[k] for k in ('repository','number','headSha','treeSha','catalogSha256','bodyDigest','impactDigest','pathsDigest','ciDigest')}
+            o2.update(mergeSha=merge2,mainSha=merge2,parents=[merge,self.head])
+            second=edge(p2,o2,ci2,observed2['body'],'manual-delivery-fixture',102)
+            delivery={'edges':[first,second],'bundleSha256':sha(raw)}
+            prior.update(sourceRevision=11,sourceCursor=old_base)
+            view['operations']={str(uuid.uuid4()):(None,{'eventDigest':'e'*64})}
+            params=dict(proposal=p2,ci=ci2,body=observed2['body'],head_bundle=raw,
+                action_revision=r['actionRevision'],predecessor_authority=r['predecessorAuthorityDigest'],
+                successor_authority=r['successorAuthorityDigest'],context_digest=r['contextDigest'],
+                semantic_digest=r['semanticDigest'],authority_witness_digest=r['authorityWitnessDigest'],delivery=delivery)
+            def put(name,value):
+                data=value if isinstance(value,bytes) else sc.canonical(value).encode()
+                path=root/name;path.write_bytes(data);path.chmod(0o600);return sha(data)
+            with patch.object(pt,'VALIDATOR_MOUNT',validator),patch.object(pt,'_check_owner_readonly_mount'),patch.object(sources,'_ENROLLMENT_BASE',old_base):
+                result=pt.preview_enrollment_review(config,domain,**params)
+                review=result['reviewContent'];self.assertEqual(review['schemaVersion'],2)
+                self.assertEqual(review['deliveryDigest'],sc.digest(delivery))
+                self.assertFalse(result['deploymentAuthorized'])
+                proof={'schema':'fortis-registry-enrollment-edge-v2','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
+                       'reviewContentDigest':sc.digest(review),'reviewedAt':103}
+                review['ownerReviewProofDigest']=put('enrollment-owner-review.json',proof)
+                rp=put('enrollment-review.json',review)
+                e={'schemaVersion':2,'reviewDigest':rp,'delivery':delivery}
+                ep=put('enrollment-evidence.json',e);put('enrollment-main.bundle',raw)
+                def verify():return pt.reviewed_enrollment_edge(root,config,domain,review_digest=rp,evidence_digest=ep)
+                out=verify()
+                self.assertEqual([x['kind'] for x in out],[sources.MANUAL_MERGE,sources.ENROLLMENT_EDGE])
+                self.assertEqual([x['observation']['mergeSha'] for x in out],[merge,merge2])
+                self.assertEqual(out,verify())
+                for bad in (dict(delivery,edges=[second]),dict(delivery,edges=[second,first]),dict(delivery,bundleSha256='0'*64)):
+                    with self.assertRaises(Denied):pt.preview_enrollment_review(config,domain,**{**params,'delivery':bad})
+                # Real Git mismatch even when a new provider-shaped DTO matches it.
+                bad=copy.deepcopy(delivery);bad['edges'][0]['observation']['mergeSha']='f'*40
+                bad['edges'][0]['observation']['mainSha']='f'*40
+                with self.assertRaises(Denied):pt.preview_enrollment_review(config,domain,**{**params,'delivery':bad})
+                proof['reviewedAt']=100
+                with self.assertRaises(Denied):pt._enrollment_owner_decision(review,e,proof)
+            return
         if preview_only:
             self.git.run(['branch','-f','transfer',self.head],cwd=self.source)
             head_bundle=self.root/'head.bundle'

@@ -25,9 +25,11 @@ OFFLINE_KINDS = (*REBIND_KINDS, BOOTSTRAP_POSTMERGE)
 # One finite owner-reviewed successor of the accepted #298 source.
 # Not a Core parent and not an RPC or reusable bootstrap recovery.
 ENROLLMENT_EDGE = 'OWNER_REVIEWED_ENROLLMENT_EDGE'
-OFFLINE_ONLY = (*OFFLINE_KINDS, ENROLLMENT_EDGE)
+MANUAL_MERGE = 'OWNER_ACCOUNTED_MANUAL_MERGE'
+OFFLINE_ONLY = (*OFFLINE_KINDS, ENROLLMENT_EDGE, MANUAL_MERGE)
 from ..integrations.registry_contracts.transition_contract import (
-    ENROLLMENT_BASE as _ENROLLMENT_BASE, ENROLLMENT_REVISION as _ENROLLMENT_REVISION)
+    ENROLLMENT_BASE as _ENROLLMENT_BASE, ENROLLMENT_REVISION as _ENROLLMENT_REVISION,
+    MAX_MANUAL_ENROLLMENT_EDGES)
 
 
 def continuation_kinds(version):
@@ -85,21 +87,39 @@ def request(value,store):
         sc.need(value['parentRequestId'] is None)
         lc.transition(value['transition'],p,value['observation'],store.expected_legacy,
                       store.scope,store.transition_digest)
-    elif value['kind'] == ENROLLMENT_EDGE:
+    elif value['kind'] in (ENROLLMENT_EDGE,MANUAL_MERGE):
         detail=value['transition']
-        sc.fields(detail,('schemaVersion','predecessorOperationId','predecessorEventDigest',
-                          'reviewDigest','predecessorAuthorityDigest','successorAuthorityDigest'))
+        sc.need(type(detail) is dict,'SOURCE_ENROLLMENT_EDGE_SCOPE')
+        version=detail.get('schemaVersion')
+        batch=version==2
+        terminal=value['kind']==ENROLLMENT_EDGE
+        fields=('schemaVersion','predecessorOperationId','predecessorEventDigest','reviewDigest')
+        if terminal:fields+=('predecessorAuthorityDigest','successorAuthorityDigest')
+        if batch:fields+=('batchSize','batchIndex')
+        sc.fields(detail,fields)
         sc.uuid_id(detail['predecessorOperationId'])
-        for k in ('predecessorEventDigest','reviewDigest','predecessorAuthorityDigest','successorAuthorityDigest'):
-            sc.hex_id(detail[k],64)
-        sc.need(type(detail['schemaVersion']) is int and detail['schemaVersion']==1
-                and value['parentRequestId'] is None
-                and p['expectedSourceRevision']==_ENROLLMENT_REVISION
-                and p['baseSha']==_ENROLLMENT_BASE and p['number']>298
-                and detail['predecessorAuthorityDigest']!=detail['successorAuthorityDigest']
-                and value['operationId']==enrollment_edge_id(detail['predecessorOperationId'],
-                                                              value['observation']['mergeSha']),
+        for k in fields:
+            if k.endswith('Digest'):sc.hex_id(detail[k],64)
+        sc.need(type(version) is int and (version==2 or (version==1 and terminal))
+                and value['parentRequestId'] is None and p['number']>298
+                and (not terminal or detail['predecessorAuthorityDigest']!=detail['successorAuthorityDigest']),
                 'SOURCE_ENROLLMENT_EDGE_SCOPE')
+        if batch:
+            count,index=detail['batchSize'],detail['batchIndex']
+            sc.need(type(count) is int and type(index) is int
+                    and 1<=count<=MAX_MANUAL_ENROLLMENT_EDGES and 0<=index<count
+                    and terminal==(index==count-1)
+                    and p['expectedSourceRevision']==_ENROLLMENT_REVISION+index
+                    and (index!=0 or p['baseSha']==_ENROLLMENT_BASE)
+                    and value['operationId']==manual_edge_id(detail['predecessorOperationId'],
+                        value['kind'],value['observation']['mergeSha']),
+                    'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+        else:
+            sc.need(p['expectedSourceRevision']==_ENROLLMENT_REVISION
+                    and p['baseSha']==_ENROLLMENT_BASE
+                    and value['operationId']==enrollment_edge_id(detail['predecessorOperationId'],
+                                                                value['observation']['mergeSha']),
+                    'SOURCE_ENROLLMENT_EDGE_SCOPE')
     elif value['kind'] == DELIVERY_REPAIR:
         detail = value['transition']
         sc.fields(detail, ('predecessorOperationId', 'predecessorEventDigest'))
@@ -246,6 +266,11 @@ def enrollment_edge_id(predecessor_id, merge_sha):
     return str(uuid.uuid5(uuid.UUID(predecessor_id),ENROLLMENT_EDGE+':'+merge_sha))
 
 
+def manual_edge_id(predecessor_id, kind, merge_sha):
+    sc.need(kind in (MANUAL_MERGE,ENROLLMENT_EDGE),'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+    return str(uuid.uuid5(uuid.UUID(predecessor_id),'manual-delivery-v2:'+kind+':'+merge_sha))
+
+
 def recovery_id(predecessor_id, kind, merge_sha):
     sc.need(kind in OFFLINE_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
     return str(uuid.uuid5(uuid.UUID(predecessor_id),kind+':'+merge_sha))
@@ -281,6 +306,7 @@ def _replay(store,db,seen,*,pending_recovery=False):
     numbers=set()
     merges={cursor}
     pending=None
+    manual_pending=None
     for rev,ident,anchor,anchor_digest,raw,prev,event,receipt in db.execute(
             'SELECT * FROM source_events ORDER BY revision'):
         try:
@@ -295,6 +321,14 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 anchor_digest==release_anchor(store,seen,anchor) and
                 p['expectedSourceRevision']==rev-1 and p['number'] not in numbers
                 and o['mergeSha'] not in merges,'SOURCE_EVENT_CHAIN')
+        if manual_pending is not None:
+            detail=req['transition']
+            sc.need(req['kind'] in (MANUAL_MERGE,ENROLLMENT_EDGE)
+                    and type(detail) is dict and detail.get('schemaVersion')==2
+                    and (detail['batchSize'],detail['batchIndex'],detail['reviewDigest'],
+                         req['evidenceDigest'],anchor)==manual_pending,
+                    'SOURCE_MANUAL_ENROLLMENT_PAIR_REQUIRED')
+            manual_pending=None
         if pending is not None:
             expected_kind,expected_schema,expected_pins=pending
             fields=(('prepareDigest','batchEvidenceDigest','terminalRevision') if expected_schema==5
@@ -310,14 +344,28 @@ def _replay(store,db,seen,*,pending_recovery=False):
         else:
             sc.need(p['baseSha']==cursor and p['catalogSha256']==catalog and
                     p['profileDigest']==profile, 'SOURCE_CURSOR_OR_EPOCH_CHANGED')
-            if req['kind']==ENROLLMENT_EDGE:
+            if req['kind'] in (ENROLLMENT_EDGE,MANUAL_MERGE):
                 prior=list(events.values())[-1]
                 detail=req['transition']
-                sc.need(prior[0]['proposal']['number']==298 and prior[1]['sourceRevision']==_ENROLLMENT_REVISION
-                        and prior[1]['sourceCursor']==_ENROLLMENT_BASE
-                        and detail['predecessorOperationId']==prior[1]['operationId']
+                index=detail.get('batchIndex',0)
+                if index==0:
+                    sc.need(prior[0]['proposal']['number']==298
+                            and prior[1]['sourceRevision']==_ENROLLMENT_REVISION
+                            and prior[1]['sourceCursor']==_ENROLLMENT_BASE,
+                            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+                else:
+                    old=prior[0]['transition']
+                    sc.need(prior[0]['kind']==MANUAL_MERGE and prior[2]==anchor
+                            and old['batchSize']==detail['batchSize'] and old['batchIndex']==index-1
+                            and old['reviewDigest']==detail['reviewDigest']
+                            and prior[0]['evidenceDigest']==req['evidenceDigest'],
+                            'SOURCE_MANUAL_ENROLLMENT_PAIR_REQUIRED')
+                sc.need(detail['predecessorOperationId']==prior[1]['operationId']
                         and detail['predecessorEventDigest']==prior[1]['eventDigest'],
                         'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+                if req['kind']==MANUAL_MERGE:
+                    manual_pending=(detail['batchSize'],index+1,detail['reviewDigest'],
+                                    req['evidenceDigest'],anchor)
             elif req['kind'] == DELIVERY_REPAIR:
                 _, predecessor, _ = delivery_repair_predecessor(events, rev-1)
                 sc.need(anchor == 0 and req['transition'] == {
@@ -379,17 +427,16 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 sc.need(req['kind'] in ('MERGE','EXTERNAL_MERGE'), 'SOURCE_CURSOR_OR_EPOCH_CHANGED')
             if rev==5 and list(events.values())[-1][0]['kind']==BOOTSTRAP_EXTERNAL_291:
                 sc.need(req['kind']==BOOTSTRAP_RECOVERY_SUCCESSOR,'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
-        calculated=sc.digest([previous,rev,anchor,anchor_digest,sc.digest(req)])
-        result={'schemaVersion':4,'instanceId':store.instance_id,'operationId':ident,
-                'sourceRevision':rev,'sourceCursor':o['mergeSha'],'eventDigest':calculated,
-                'requestDigest':sc.digest(req),'kind':req['kind'],'deploymentAuthorized':False,
-                'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}
+        result=source_receipt(store,req,previous=previous,revision=rev,
+                              anchor=anchor,anchor_digest=anchor_digest)
+        calculated=result['eventDigest']
         sc.need(event==calculated and receipt==sc.canonical(result),'SOURCE_EVENT_CHAIN')
         events[ident]=(req,result,anchor)
         numbers.add(p['number']);merges.add(o['mergeSha'])
         previous,cursor,catalog,profile,last_anchor=calculated,o['mergeSha'],p['catalogSha256'],p['profileDigest'],anchor
     sc.need(pending_recovery or pending is None,
             'SOURCE_BOOTSTRAP_RECOVERY_PAIR_REQUIRED')
+    sc.need(pending_recovery or manual_pending is None,'SOURCE_MANUAL_ENROLLMENT_PAIR_REQUIRED')
     return {'sourceRevision':len(events),'cursor':cursor,'eventDigest':previous,
             'catalogSha256':catalog,'profileDigest':profile,'events':events,
             'eventBytes':byte_count}
@@ -487,6 +534,58 @@ def append_bootstrap_postmerge(store,db,edges,seen,*,prepare_digest,evidence_dig
     return result
 
 
+def source_receipt(store, req, *, previous, revision, anchor, anchor_digest):
+    event=sc.digest([previous,revision,anchor,anchor_digest,sc.digest(req)])
+    manual=req['kind'] in (MANUAL_MERGE,ENROLLMENT_EDGE) and req['transition']['schemaVersion']==2
+    return {'schemaVersion':5 if manual else 4,'instanceId':store.instance_id,'operationId':req['operationId'],
+            'sourceRevision':revision,'sourceCursor':req['observation']['mergeSha'],'eventDigest':event,
+            'requestDigest':sc.digest(req),'kind':req['kind'],'deploymentAuthorized':False,
+            'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}
+
+
+def manual_enrollment_requests(store, view, edges, *, review_digest, evidence_digest, review):
+    """Derive the whole immutable batch using the same receipt formula as append."""
+    sc.need(type(edges) is list and 1<=len(edges)<=MAX_MANUAL_ENROLLMENT_EDGES
+            and view['sourceRevision']==_ENROLLMENT_REVISION and view['sourceCursor']==_ENROLLMENT_BASE,
+            'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+    prior=list(view['sourceOperations'].values())[-1][1]
+    seen=view['operations'];anchor=len(seen);ad=release_anchor(store,seen,anchor)
+    requests=[]
+    for index,edge in enumerate(edges):
+        p,o=edge['proposal'],edge['observation']
+        terminal=index==len(edges)-1
+        kind=ENROLLMENT_EDGE if terminal else MANUAL_MERGE
+        detail={'schemaVersion':2,'batchSize':len(edges),'batchIndex':index,
+                'predecessorOperationId':prior['operationId'],'predecessorEventDigest':prior['eventDigest'],
+                'reviewDigest':review_digest}
+        if terminal:
+            detail.update({k:review[k] for k in ('predecessorAuthorityDigest','successorAuthorityDigest')})
+        req=request({'operationId':manual_edge_id(prior['operationId'],kind,o['mergeSha']),
+            'kind':kind,'parentRequestId':None,'proposal':p,'observation':o,
+            'evidenceDigest':evidence_digest,'transition':detail},store)
+        prior=source_receipt(store,req,previous=prior['eventDigest'],
+                            revision=prior['sourceRevision']+1,anchor=anchor,anchor_digest=ad)
+        requests.append(req)
+    return requests
+
+
+def append_manual_enrollment(store,db,requests,seen):
+    """All edges or none; replay rejects a partial batch outside this transaction."""
+    sc.need(db.in_transaction and type(requests) is list
+            and 1<=len(requests)<=MAX_MANUAL_ENROLLMENT_EDGES
+            and all(r['kind']==MANUAL_MERGE for r in requests[:-1])
+            and requests[-1]['kind']==ENROLLMENT_EDGE
+            and all(r['transition'].get('schemaVersion')==2 and r['transition']['batchSize']==len(requests)
+                    and r['transition']['batchIndex']==i for i,r in enumerate(requests)),
+            'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+    out=[]
+    # _append permits intermediate replay only inside this protected transaction.
+    for i,req in enumerate(requests):
+        out.append(_append(store,db,req,seen,pending_recovery=True))
+    replay(store,db,seen)
+    return out
+
+
 def _append(store,db,req,seen,*,pending_recovery=False):
     view=_replay(store,db,seen,pending_recovery=pending_recovery)
     ident=req['operationId']
@@ -502,11 +601,9 @@ def _append(store,db,req,seen,*,pending_recovery=False):
     sc.need(view['sourceRevision']<MAX_SOURCE_EVENTS and ident not in seen,'SOURCE_EVENT_CAPACITY_OR_COLLISION')
     rev=view['sourceRevision']+1
     anchor=len(seen);ad=release_anchor(store,seen,anchor)
-    event=sc.digest([view['eventDigest'],rev,anchor,ad,sc.digest(req)])
-    result={'schemaVersion':4,'instanceId':store.instance_id,'operationId':ident,
-            'sourceRevision':rev,'sourceCursor':req['observation']['mergeSha'],'eventDigest':event,
-            'requestDigest':sc.digest(req),'kind':req['kind'],'deploymentAuthorized':False,
-            'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}
+    result=source_receipt(store,req,previous=view['eventDigest'],revision=rev,
+                          anchor=anchor,anchor_digest=ad)
+    event=result['eventDigest']
     raw,receipt=sc.canonical(req),sc.canonical(result)
     sc.need(view['eventBytes']+len(raw.encode())+len(receipt.encode())<=MAX_SOURCE_BYTES,
             'SOURCE_EVENT_CAPACITY')

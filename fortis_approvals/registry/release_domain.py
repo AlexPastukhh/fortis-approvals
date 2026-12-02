@@ -239,6 +239,7 @@ class ReleaseDomain:
                                       sources.BOOTSTRAP_DELIVERY_CORRECTION:'REVIEWED_BOOTSTRAP_DELIVERY_CORRECTION',
                                       sources.BOOTSTRAP_AUTHORITY_REBIND:'REVIEWED_BOOTSTRAP_AUTHORITY_REBIND',
                                       sources.BOOTSTRAP_POSTMERGE:'OWNER_ACCOUNTED_POSTMERGE_BOOTSTRAP',
+                                      sources.MANUAL_MERGE:'OWNER_ACCOUNTED_MANUAL_MERGE',
                                       sources.ENROLLMENT_EDGE:'OWNER_REVIEWED_ENROLLMENT_EDGE'}[req['kind']],
                         'sourceRevision':receipt['sourceRevision'],
                         'sourceEventDigest':receipt['eventDigest'],

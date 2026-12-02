@@ -206,7 +206,9 @@ class ReviewedHistoryEvidence:
                 proof=addition['deliverySync']
                 fields(proof,('binding','sync','witness'))
                 binding=proof['binding']
-                fields(binding,('number','baseSha','headSha','mergeSha','mergedAt'))
+                from .bootstrap_delivery_history import enrollment_sync_binding
+                need(enrollment_sync_binding(binding)==(review['schemaVersion']==2),
+                     'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
                 receipt_pin_contract(proof['sync'])
                 need(proof['witness']==witness
                      and {k:v for k,v in reviewed.items() if k!='coreHistoryDigest'}==

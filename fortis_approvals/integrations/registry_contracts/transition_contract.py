@@ -11,10 +11,48 @@ REPOSITORY = 'AlexPastukhh/fortis-approvals'
 BASE_SHA = 'bfd9dd40895c43aa0d73758fb9d27c627f5f8131'
 ENROLLMENT_BASE = 'a15358777a5a240ebe570baab43e26e31d6f3a46'
 ENROLLMENT_REVISION = 11
+# A single finite delivery may account several real manual merges before
+# first enrollment. This is a storage/evidence bound, not an authority grant.
+MAX_MANUAL_ENROLLMENT_EDGES = 8
 BASE_CATALOG = 'ed0ed1e667eabd14afb5b550194df68dee689892265d22910b4749d2521e0667'
 GAP_PREFIX = '91e1de5b02af9e2eaa0cf33b251f2e2db16edf13baab70e49b06a1ffc4dd9c36'
 MAX_BYTES = 16384
 _KIND = 'REGISTRY_286_SUCCESSOR_TRANSITION'
+
+
+def enrollment_receipt_revision(receipt):
+    version=receipt['schemaVersion'];rev=receipt['sourceRevision']
+    need(type(version) is int and type(rev) is int and
+         ((version==4 and rev==ENROLLMENT_REVISION+1) or
+          (version==5 and ENROLLMENT_REVISION<rev<=ENROLLMENT_REVISION+MAX_MANUAL_ENROLLMENT_EDGES)),
+         'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    return rev
+
+
+def enrollment_review_fields(value, *, proof=True):
+    """Validate the shared immutable review shape, not a proof of owner identity."""
+    import re
+    from .source_lineage_contract import proposal
+    keys=('schemaVersion','checkpoint','proposal','task','actionRevision',
+          'predecessorAuthorityDigest','successorAuthorityDigest','contextDigest',
+          'semanticDigest','authorityWitnessDigest')
+    version=value.get('schemaVersion')
+    need(type(version) is int and version in (1,2),'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+    fields(value,keys+(('deliveryDigest',) if version==2 else ())+
+           (('ownerReviewProofDigest',) if proof else ()))
+    if version==1:
+        need(value['task']=='registry-ordinary-release-ready-20261130',
+             'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+    else:
+        need(type(value['task']) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}',value['task']),
+             'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+        hex_id(value['deliveryDigest'],64)
+    proposal(value['proposal'])
+    for key in keys:
+        if key.endswith('Digest'):hex_id(value[key],64)
+    hex_id(value['actionRevision'],40)
+    if proof:hex_id(value['ownerReviewProofDigest'],64)
+    return value
 
 
 def _bounded(value):

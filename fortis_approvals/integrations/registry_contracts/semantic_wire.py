@@ -433,9 +433,11 @@ def registry_enrollment(value, *, authority, repository, target, internal_actor)
                        'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
     sc.uuid_id(receipt['instanceId']);sc.hex_id(receipt['sourceCursor'],40)
     for k in ('eventDigest','requestDigest'):sc.hex_id(receipt[k],64)
-    sc.need(receipt['schemaVersion']==4 and receipt['integrityModel']=='LOCAL_EVENT_CHAIN_ONLY'
+    from .transition_contract import enrollment_receipt_revision
+    enrollment_receipt_revision(receipt)
+    sc.need(receipt['integrityModel']=='LOCAL_EVENT_CHAIN_ONLY'
             and receipt.get('kind')=='OWNER_REVIEWED_ENROLLMENT_EDGE'
-            and receipt.get('sourceRevision')==12 and receipt.get('deploymentAuthorized') is False
+            and receipt.get('deploymentAuthorized') is False
             and edge['predecessorAuthorityDigest']!=authority,
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     sc.uuid_id(receipt['operationId'])
