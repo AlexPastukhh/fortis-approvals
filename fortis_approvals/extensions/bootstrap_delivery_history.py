@@ -1,7 +1,8 @@
 """Bounded #292 continuation: authenticate history extension, not an execution route.
 
-Only a caller-owned read-only SQLite snapshot is admitted. No DB opening,
-writes, credential access, generic history exceptions, or retry.
+Only a caller-owned read-only SQLite snapshot is admitted. The finite
+first-enrollment verifier also reads its sibling native worker receipt DB.
+No writes, credential access, generic history exceptions, or retry.
 """
 import re
 from ..core import Core
@@ -378,3 +379,97 @@ def verify_postmerge_delivery_history(db,*,review,delivery):
     sc.need(_tip(db)==boundary and _prefix(db,current,*boundary)==sc.digest(current)
             ==delivery['deliveryWitnessDigest'],ERROR)
     return bc.postmerge_delivery_projection(review,delivery)
+
+
+def _enrollment_sync_row(db, binding, pin=None):
+    """One exact native source-only sync, independently backed by its job.
+
+    No publication replay, historic bootstrap pins or new execution route.
+    The worker DB is the actual sibling of the protected Core snapshot.
+    """
+    import sqlite3
+    from pathlib import Path
+    from contextlib import closing
+    sc.fields(binding,('number','baseSha','headSha','mergeSha','mergedAt'))
+    sc.need(type(binding['number']) is int and binding['number']>0
+            and type(binding['mergedAt']) is int and binding['mergedAt']>0,ERROR)
+    for key in ('baseSha','headSha','mergeSha'):sc.hex_id(binding[key],40)
+    sc.need(db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0]==1,ERROR)
+    # At initial delivery the only admissible suffix is the final request.
+    # On sealed reentry the independently pinned original UUID is used.
+    found=(db.execute('SELECT * FROM requests ORDER BY rowid DESC LIMIT 1').fetchone()
+           if pin is None else db.execute('SELECT * FROM requests WHERE id=?',(pin['requestId'],)).fetchone())
+    sc.need(found is not None,ERROR)
+    row=Core._view(None,found)
+    sc.need(type(row['policyVersion']) is str,ERROR)
+    events=[{'seq':r['seq'],'at':r['at'],'state':r['state'],'detail':sc.loads_strict(r['detail'])}
+            for r in db.execute('SELECT seq,at,state,detail FROM events WHERE request_id=? ORDER BY seq LIMIT 7',(row['requestId'],))]
+    path=Path(db.execute('PRAGMA database_list').fetchone()[2])
+    worker=path.parent/'native-git/workflow.sqlite'
+    sc.need(path.is_absolute() and worker.is_file() and not worker.is_symlink()
+            and worker.resolve()==worker,ERROR)
+    with closing(sqlite3.connect(worker.as_uri()+'?mode=ro',uri=True)) as jobs:
+        jobs.row_factory=sqlite3.Row
+        jobs.execute('PRAGMA query_only=ON');jobs.execute('BEGIN')
+        job=jobs.execute('SELECT * FROM jobs WHERE id=?',(row['requestId'],)).fetchone()
+        sc.need(job is not None and job['state']=='DONE' and job['actor']==row['actor']
+                and job['error'] is None and job['diagnostic'] is None and bool(job['claim'])
+                and job['payload']==sc.canonical({**row['request'],'approvedPreview':row['preview']})
+                and job['result']==sc.canonical(row['result']),ERROR)
+        observed=receipt_pin({'schemaVersion':1,'request':row,'events':events,
+            'eventOffset':0,'eventsTruncated':False,'eventTotal':len(events),'incidentClosure':None,
+            'worker':{'state':job['state'],'actor':job['actor'],'error':job['error'],
+                      'hasClaim':bool(job['claim']),'result':sc.loads_strict(job['result'])},
+            'receipt':{'source':'native-worker-job','result':sc.loads_strict(job['result'])}})
+    sc.need(pin is None or observed==pin,ERROR)
+    sync=_row(db,observed,('workspace','update_main_from_pr'),row['policyVersion'])
+    _sync(sync,number=binding['number'],base=binding['baseSha'],head=binding['headSha'],
+          merge=binding['mergeSha'],merged_at=binding['mergedAt'])
+    return sync,observed
+
+
+def _enrollment_sync_policy(row, revision):
+    sc.need(re.fullmatch(r'r7-p1-sonar-accept-issue-write-v1:extensions-[0-9a-f]{64}'
+                         r':registry-functional-[0-9a-f]{64}\|owner-policy-v2:'+str(revision),
+                         row['policyVersion']) is not None,ERROR)
+
+
+def verify_enrollment_delivery(db, *, reviewed, binding, expected=None, terminal=True):
+    """Verify the #298 first-enrollment sync suffix, not the D291 route.
+
+    Both complete witnesses retain coreHistoryDigest. The original review
+    remains immutable; the delivery witness is derived from actual storage.
+    On sealed reentry use the already pinned policy bytes to prove the same
+    historical Core prefix, even after the reviewed authority epoch append.
+    """
+    current=stored_authority_witness(db)
+    if expected is not None:
+        sc.fields(expected,('binding','sync','witness'))
+        sc.need(expected['binding']==binding,ERROR)
+    witness=({**current,'choicesDigest':reviewed['choicesDigest']} if terminal
+             else expected['witness'])
+    sc.need({k:v for k,v in witness.items() if k!='coreHistoryDigest'}==
+            {k:v for k,v in reviewed.items() if k!='coreHistoryDigest'},ERROR)
+    row,pin=_enrollment_sync_row(db,binding,None if expected is None else expected['sync'])
+    _enrollment_sync_policy(row[1],reviewed['policy']['revision'])
+    before=(row[0]-1,row[2][0]['seq']-1)
+    after=(row[0],row[2][-1]['seq'])
+    sc.need(_prefix(db,witness,*before)==sc.digest(reviewed)
+            and _prefix(db,witness,*after)==sc.digest(witness),ERROR)
+    _suffix(db,before,after,[row])
+    if terminal:sc.need(_tip(db)==after,ERROR)
+    result={'binding':binding,'sync':pin,'witness':witness}
+    sc.need(expected is None or expected==result,ERROR)
+    return result
+
+
+def verify_retained_enrollment_sync(db, proof):
+    """After activation retain the exact sync receipt and existing policy replay.
+
+    Do not freeze unrelated historical requests forever: lawful resolution of
+    a preserved claim or new work changes the live Core history. The sealed
+    cutover witnesses remain unchanged and are required at staged reentry.
+    """
+    sc.fields(proof,('binding','sync','witness'))
+    row,_=_enrollment_sync_row(db,proof['binding'],proof['sync'])
+    _enrollment_sync_policy(row[1],proof['witness']['policy']['revision'])

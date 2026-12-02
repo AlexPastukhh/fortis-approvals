@@ -1,6 +1,7 @@
 """Owner-pinned evidence for the staged #286 transition and bounded initial-delivery repairs."""
 from contextlib import contextmanager, closing
 import hashlib
+import os
 import re
 import tempfile
 from pathlib import Path
@@ -1263,3 +1264,386 @@ def account_on_clone(domain, db, request):
     receipt = sources.append(domain.store,db,req,view['operations'])
     domain._project(db)
     return receipt
+
+
+def enrollment_checkpoint(domain, view):
+    """Exact source/release prefix, with no pending hold, for the finite edge."""
+    sc.need(not view['sourceTransitionPending'] and not domain._maintenance_snapshot(view)['holds'],
+            'SOURCE_ENROLLMENT_EDGE_BUSY')
+    return {**{k:view[k] for k in ('sourceCursor','sourceRevision','snapshotRevision',
+                                  'eventDigest','catalogSha256','profileDigest')},
+            'instanceId':domain.store.instance_id,'scopeDigest':sc.digest(domain.store.scope)}
+
+
+def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle,
+                              action_revision, predecessor_authority, successor_authority,
+                              context_digest, semantic_digest, authority_witness_digest):
+    """Produce exact review content BEFORE merge, never an approval or a merge fact.
+
+    The caller must independently read the live incumbent and owner/provider facts.
+    The head bundle contains the reviewed base in its ancestry; no synthetic
+    merge commit, source event, or provisional CI success is generated here.
+    """
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    from ..integrations.github.gateway.retained_impact import _records
+    p=lineage.proposal(proposal)
+    checkpoint=enrollment_checkpoint(domain,domain.snapshot())
+    writer=config['sourceWrite']
+    for pin in (predecessor_authority,successor_authority,context_digest,
+                semantic_digest,authority_witness_digest):
+        sc.hex_id(pin,64)
+    sc.hex_id(action_revision,40)
+    sc.need(config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
+            and checkpoint['sourceCursor']==p['baseSha']==sources._ENROLLMENT_BASE
+            and checkpoint['sourceRevision']==p['expectedSourceRevision']==sources._ENROLLMENT_REVISION
+            and writer['policyAuthorityDigest']==predecessor_authority
+            and predecessor_authority!=successor_authority,
+            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    domain.source_preflight(p)
+    impacted={sc.canonical(row['subject']):row['actions'] for row in p['targets']}
+    sc.need(all('image-rebuild' in impacted.get(sc.canonical(subject),[])
+                for subject in paired_subjects(p['repository']).values()),
+            'SOURCE_ENROLLMENT_EDGE_PAIRED_IMPACT_REQUIRED')
+    workflows=_reviewed_workflows(ci,p,writer['validatorRevision'])
+    sc.need(all(c.get('appId')==15368 and c.get('appSlug')=='github-actions' for c in ci['checks']),
+            'SOURCE_ENROLLMENT_EDGE_CI_CHANGED')
+    sc.need(type(head_bundle) is bytes and 0<len(head_bundle)<=MAX_BUNDLE,
+            'SOURCE_ENROLLMENT_EDGE_BUNDLE_CHANGED')
+    _check_owner_readonly_mount(VALIDATOR_MOUNT)
+    with tempfile.TemporaryDirectory(prefix='registry-enrollment-review-') as path:
+        work=Path(path);git=Git(work/'git',protocols='file');repo=work/'source.git'
+        git.run(['init','--bare','--template=',repo])
+        bundle=work/'head.bundle';bundle.write_bytes(head_bundle)
+        import_source_bundle(git,repo,bundle,expected=p['headSha'],target='reviewed-head')
+        old=git.run(['--no-replace-objects','cat-file','blob',p['baseSha']+':release/targets.yaml'],cwd=repo)[1]
+        raw=git.run(['--no-replace-objects','cat-file','blob',p['headSha']+':release/targets.yaml'],cwd=repo)[1]
+        sc.need(hashlib.sha256(old).hexdigest()==checkpoint['catalogSha256'],
+                'SOURCE_TRANSITION_OLD_CATALOG_CHANGED')
+        _verify_action_pin(git,repo,p['headSha'],action_revision)
+        verifier=SuccessorImpact(validator_repository=VALIDATOR_MOUNT/'validator.git',
+            validator_revision=writer['validatorRevision'],source_repository=repo,state_root=work,
+            repository=p['repository'],binding=writer['impactBinding'],build_pins=writer['buildPins'],
+            profile_digest=p['profileDigest'])
+        verifier.verify_workflows(p['headSha'],workflows)
+        impact=verifier.verify({**p,'body':body,'catalog':raw.decode('utf-8'),
+            'catalogBlobSha':hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest(),
+            'paths':_records(git,repo,p['baseSha'],p['headSha'],p['baseSha'])})
+        sc.need(all(impact[k]==p[k] for k in ('profileDigest','classification','targets','dependencies'))
+                and ci['validatedImpactDigest']==sc.digest(impact),'SOURCE_ENROLLMENT_EDGE_IMPACT_CHANGED')
+    sc.need(enrollment_checkpoint(domain,domain.snapshot())==checkpoint,
+            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    content={'schemaVersion':1,'checkpoint':checkpoint,'proposal':p,
+             'task':'registry-ordinary-release-ready-20261130','actionRevision':action_revision,
+             'predecessorAuthorityDigest':predecessor_authority,'successorAuthorityDigest':successor_authority,
+             'contextDigest':context_digest,'semanticDigest':semantic_digest,
+             'authorityWitnessDigest':authority_witness_digest}
+    return {'result':'ENROLLMENT_REVIEW_CONTENT_ONLY','reviewContent':content,
+            'reviewContentDigest':sc.digest(content),'deploymentAuthorized':False}
+
+
+def reviewed_enrollment_edge(root, config, domain, *, review_digest, evidence_digest):
+    """Verify one external owner-reviewed edge, without inventing a Core parent.
+
+    Independent owner controller pins the original pre-merge review and
+    post-merge provider evidence on a dedicated RO mount. This is not a
+    publisher, a live source writer, or an authorization to deploy.
+    """
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    _check_owner_readonly_mount(root)
+    review=_pinned_bootstrap_material(root,'enrollment-review.json',review_digest)
+    evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',evidence_digest)
+    sc.fields(review,('schemaVersion','checkpoint','proposal','task','actionRevision',
+                      'predecessorAuthorityDigest','successorAuthorityDigest',
+                      'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'))
+    sc.fields(evidence,('schemaVersion','reviewDigest','observation','ci','body',
+                        'bundleSha256','ownerMergeBase64','mergedAt'))
+    sc.need(type(review['schemaVersion']) is int and review['schemaVersion']==1
+            and type(evidence['schemaVersion']) is int and evidence['schemaVersion']==1
+            and evidence['reviewDigest']==review_digest
+            and review['task']=='registry-ordinary-release-ready-20261130',
+            'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+    for k in ('predecessorAuthorityDigest','successorAuthorityDigest','contextDigest',
+              'semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'):
+        sc.hex_id(review[k],64)
+    sc.hex_id(review['actionRevision'],40)
+    p=lineage.proposal(review['proposal'])
+    o=lineage.observation(evidence['observation'],p)
+    view=domain.snapshot()
+    checkpoint=enrollment_checkpoint(domain,view)
+    writer=config['sourceWrite']
+    sc.need(checkpoint==review['checkpoint'] and config['scope']==domain.store.scope
+            and config['instanceId']==domain.store.instance_id
+            and writer['policyAuthorityDigest']==review['predecessorAuthorityDigest']
+            and review['predecessorAuthorityDigest']!=review['successorAuthorityDigest']
+            and p['baseSha']==sources._ENROLLMENT_BASE and p['expectedSourceRevision']==sources._ENROLLMENT_REVISION,
+            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    domain.source_preflight(p)
+    impacted={sc.canonical(row['subject']):row['actions'] for row in p['targets']}
+    sc.need(all('image-rebuild' in impacted.get(sc.canonical(subject),[])
+                for subject in paired_subjects(p['repository']).values()),
+            'SOURCE_ENROLLMENT_EDGE_PAIRED_IMPACT_REQUIRED')
+    # Original protected owner decision binds the entire pre-merge candidate,
+    # including both enrollment digests and the unchanged domain checkpoint.
+    raw=_owner_runtime_bytes(root/'enrollment-owner-review.json',4096)
+    sc.need(hashlib.sha256(raw).hexdigest()==review['ownerReviewProofDigest'],
+            'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+    proof=sc.loads_strict(raw)
+    sc.fields(proof,('schema','decision','reviewContentDigest','reviewedAt'))
+    sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
+            and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
+            and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
+            and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
+            and 0<proof['reviewedAt']<evidence['mergedAt'],
+            'SOURCE_ENROLLMENT_EDGE_OWNER_REVIEW_CHANGED')
+    _postmerge_owner_observation({'proposal':p,'observation':o,'task':review['task'],
+                                  'mergedAt':evidence['mergedAt']},evidence)
+    workflows=_reviewed_workflows(evidence['ci'],p,writer['validatorRevision'])
+    sc.need(all(check.get('appId')==15368 and check.get('appSlug')=='github-actions'
+                for check in evidence['ci']['checks']),'SOURCE_ENROLLMENT_EDGE_CI_CHANGED')
+    bundle=_owner_runtime_bytes(root/'enrollment-main.bundle',MAX_BUNDLE)
+    sc.need(hashlib.sha256(bundle).hexdigest()==evidence['bundleSha256'],
+            'SOURCE_ENROLLMENT_EDGE_BUNDLE_CHANGED')
+    impact=_verify_git(config=config,base_catalog=checkpoint['catalogSha256'],
+                       action_revision=review['actionRevision'],proposal=p,observation=o,
+                       body=evidence['body'],bundle=bundle,workflows=workflows)
+    sc.need(evidence['ci']['validatedImpactDigest']==sc.digest(impact),
+            'SOURCE_ENROLLMENT_EDGE_IMPACT_CHANGED')
+    prior=list(view['sourceOperations'].values())[-1][1]
+    return sources.request({'operationId':sources.enrollment_edge_id(prior['operationId'],o['mergeSha']),
+        'kind':sources.ENROLLMENT_EDGE,'parentRequestId':None,'proposal':p,'observation':o,
+        'evidenceDigest':evidence_digest,'transition':{'schemaVersion':1,
+            'predecessorOperationId':prior['operationId'],'predecessorEventDigest':prior['eventDigest'],
+            'reviewDigest':review_digest,'predecessorAuthorityDigest':review['predecessorAuthorityDigest'],
+            'successorAuthorityDigest':review['successorAuthorityDigest']}},domain.store)
+
+
+def account_enrollment_clone(journal, root, config, *, target, evidence_root,
+                             review_digest, evidence_digest, expected_target):
+    """Only an independently fenced, inactive clone may receive this edge.
+
+    On restart verify the exact original prefix and receipt; never re-merge.
+    The original journal is always mounted RO. Root/holder and owner-review
+    provenance still belong to the existing protected owner controller.
+    """
+    import os
+    from ..r7_registry_reader_mount import _exact_mountinfo
+    from .release_event_journal import ReleaseEventJournal
+    from .state_journal import _CommitUncertain, _private
+    target=Path(target)
+    _check_owner_readonly_mount(root)
+    _check_owner_readonly_mount(journal.path.parent)
+    _private(target.parent,True)
+    sc.fields(expected_target,('device','inode'))
+    sc.need(all(type(expected_target[k]) is int and 0<=expected_target[k]<2**64 for k in ('device','inode')),
+            'SOURCE_ENROLLMENT_EDGE_TARGET_CHANGED')
+    def pin_target():
+        row=target.parent.stat(follow_symlinks=False)
+        old=journal.path.parent.stat(follow_symlinks=False)
+        sc.need(target.is_absolute() and target.parent.resolve()==target.parent
+                and target.name==journal.path.name
+                and (row.st_dev,row.st_ino)==(expected_target['device'],expected_target['inode'])
+                and (row.st_dev,row.st_ino)!=(old.st_dev,old.st_ino)
+                and _exact_mountinfo(Path('/proc/self/mountinfo').read_bytes(),target.parent,b'rw')
+                and not os.statvfs(target.parent).f_flag & os.ST_RDONLY,
+                'SOURCE_ENROLLMENT_EDGE_TARGET_CHANGED')
+    pin_target()
+    pins=config['semantic']
+    with _corrective_snapshot_copy(journal) as copy:
+        before=staged_domain(copy,root,pins)
+        request=reviewed_enrollment_edge(evidence_root,config,before,review_digest=review_digest,
+                                        evidence_digest=evidence_digest)
+        baseline=before.snapshot()
+        expected=enrollment_checkpoint(before,baseline)
+        if not list(target.parent.iterdir()):
+            _stage_registry_snapshot(journal,root,pins,target=target,
+                                     expected_checkpoint=expected,checkpoint=enrollment_checkpoint)
+        pin_target()
+        _private(target)
+        clone=ReleaseEventJournal(target,instance_id=journal.instance_id,scope=journal.scope,
+                                 expected_legacy=journal.expected_legacy,transition_digest=journal.transition_digest)
+        domain=staged_domain(clone,root,pins)
+        result=None
+        try:
+            with clone._db() as db:
+                view=domain._project(db)
+                existing=view['sourceOperations'].get(request['operationId'])
+                sc.need(view['operations']==baseline['operations']
+                        and {k:v for k,v in view['sourceOperations'].items() if k!=request['operationId']}
+                            ==baseline['sourceOperations']
+                        and not domain._maintenance_snapshot(view)['holds'],
+                        'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
+                if existing is None:
+                    sc.need(enrollment_checkpoint(domain,view)==expected,'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
+                    result=sources._append(clone,db,request,view['operations'])
+                    domain._project(db)
+                else:
+                    sc.need(existing[0]==request,'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
+                    result=existing[1]
+        except _CommitUncertain:
+            pass
+        pin_target()
+        # Only exact readback is success. A lost ACK can return UNKNOWN,
+        # and a later call checks the same immutable identity on this clone.
+        try:
+            actual=domain.snapshot()
+            row=actual['sourceOperations'].get(request['operationId'])
+            if row is not None and row[0]==request and (result is None or row[1]==result):
+                sc.need(actual['sourceRevision']==baseline['sourceRevision']+1
+                        and actual['sourceCursor']==request['observation']['mergeSha']
+                        and actual['operations']==baseline['operations']
+                        and {k:v for k,v in actual['sourceOperations'].items() if k!=request['operationId']}
+                            ==baseline['sourceOperations'],'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
+                return row[1]
+        except _CommitUncertain:
+            pass
+        return {'result':'UNKNOWN_OUTCOME','operationId':request['operationId']}
+
+
+def verify_registry_enrollment_edge(enrollment, view, *, root):
+    """Pin the exact first expanding source event, even after later merges."""
+    edge=enrollment['edge'];receipt=edge['sourceReceipt']
+    row=view['sourceOperations'].get(receipt['operationId'])
+    sc.need(row is not None and row[1]==receipt and row[0]['kind']==receipt['kind']
+            and row[0]['parentRequestId'] is None
+            and row[0]['evidenceDigest']==edge['evidenceDigest']
+            and row[0]['transition']['reviewDigest']==edge['reviewDigest']
+            and row[0]['transition']['predecessorAuthorityDigest']==edge['predecessorAuthorityDigest']
+            and row[0]['transition']['successorAuthorityDigest']==enrollment['authorityDigest'],
+            'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    review=_pinned_bootstrap_material(root,'enrollment-review.json',edge['reviewDigest'])
+    evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',edge['evidenceDigest'])
+    sc.need(review['proposal']==row[0]['proposal']
+            and review['contextDigest']==enrollment['contextDigest']
+            and review['semanticDigest']==enrollment['semanticDigest']
+            and review['predecessorAuthorityDigest']==edge['predecessorAuthorityDigest']
+            and review['successorAuthorityDigest']==enrollment['authorityDigest']
+            and evidence['reviewDigest']==edge['reviewDigest']
+            and evidence['observation']==row[0]['observation'],
+            'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    proof=_pinned_bootstrap_material(root,'enrollment-owner-review.json',review['ownerReviewProofDigest'])
+    sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
+            and proof['decision']=='APPROVE_EXACT_ENROLLMENT_EDGE'
+            and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
+            and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
+            and 0<proof['reviewedAt']<evidence['mergedAt'],'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    sc.hex_id(evidence['bundleSha256'],64)
+    return {'enrollment-review.json':edge['reviewDigest'],
+            'enrollment-evidence.json':edge['evidenceDigest'],
+            'enrollment-owner-review.json':review['ownerReviewProofDigest'],
+            'enrollment-main.bundle':evidence['bundleSha256']}
+
+
+def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
+                           authorization, normal, artifacts, expected_target,
+                           verify_only=False):
+    """Account and begin only on the fenced inactive clone; replay on retry.
+
+    The owner controller independently owns the fence and durable intent.
+    No publication or runtime admission here. Verify-only can read the
+    stopped clone after publication has advanced.
+    """
+    from .release_event_journal import ReleaseEventJournal
+    from .release_domain import key
+    from .state_journal import _private
+    from ..r7_registry_reader_mount import _exact_mountinfo
+    from ..integrations.registry_contracts import maintenance_contract as mc
+    from ..extensions.maintenance_interlock_reader import read_latest_interlock, InterlockReservations
+
+    sc.need(type(verify_only) is bool and 'edgeReceipt' not in authorization,
+            'SOURCE_EXPANDING_PAIR_INTENT_CHANGED')
+    target=Path(target)
+    _check_owner_readonly_mount(root)
+    _check_owner_readonly_mount(journal.path.parent)
+    _private(target.parent,True)
+    def pin_target():
+        row=target.parent.stat(follow_symlinks=False)
+        old=journal.path.parent.stat(follow_symlinks=False)
+        sc.need(target.is_absolute() and target.parent.resolve()==target.parent
+                and target.name==journal.path.name
+                and {'device':row.st_dev,'inode':row.st_ino}==expected_target
+                and (row.st_dev,row.st_ino)!=(old.st_dev,old.st_ino)
+                and _exact_mountinfo(Path('/proc/self/mountinfo').read_bytes(),target.parent,
+                                    b'ro' if verify_only else b'rw')
+                and bool(os.statvfs(target.parent).f_flag & os.ST_RDONLY)==verify_only,
+                'SOURCE_EXPANDING_PAIR_TARGET_CHANGED')
+    pins=config['semantic']
+    def phase():
+        if not verify_only:
+            rec,projection=read_latest_interlock(instance_id=journal.instance_id,
+                scope_digest=sc.digest(journal.scope),generation=pins['generation'])
+            sc.need(rec==normal and projection==mc.latest_projection(normal,committed=True,registry_digest=None),
+                    'SOURCE_EXPANDING_PAIR_PHASE_CHANGED')
+    def clone_domain():
+        return staged_domain(ReleaseEventJournal(target,instance_id=journal.instance_id,
+            scope=journal.scope,expected_legacy=journal.expected_legacy,
+            transition_digest=journal.transition_digest),root,pins)
+    with InterlockReservations().exclusive() as exclusive:
+        sc.need(exclusive,'SOURCE_EXPANDING_PAIR_BUSY')
+        phase();pin_target()
+        with _corrective_snapshot_copy(journal) as original:
+            before=staged_domain(original,root,pins)
+            baseline=before.snapshot()
+            cp=enrollment_checkpoint(before,baseline)
+            review=_pinned_bootstrap_material(evidence_root,'enrollment-review.json',authorization['reviewDigest'])
+            sc.need(cp==authorization['originalCheckpoint']==review['checkpoint']
+                    and all(authorization[k]==review[k] for k in (
+                        'predecessorAuthorityDigest','successorAuthorityDigest','authorityWitnessDigest')),
+                    'SOURCE_EXPANDING_PAIR_ORIGINAL_CHANGED')
+            request=reviewed_enrollment_edge(evidence_root,config,before,
+                review_digest=authorization['reviewDigest'],evidence_digest=authorization['evidenceDigest'])
+            # If already begun, never send the clone back through source append.
+            if not verify_only:
+                prior=None
+                if target.exists():
+                    prior=clone_domain().snapshot()
+                if prior is None or prior['operations']==baseline['operations']:
+                    result=account_enrollment_clone(journal,root,config,target=target,evidence_root=evidence_root,
+                        review_digest=authorization['reviewDigest'],evidence_digest=authorization['evidenceDigest'],
+                        expected_target=expected_target)
+                    sc.need(result.get('kind')=='OWNER_REVIEWED_ENROLLMENT_EDGE',
+                            'SOURCE_EXPANDING_PAIR_ACCOUNT_UNKNOWN')
+            pin_target()
+            clone=clone_domain()
+            def replay(domain, *, write):
+                view=domain.snapshot()
+                row=view['sourceOperations'].get(request['operationId'])
+                sc.need(row is not None and row[0]==request
+                        and {k:v for k,v in view['sourceOperations'].items() if k!=request['operationId']}
+                            ==baseline['sourceOperations'],'SOURCE_EXPANDING_PAIR_ACCOUNT_CHANGED')
+                auth={**authorization,'edgeReceipt':row[1]}
+                ids=[mc.paired_operation_id(auth['attemptId'],role) for role in ('registry','gateway')]
+                extra={k:v for k,v in view['operations'].items() if k not in baseline['operations']}
+                sc.need({k:v for k,v in view['operations'].items() if k not in ids}==baseline['operations']
+                        and (not extra or set(extra)==set(ids)),'SOURCE_EXPANDING_PAIR_CLONE_CHANGED')
+                if extra:
+                    pair=extra[ids[0]][0]['pair']
+                    sc.need(pair==mc.expanding_pair(normal,auth,pair['checkpoint'],pair['items'],artifacts),
+                            'SOURCE_EXPANDING_PAIR_INTENT_CHANGED')
+                else:
+                    sc.need(write,'SOURCE_EXPANDING_PAIR_BEGIN_ABSENT')
+                    items={}
+                    for role,subject in mc.paired_subjects(config['scope']['repository']).items():
+                        state=view['states'][key(subject)];desired=state['desired']
+                        sc.need(desired is not None and desired['evidenceVerified'] is True,
+                                'SOURCE_EXPANDING_PAIR_DESIRED_CHANGED')
+                        items[role]={'subject':subject,'source':desired['source'],
+                            'expected':{'targetRevision':state['targetRevision'],
+                                'desiredRecordId':desired['recordId'],'catalogSha256':view['catalogSha256']}}
+                    checkpoint={k:view[k] for k in ('sourceRevision','sourceCursor','snapshotRevision',
+                                                    'eventDigest','profileDigest')}
+                    pair=mc.expanding_pair(normal,auth,checkpoint,items,artifacts)
+                    domain._protected_verify=lambda req: (phase() is None and pin_target() is None
+                        and req['kind']=='PROTECTED_PAIRED_BEGIN' and req['actor']=='owner-release-controller'
+                        and req['pair']==pair)
+                    domain.protected_begin_pair(pair,actor='owner-release-controller',recorded_at=auth['recordedAt'])
+                actual=domain.protected_pair_begin_readback(pair,actor='owner-release-controller')
+                plan=mc.expanding_phase_plan(normal,auth,pair,actual['receipts'],actual['holdSnapshot'])
+                return {'normal':normal,'authorization':auth,'pair':pair,'begin':actual,'phasePlan':plan,
+                        'deploymentAuthorized':False}
+            if verify_only:
+                with _corrective_snapshot_copy(clone.store) as copy:
+                    result=replay(staged_domain(copy,root,pins),write=False)
+            else:
+                result=replay(clone,write=True)
+            phase();pin_target()
+            return result

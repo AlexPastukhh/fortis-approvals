@@ -17,7 +17,7 @@ from .local_candidate_read_service import (PrivateCandidateReadService,_absolute
 
 class SemanticFrameService:
     def __init__(self,service,*,frame_key,generation,authorize,provenance,internal_actor,
-                 source_authorize=None,external_source_authorize=None,source_reservation=None,source_delivery=None,controller_begin=None):
+                 source_authorize=None,external_source_authorize=None,source_reservation=None,source_delivery=None,controller_begin=None,write_guard=None,enrollment_digest=None):
         sc.need(type(service) is SemanticRegistry and type(frame_key) is bytes and len(frame_key)==32
                 and callable(authorize) and callable(provenance) and type(internal_actor) is str)
         sc.hex_id(generation,64)
@@ -33,6 +33,10 @@ class SemanticFrameService:
         self.source_delivery = source_delivery
         sc.need(controller_begin is None or callable(controller_begin))
         self.controller_begin=controller_begin
+        sc.need(write_guard is None or callable(write_guard))
+        self.write_guard=write_guard
+        if enrollment_digest is not None:sc.hex_id(enrollment_digest,64)
+        self.enrollment_digest=enrollment_digest
         self.store=service.domain.store
         self.pins={'instance':self.store.instance_id,'scope':self.store.expected_legacy['scopeDigest'],
                    'generation':generation}
@@ -44,14 +48,17 @@ class SemanticFrameService:
         if act=='READ':
             result=self.service.read(actor,b['operation'],b['params'])
             sc.need(self.authorize(actor,act,b) is True,'SEMANTIC_WIRE_SCOPE_DENIED')
-        elif act=='WRITE':
+        elif act in ('WRITE','BEGIN_GROUP'):
             sc.need(self.provenance(actor)==b['assertionSource'],'SEMANTIC_WIRE_PROVENANCE')
-            result=self.service.owner_write(actor,b['operation'],b['params'],
-                operation_id=b['operationId'],assertion_source=b['assertionSource'],parent_id=b['parentRequestId'])
-        elif act=='BEGIN_GROUP':
-            sc.need(self.provenance(actor)==b['assertionSource'],'SEMANTIC_WIRE_PROVENANCE')
-            result=self.service.begin_group(actor,b['params'],operation_ids=b['operationIds'],
-                parent_id=b['parentRequestId'],assertion_source=b['assertionSource'])
+            def write(effect_guard=None):
+                sc.need(self.authorize(actor,act,b) is True,'SEMANTIC_WIRE_SCOPE_DENIED')
+                if act=='WRITE':
+                    return self.service.owner_write(actor,b['operation'],b['params'],
+                        operation_id=b['operationId'],assertion_source=b['assertionSource'],parent_id=b['parentRequestId'],
+                        effect_guard=effect_guard,**({'group':b['group']} if 'group' in b else {}))
+                return self.service.begin_group(actor,b['params'],operation_ids=b['operationIds'],
+                    parent_id=b['parentRequestId'],assertion_source=b['assertionSource'],effect_guard=effect_guard)
+            result=self.write_guard(actor,act,b,write) if self.write_guard is not None else write()
         elif act=='CONTROLLER_PAIRED_BEGIN':
             sc.need(actor==self.internal_actor and self.controller_begin is not None,
                     'MAINTENANCE_CONTROLLER_BEGIN_DENIED')
@@ -114,6 +121,8 @@ class SemanticFrameService:
                 domain = self.service.domain
                 view = domain.snapshot()
                 result = {k: view[k] for k in ('profileDigest', 'sourceRevision')}
+                if self.enrollment_digest is not None:
+                    result['enrollmentDigest']=self.enrollment_digest
                 if b.get('sourceCheckpoint'):
                     result['sourceCheckpoint'] = {
                         **{k: view[k] for k in ('sourceCursor', 'snapshotRevision', 'eventDigest')},
@@ -209,9 +218,10 @@ def owner_semantic_reader(config,root,*,corrective_preview_sha=None):
         sc.need(config['schemaVersion']==3, 'REGISTRY_CORRECTIVE_PREVIEW_PIN_REQUIRED')
         sc.hex_id(corrective_preview_sha,40)
     pins=config['semantic']
+    expanded='enrollment' in pins
     sc.fields(pins,('legacyWitness','transitionDigest','legacyProfileDigest',
                     'successorProfileDigest','generation','internalActor',
-                    'peerKeyDigest','frameKeyDigest','readGrants'))
+                    'peerKeyDigest','frameKeyDigest','readGrants')+ (('enrollment',) if expanded else ()))
     for field in ('peerKeyDigest','frameKeyDigest'):
         sc.hex_id(pins[field],64)
     internal=pins['internalActor']
@@ -256,28 +266,94 @@ def owner_semantic_reader(config,root,*,corrective_preview_sha=None):
             'SEMANTIC_STARTUP_STATE_NOT_ACCEPTED')
     if source_writer is not None:
         source_writer.verify_startup(domain,current)
+    semantic=context=gate=None
+    if expanded:
+        from ..integrations.registry_contracts.semantic_wire import registry_enrollment
+        from .protected_transition import verify_registry_enrollment_edge
+        from ..extensions.maintenance_interlock_reader import MaintenanceGate
+        from ..extensions.maintenance_interlock_reader import read_latest_interlock
+        sc.need(source_writer is not None and source_writer._dynamic and not preview,
+                'SEMANTIC_ENROLLMENT_STARTUP_DENIED')
+        enrollment=pins['enrollment']
+        semantic,context=registry_enrollment(enrollment,authority=config['sourceWrite']['policyAuthorityDigest'],
+            repository=repo,target=config['sourceWrite']['target'],internal_actor=internal)
+        verify_registry_enrollment_edge(enrollment,current,root=root)
+        sc.need(all('targetId' not in row['subject'] or key(row['subject']) in current['states']
+                    for row in semantic.metadata()['grants'] if row['service']=='registry')
+                and all('subject' not in row or key(row['subject']) in current['states']
+                        for row in context.metadata()['grants']),
+                'SEMANTIC_ENROLLMENT_DOMAIN_SCOPE_CHANGED')
+        def latest():return read_latest_interlock(**source_writer._pins)
+        def phase():
+            record,projection=latest()
+            return record,projection['interlockDigest']
+        gate=MaintenanceGate(**source_writer._pins,read_interlock=phase,
+            read_holds=domain.maintenance_snapshot,shared_reservations=source_writer.reservations,read_latest=latest)
+
     peer_key=private_planner_key(root/'semantic-peer.key',pins['peerKeyDigest'])
     frame_key=private_planner_key(root/'semantic-frame.key',pins['frameKeyDigest'])
 
     def can_read(actor,operation,subject):
+        if semantic is not None:
+            return semantic.allows(actor,'registry',operation,config['sourceWrite']['target'],subject)
         allowed=grants.get((actor,operation))
         return bool(allowed and subject['repository']==repo
                     and ('targetId' not in subject or key(subject) in allowed))
+
+    def contextual(actor,operation,step):
+        subject=step['params']['subject'];target=config['sourceWrite']['target']
+        if not (can_read(actor,operation,{'repository':repo}) and can_read(actor,operation,subject)):
+            return False
+        row=context.match(actor,target,step)
+        return row['parent']==[actor,'registry',operation,target]
 
     def admit(actor,action,body):
         if preview:
             return actor==internal and action in ('PROFILE','HOLD_SNAPSHOT')
         if action=='READ':
-            return (actor,body['operation']) in grants
+            return (any(row['actor']==actor and row['service']=='registry' and row['operation']==body['operation']
+                        for row in semantic.metadata()['grants']) if semantic is not None else
+                    (actor,body['operation']) in grants)
+        if action in ('WRITE','BEGIN_GROUP'):
+            return semantic is not None and actor!=internal
         if action in ('PROFILE','HOLD_SNAPSHOT'):
             return actor==internal
         if action=='CONTROLLER_PAIRED_BEGIN':
             return actor==internal and source_writer is not None and source_writer._dynamic
         return source_writer is not None and action in ('SOURCE_PREFLIGHT','SOURCE_REGISTER','SOURCE_LOOKUP')
 
-    service=SemanticRegistry(domain,authorize=can_read,clock=lambda:0)
+    import time
+    from threading import RLock
+    from ..extensions.maintenance_interlock_reader import Coordinate
+    write_lock=RLock()
+    def guarded_write(actor,action,body,write):
+        op=body['operation'] if action=='WRITE' else 'begin_release_group'
+        # Same independent interlock reservation as source registration.
+        # The sole receiver writer is serialized across the check and commit.
+        parent=('report_release_results' if 'group' in body else op)
+        # Both contextual parent and child maintenance coordinates matter.
+        from contextlib import ExitStack
+        with write_lock,ExitStack() as stack:
+            operations={op,parent}
+            if op=='begin_release_group':operations.add('begin_release')
+            tokens=[stack.enter_context(gate.reserve(Coordinate('registry',name)))
+                    for name in sorted(operations)]
+            for token in tokens:stack.enter_context(gate.effect(token))
+            def effect_guard():
+                for token in tokens:gate.check_effect(token)
+                return admit(actor,action,body)
+            return write(effect_guard)
+    def provenance(actor):
+        if semantic is None or not any(row['actor']==actor and row['service']=='registry'
+                                      for row in semantic.metadata()['grants']):
+            return None
+        return 'OWNER_DIRECT' if actor==config['sourceWrite']['ownerActor'] else 'OWNER_TRANSCRIBED'
+    service=SemanticRegistry(domain,authorize=can_read,clock=time.time,
+        authorize_context=contextual if expanded else None)
     frames=SemanticFrameService(service,frame_key=frame_key,generation=pins['generation'],
-        authorize=admit,provenance=lambda _:None,internal_actor=internal,
+        authorize=admit,provenance=provenance,internal_actor=internal,
+        write_guard=guarded_write if expanded else None,
+        enrollment_digest=sc.digest(pins['enrollment']) if expanded else None,
         source_authorize=source_writer.authorize if source_writer is not None and not preview else None,
         source_reservation=source_writer.reservations.reserve if source_writer is not None and not preview else None,
         source_delivery=source_writer.delivery_binding if source_writer is not None else None,

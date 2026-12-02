@@ -353,3 +353,161 @@ class OwnerSemanticStartupTests(fixture.LineageFixture,unittest.TestCase):
         with self.assertRaisesRegex(Denied,'REGISTRY_PLANNER_KEY_DENIED'):
             read_service_via_entrypoint(path)
         self.assertEqual(self.store.path.read_bytes(),before)
+
+    def test_expanded_owner_entrypoint_exact_scope_group_and_effect_guard(self):
+        """Actual receiver composition and journal; synthetic source history,
+        protected review, mount/UID and interlock observations only."""
+        from contextlib import ExitStack, nullcontext
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import time
+        from unittest.mock import patch
+        from fortis_approvals.extensions.composite_authority import ContextGrant
+        from fortis_approvals.extensions.composite_contract import definition, expand_group
+        from fortis_approvals.extensions import maintenance_interlock_reader as ir
+        from fortis_approvals.registry import protected_source_write as psw, source_event_journal as src
+        from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+        from fortis_approvals.tests.test_maintenance_gate import Controller
+
+        self.domain.register_source(self.transition())
+        targets=[{'subject':s,'actions':['image-rebuild']} for s in self.subjects]
+        for number in range(289,299):
+            previous=self.domain.register_source(self.merge(number=number,targets=targets))
+        source_digest='d'*64
+        owner='owner-actor';group_actor='group-actor'
+        repo=self.scope['repository'];target='fortis-approvals'
+        rows=[]
+        def grant(actor,operation,subjects):
+            rows.extend({'actor':actor,'service':'registry','operation':operation,
+                         'target':target,'subject':s} for s in subjects)
+        for op in ('get_component','get_operation'):
+            grant(owner,op,[{'repository':repo},*self.subjects])
+            grant(group_actor,op,[{'repository':repo},*self.subjects])
+        grant(owner,'report_release_result',[{'repository':repo},self.subjects[0]])
+        # Repo-only grant is not a subject grant, nor vice versa.
+        grant('repo-only','report_release_result',[{'repository':repo}])
+        grant('subject-only','report_release_result',[self.subjects[0]])
+        for op in ('begin_release_group','report_release_results'):
+            grant(group_actor,op,[{'repository':repo},*self.subjects])
+        contexts=[ContextGrant(group_actor,op,target,s['targetId'],repo,s['targetId'],s['environment'],
+                     definition('registry',op).definition_digest).record()
+                  for op in ('begin_release_group','report_release_results') for s in self.subjects]
+        def pin(grants):
+            return sc.digest({'schemaVersion':1,'sourceDigest':source_digest,
+                              'grants':sorted(grants,key=sc.canonical)})
+        edge=self.merge(number=299,targets=targets)
+        review={'proposal':edge['proposal'],'contextDigest':pin(contexts),'semanticDigest':pin(rows),
+                'predecessorAuthorityDigest':'b'*64,'successorAuthorityDigest':'c'*64}
+        proof={'schema':'fortis-registry-enrollment-edge-v1','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
+               'reviewContentDigest':sc.digest(review),'reviewedAt':100}
+        review['ownerReviewProofDigest']=sc.digest(proof)
+        review_pin=sc.digest(review)
+        evidence={'reviewDigest':review_pin,'observation':edge['observation'],
+                  'mergedAt':101,'bundleSha256':'e'*64}
+        edge.update(kind=src.ENROLLMENT_EDGE,parentRequestId=None,
+            operationId=src.enrollment_edge_id(previous['operationId'],edge['observation']['mergeSha']),
+            evidenceDigest=sc.digest(evidence),transition={'schemaVersion':1,
+                'predecessorOperationId':previous['operationId'],'predecessorEventDigest':previous['eventDigest'],
+                'reviewDigest':review_pin,'predecessorAuthorityDigest':'b'*64,'successorAuthorityDigest':'c'*64})
+        with patch.object(src,'_ENROLLMENT_BASE',previous['sourceCursor']):
+            with self.store._db() as db:
+                view=self.domain._project(db)
+                receipt=src._append(self.store,db,src.request(edge,self.store),view['operations'])
+            ctrl=Controller(self.instance,self.witness['scopeDigest'])
+            writer={'ownerActor':owner,'ownerName':'owner','target':target,'policyAuthorityDigest':'c'*64,
+                    'interlockDigest':ctrl.pin,'validatorRevision':'a'*40,'impactBinding':{},'buildPins':{},
+                    'latestPin':True}
+            runtime=TemporaryDirectory();self.addCleanup(runtime.cleanup)
+            config,path=owner_read_configuration(self,Path(runtime.name),operation='get_component',
+                                                  source_write=writer)
+            enrollment={'sourceDigest':source_digest,'semantic':rows,'semanticDigest':pin(rows),
+                        'context':contexts,'contextDigest':pin(contexts),'authorityDigest':'c'*64,
+                        'edge':{'reviewDigest':review_pin,'evidenceDigest':sc.digest(evidence),
+                                'sourceReceipt':receipt,'predecessorAuthorityDigest':'b'*64}}
+            config['semantic']['enrollment']=enrollment
+            path.write_bytes(sc.canonical(config).encode())
+            for name,obj in (('enrollment-review.json',review),('enrollment-evidence.json',evidence),
+                             ('enrollment-owner-review.json',proof)):
+                f=path.parent/name;f.write_bytes(sc.canonical(obj).encode());f.chmod(0o600)
+            def latest(**kwargs):
+                if not ctrl.available:raise Denied('fixture unavailable')
+                return ctrl.record,mc.latest_projection(ctrl.record,committed=True,registry_digest=None)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(psw.ProtectedSourceWrite,'_check_source'))
+                stack.enter_context(patch.object(psw,'read_latest_interlock',side_effect=latest))
+                stack.enter_context(patch.object(ir,'read_latest_interlock',side_effect=latest))
+                stack.enter_context(patch.object(ir.InterlockReservations,'reserve',side_effect=lambda:nullcontext(True)))
+                stack.enter_context(patch.object(psw.ProtectedSourceWrite,'delivery_binding',
+                    return_value={'device':1,'inode':2,'policyAuthorityDigest':'c'*64,'interlockDigest':ctrl.pin}))
+                service=read_service_via_entrypoint(path,readonly=False,expected_profile=sc.digest(config))
+                frames=service.frames
+                peer=object.__new__(GatewayRegistryUnixCandidateRead)
+                peer._instance=self.instance;peer._scope=self.witness['scopeDigest'];peer._peer_key=b'p'*32
+                client=GatewayRegistrySemanticTransport(peer,frame_key=b'f'*32,generation='a'*64,internal_actor='internal')
+                def exchange(frame,**kwargs):
+                    return sc.canonical(frames.dispatch(frame)).encode()+b'\n'
+                client._exchange=exchange
+                self.assertEqual(client.profile()['enrollmentDigest'],sc.digest(enrollment))
+                self.assertEqual(client.read(owner,'get_component',{'subject':self.subjects[0]})['data']['subject'],self.subjects[0])
+                p=self.report();before=self.domain.snapshot()
+                for actor,provenance in ((owner,'OWNER_TRANSCRIBED'),('repo-only','OWNER_TRANSCRIBED'),
+                                         ('subject-only','OWNER_TRANSCRIBED'),(group_actor,'OWNER_TRANSCRIBED')):
+                    with self.assertRaises(Denied):
+                        client.owner_write(actor,'report_release_result',p,operation_id=uid(),assertion_source=provenance)
+                self.assertEqual(self.domain.snapshot(),before)
+                op=uid();start=int(time.time())
+                result=client.owner_write(owner,'report_release_result',p,operation_id=op,assertion_source='OWNER_DIRECT')
+                self.assertEqual(result['operationId'],op)
+                # Trusted receiver time, not caller's observedAt.
+                event=self.domain.snapshot()['operations'][op]
+                self.assertGreaterEqual(event[1]['recordedAt'],start)
+                self.assertLessEqual(event[1]['recordedAt'],int(time.time()))
+                self.assertEqual(client.read(owner,'get_operation',{'subject':self.subjects[0],'operationId':op})['data']['receipt'],result)
+                # Atomic group can use contextual children without a direct
+                # standalone child grant. Wrong UUID or standalone child fails.
+                params={'items':[self.params(i) for i in range(2)]};parent=uid()
+                steps=expand_group('registry','begin_release_group',parent,params)['steps']
+                ids=[s['stepId'] for s in steps]
+                with self.assertRaises(Denied):
+                    client.owner_write(group_actor,'begin_release',params['items'][0],operation_id=uid(),
+                                       assertion_source='OWNER_TRANSCRIBED')
+                with self.assertRaises(Denied):
+                    client.begin_group(group_actor,params,operation_ids=[uid(),ids[1]],parent_id=parent,
+                                       assertion_source='OWNER_TRANSCRIBED')
+                before=self.domain.snapshot()
+                # Phase becomes unreadable after admission but before append.
+                original_apply=frames.service.domain._apply
+                def lose_phase(*args,**kwargs):
+                    ret=original_apply(*args,**kwargs)
+                    if args[2]['kind']=='RELEASE_ATTEMPT_STARTED':ctrl.available=False
+                    return ret
+                with patch.object(frames.service.domain,'_apply',side_effect=lose_phase):
+                    with self.assertRaises(Denied):
+                        client.begin_group(group_actor,params,operation_ids=ids,parent_id=parent,
+                                           assertion_source='OWNER_TRANSCRIBED')
+                ctrl.available=True
+                self.assertEqual(self.domain.snapshot(),before)
+                result=client.begin_group(group_actor,params,operation_ids=ids,parent_id=parent,
+                                          assertion_source='OWNER_TRANSCRIBED')
+                self.assertEqual([r['operationId'] for r in result],ids)
+                # Read back the exact atomic group after a hypothetical lost ACK.
+                for s,ident,r in zip(self.subjects,ids,result):
+                    self.assertEqual(client.read(group_actor,'get_operation',{'subject':s,'operationId':ident})['data']['receipt'],r)
+                reports={'items':[{**self.params(i),'attemptId':ids[i],'context':'release',
+                    'outcome':'REPORTED_COMPLETE','assertion':'completed','observedAt':100,'evidenceDigests':[]}
+                    for i in range(2)]}
+                parent=uid()
+                steps=expand_group('registry','report_release_results',parent,reports)['steps']
+                for n,step in enumerate(steps):
+                    with self.assertRaises(Denied):
+                        client.owner_write(group_actor,'report_release_result',step['params'],operation_id=step['stepId'],
+                                           parent_id=parent,assertion_source='OWNER_TRANSCRIBED')
+                    r=client.owner_write(group_actor,'report_release_result',step['params'],operation_id=step['stepId'],
+                        parent_id=parent,group={'params':reports,'ordinal':n},assertion_source='OWNER_TRANSCRIBED')
+                    self.assertEqual(r['operationId'],step['stepId'])
+                self.assertEqual(self.domain.maintenance_snapshot()['holds'],[])
+                # Tamper with the retained review after normal startup: new
+                # receiver must refuse to reopen this profile.
+                (path.parent/'enrollment-review.json').write_bytes(b'{}')
+                with self.assertRaises(Denied):
+                    read_service_via_entrypoint(path,readonly=False,expected_profile=sc.digest(config))

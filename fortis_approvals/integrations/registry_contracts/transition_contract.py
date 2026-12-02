@@ -9,6 +9,8 @@ from .semantic_contract import digest, fields, hex_id, need, revision, uuid_id
 
 REPOSITORY = 'AlexPastukhh/fortis-approvals'
 BASE_SHA = 'bfd9dd40895c43aa0d73758fb9d27c627f5f8131'
+ENROLLMENT_BASE = 'a15358777a5a240ebe570baab43e26e31d6f3a46'
+ENROLLMENT_REVISION = 11
 BASE_CATALOG = 'ed0ed1e667eabd14afb5b550194df68dee689892265d22910b4749d2521e0667'
 GAP_PREFIX = '91e1de5b02af9e2eaa0cf33b251f2e2db16edf13baab70e49b06a1ffc4dd9c36'
 MAX_BYTES = 16384

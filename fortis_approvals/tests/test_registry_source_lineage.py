@@ -26,6 +26,34 @@ from fortis_approvals.tests.test_registry_state_journal import uid
 from fortis_approvals.tests.test_registry_release_domain import maintenance
 
 
+
+def original_298_source(directory):
+    """Extract only the pinned historical package from local Git objects.
+
+    Source CI checks out full history. Never use the candidate's package or a
+    mutable primary checkout as evidence for the original startup contract.
+    """
+    import subprocess
+    import io
+    import tarfile
+    from pathlib import PurePosixPath
+    revision='a15358777a5a240ebe570baab43e26e31d6f3a46'
+    repo=Path(__file__).resolve().parents[2]
+    actual=subprocess.check_output(['git','-C',str(repo),'rev-parse',revision+'^{commit}'],text=True).strip()
+    if actual!=revision:
+        raise AssertionError('original #298 commit not available')
+    archive=subprocess.check_output(['git','-C',str(repo),'archive',revision,'fortis_approvals'])
+    directory.mkdir(mode=0o700)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as source:
+        members=source.getmembers()
+        for member in members:
+            path=PurePosixPath(member.name)
+            if path.is_absolute() or '..' in path.parts or not path.parts or path.parts[0]!='fortis_approvals' or not (member.isfile() or member.isdir()):
+                raise AssertionError('unexpected original source archive entry')
+        source.extractall(directory,members=members)
+    return str(directory)
+
+
 def exact_gap():
     return {'disposition':'OWNER_REVIEWED_POST_285_CAPTURE_GAP',
             'merges':[copy.deepcopy(getattr(gap_source,'_CUTOVER_'+str(n)))
@@ -414,7 +442,126 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
     def test_postmerge_four_suffix_pair_and_subsequent_ordinary_lifecycle(self):
         self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True,continuation=True,rebind=True,postmerge=4)
 
-    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False):
+    def test_enrollment_edge_on_completed_298_format_clone(self):
+        # The exact retained format and release history are exercised with
+        # test-only historical identities, mounts and provider observations.
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(
+            exceptional=True,continuation=True,rebind=True,postmerge=5,enrollment_edge=True)
+
+    def _exercise_expanding_cancellation(self, first, baseline, original, normal, read_latest):
+        import os, stat, subprocess, sys
+        from types import SimpleNamespace
+        from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+        from fortis_approvals.deploy import github_pilot_helpers as helpers
+        from fortis_approvals.extensions import maintenance_interlock_reader as ir
+        auth=first['authorization'];begin=first['begin'];plan=first['phasePlan']
+        fence={k:auth[k] for k in ('sourceRecordDigest','attemptId','targetNonce')}
+        for i,role in enumerate(('sourceGateway','sourceRegistry','targetGateway','targetRegistry')):
+            fence[role]={'containerId':str(i+1)*64,'stateVolume':'fixture-'+role,
+                         'status':'exited','restart':'no','writerExcluded':True}
+        proof={'schemaVersion':1,'normal':normal,'authorization':auth,'pair':first['pair'],
+            'receipts':begin['receipts'],'holdSnapshot':begin['holdSnapshot'],
+            'readback':{'originalCheckpoint':auth['originalCheckpoint'],
+                'edgeReceipt':auth['edgeReceipt'],'targetBegin':begin,'fencing':fence,
+                'gateway':{'originalReceiptDigest':auth['gatewayReceiptDigest'],
+                    'authorityWitnessDigest':auth['authorityWitnessDigest'],
+                    'targetReceiptDigest':auth['gatewayReceiptDigest'],
+                    'targetAuthorityDigest':auth['predecessorAuthorityDigest']},
+                'activation':{'active':False,'markerPresent':False}}}
+        root=self.root/'expansion-interlock';root.mkdir()
+        latest=self.root/'expansion-anchor';latest.mkdir()
+        def write(path,value):
+            path.write_text(sc.canonical(value));path.chmod(0o444)
+        write(root/'record.json',normal)
+        write(latest/'record.json',mc.latest_projection(normal,committed=True,registry_digest=None))
+        actual_stat=os.fstat
+        def owner(fd):
+            info=actual_stat(fd)
+            mode=(stat.S_IFDIR|0o555) if stat.S_ISDIR(info.st_mode) else info.st_mode
+            return SimpleNamespace(st_uid=0,st_mode=mode,st_nlink=info.st_nlink,st_size=info.st_size,
+                                   st_dev=info.st_dev,st_ino=info.st_ino)
+        def pub(before,after,mode='publish',cancellation=None):
+            value={'action':'successor_interlock_publish','mode':mode,'previous':before,'next':after,
+                'latest':{'previousRegistryDigest':None if before['phase']=='NORMAL' else plan['registryDigest'],
+                          'nextRegistryDigest':None if after['phase']=='NORMAL' else plan['registryDigest']}}
+            if cancellation is not None:value['cancellation']=cancellation
+            return helpers.successor_interlock_publish(value,root=root,latest_root=latest)
+        def read(generation):
+            return read_latest(instance_id=normal['registryInstanceId'],
+                scope_digest=normal['scopeDigest'],generation=generation,root=root,latest_root=latest)
+        for phase in plan['records']:
+            cancelled=mc.expanding_cancel_record(phase,proof)
+            self.assertEqual(cancelled['sequence'],phase['sequence']+1)
+            self.assertEqual(cancelled['generation'],normal['generation'])
+            with self.assertRaises(Denied):mc.validate_transition(phase,cancelled)
+            for k in ('active','markerPresent'):
+                wrong=copy.deepcopy(proof);wrong['readback']['activation'][k]=True
+                with self.assertRaises(Denied):mc.expanding_cancel_record(phase,wrong)
+            wrong=copy.deepcopy(proof);wrong['readback']['fencing']['sourceGateway']['writerExcluded']=False
+            with self.assertRaises(Denied):mc.expanding_cancel_record(phase,wrong)
+            wrong=copy.deepcopy(proof);wrong['readback']['originalCheckpoint']['eventDigest']='0'*64
+            with self.assertRaises(Denied):mc.expanding_cancel_record(phase,wrong)
+        phase=plan['records'][-1]
+        with self.assertRaises(Denied):mc.expanding_cancel_record(
+            {**phase,'phase':'BACKUP_FROZEN','sequence':phase['sequence']+1,'previousDigest':sc.digest(phase)},proof)
+        cancelled=mc.expanding_cancel_record(phase,proof)
+        with patch.object(os,'geteuid',return_value=0),patch.object(os,'fstat',side_effect=owner), \
+             patch.object(ir,'_check_owner_readonly_mount'):
+            prev=normal
+            for rec in plan['records']:
+                pub(prev,rec);pub(prev,rec,'commit');prev=rec
+            self.assertEqual(read(auth['targetGeneration'])[0],phase)
+            # Crash after the Pending projection is durable, before the
+            # phase record is replaced. Reconcile the exact same transition.
+            real_replace=helpers._replace_interlock_record
+            def lose_pending_ack(fd,data):
+                real_replace(fd,data)
+                if sc.loads_strict(data.decode())==mc.latest_projection(cancelled,committed=False,registry_digest=None):
+                    raise OSError('fixture lost pending ACK')
+            with patch.object(helpers,'_replace_interlock_record',side_effect=lose_pending_ack):
+                with self.assertRaisesRegex(OSError,'lost pending ACK'):pub(phase,cancelled,cancellation=proof)
+            with self.assertRaises(Denied):read(normal['generation'])
+            self.assertEqual(pub(phase,cancelled,'readback',proof)['position'],'PREVIOUS')
+            self.assertEqual(pub(phase,cancelled,cancellation=proof)['latest']['state'],'Pending')
+            with self.assertRaises(Denied):read(normal['generation'])
+            self.assertEqual(pub(phase,cancelled,'readback',proof)['position'],'NEXT')
+            self.assertEqual(pub(phase,cancelled,'commit',proof)['latest']['state'],'Committed')
+            self.assertEqual(pub(phase,cancelled,'commit',proof)['digest'],sc.digest(cancelled))
+            self.assertEqual(read(normal['generation'])[0],cancelled)
+            with self.assertRaises(Denied):read(auth['targetGeneration'])
+        self.assertEqual(original.snapshot(),baseline)
+        # Original source contract in a distinct interpreter; not container boot.
+        old=original_298_source(self.root/'original-298-source')
+        old_code='''
+import json,sys
+from unittest.mock import patch
+from contextlib import nullcontext
+sys.path.insert(0,sys.argv[1])
+from fortis_approvals.integrations.registry_contracts.maintenance_contract import latest_startup
+from fortis_approvals.extensions.maintenance_gate import MaintenanceGate
+from fortis_approvals.extensions.maintenance_interlock_reader import InterlockReservations
+record,projection,holds=json.load(sys.stdin)
+latest_startup(record,projection,holds)
+gate=MaintenanceGate(instance_id=record['registryInstanceId'],scope_digest=record['scopeDigest'],
+    generation=record['generation'],read_interlock=lambda:(record,projection['interlockDigest']),
+    read_holds=lambda:holds,shared_reservations=InterlockReservations(),read_latest=lambda:(record,projection))
+with patch.object(InterlockReservations,'reserve',return_value=nullcontext(True)):
+    assert gate.verify_startup(release_active=True)==(record,holds,projection)
+print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
+'''
+        # Optional isolated host-publisher fixture, explicitly requested by
+        # the local development harness. No real host records or mounts.
+        if os.environ.get('FORTIS_EXPANDING_PUBLICATION_FIXTURE'):
+            Path(os.environ['FORTIS_EXPANDING_PUBLICATION_FIXTURE']).write_text(sc.canonical({
+                'normal':normal,'plan':plan,'proof':proof,'cancelled':cancelled}))
+        old_run=subprocess.run([sys.executable,'-I','-c',old_code,old],
+            input=sc.canonical([cancelled,mc.latest_projection(cancelled,committed=True,registry_digest=None),
+                original.maintenance_snapshot()]),text=True,capture_output=True)
+        self.assertEqual(old_run.returncode,0,old_run.stderr)
+        self.assertIn('ORIGINAL_298_STARTUP_CONTRACT_PASS',old_run.stdout)
+        return cancelled
+
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False,enrollment_edge=False,linked_driver=None):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -425,6 +572,12 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
         from fortis_approvals.extensions import maintenance_interlock_reader as ir
         subjects=mc.paired_subjects(tc.REPOSITORY)
         self.subjects=[subjects['gateway'],subjects['registry']]
+        if linked_driver is not None:
+            # Retain the prior Core fixture's exact enrolled app subject
+            # alongside the two actual paired release subjects.
+            self.subjects.append({'repository':tc.REPOSITORY,'targetId':'app','environment':'test'})
+            for profile in (self.profile,self.successor):
+                profile['subjects'].append({**copy.deepcopy(profile['subjects'][0]),'componentId':'linked-app-runtime'})
         for profile in (self.profile,self.successor):
             for i,row in enumerate(profile['subjects']):
                 row['subject']=self.subjects[i]
@@ -449,7 +602,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             req['evidenceDigest']=write(prefix+'-evidence.json',sc.canonical(evidence).encode())
             return req
         first=self.domain.register_source(retain('transition',self.transition()))
-        targets=[{'subject':x,'actions':['image-rebuild']} for x in self.subjects]
+        targets=[{'subject':x,'actions':['image-rebuild']} for x in (self.subjects[:2] if linked_driver is not None else self.subjects)]
         with ExitStack() as stack:
             def pin(name,value):
                 stack.enter_context(patch.object(src,name,value))
@@ -609,6 +762,13 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                         task='linked-postmerge-'+str(extra);sync_id=uid()
                         pub=append_recovery_publication(fx,req['proposal'],task=task,body=body)
                         merged_at=fx.now+10;fx.now=merged_at+10
+                        if linked_driver is not None and extra==postmerge-1:
+                            # Tie the final synthetic historical source boundary to
+                            # a real isolated primary for the new native sync.
+                            from test_native_workflow import GitFixture
+                            self._linked_sync_git=GitFixture(self.root/'linked-sync-git')
+                            req['observation'].update(mergeSha=self._linked_sync_git.base,
+                                                      mainSha=self._linked_sync_git.base)
                         next_merge=req['observation']['mergeSha']
                         sync=h.receipt_pin(fx.sync(req['proposal']['number'],merge,req['proposal']['headSha'],next_merge,sync_id))
                         edge,raw=factual(req['proposal'],req['observation'],task,merged_at,body,pub,sync)
@@ -753,6 +913,7 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
                 with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_OWNER_GO_CHANGED'):
                     bind({**go,**bad})
             stack.enter_context(patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)))
+            read_latest_real=ir.read_latest_interlock
             seed=stack.enter_context(patch.object(ir,'read_latest_interlock',return_value=(
                 controller.record,{'interlockDigest':controller.pin})))
             def begin(auth=authorization,value=checked):
@@ -1025,15 +1186,262 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
             import shutil
             from fortis_approvals.integrations.registry_contracts import maintenance_seal as seal_contract
             req=self.merge(number=294+postmerge if postmerge else 295 if rebind else 294 if continuation else 293 if exceptional else 292,targets=targets)
-            self.domain.register_source(req)
-            prepared=self.root/'next-prepared';shutil.copytree(target,prepared)
+            if enrollment_edge:
+                import base64
+                from datetime import datetime,timezone
+                from fortis_approvals.registry.state_journal import _CommitUncertain
+                from fortis_approvals.registry.release_event_journal import ReleaseEventJournal
+                original_store=self.store
+                original_domain=self.domain
+                baseline=self.domain.snapshot()
+                self.assertEqual(baseline['sourceRevision'],11)
+                self.assertGreater(len(baseline['operations']),0)
+                stack.enter_context(patch.object(src,'_ENROLLMENT_BASE',baseline['sourceCursor']))
+                if linked_driver is not None:
+                    linked_driver(self,req,normal,final_config,target,fixture_retained,seed,baseline,pending,sc.digest(holds))
+                    return
+                p,o=req['proposal'],req['observation']
+                body='fixture reviewed enrollment edge'
+                p['bodyDigest']=o['bodyDigest']=hashlib.sha256(body.encode()).hexdigest()
+                # Exact CI shape; the independent Git verifier boundary is
+                # exercised separately against actual isolated Git objects.
+                check_rows=[];runs=[]
+                for i,(path,jobs) in enumerate((
+                        ('source-ci.yml',('offline-tests','audit-projections')),
+                        ('release-impact.yml',('release-impact',))),1):
+                    job_rows=[]
+                    for j,name in enumerate(jobs,1):
+                        ident=i*10+j
+                        job_rows.append(dict(name=name,id=ident,status='completed',conclusion='success'))
+                        check_rows.append(dict(name=name,checkRunId=ident,runId=i,attempt=1,workflowId=i,
+                            headSha=p['headSha'],conclusion='success',appId=15368,appSlug='github-actions'))
+                    runs.append(dict(workflowPath='.github/workflows/'+path,workflowSha256='a'*64,
+                                     jobs=job_rows,runId=i,attempt=1,workflowId=i))
+                impact={'fixture':'verified impact boundary'}
+                ci={'schemaVersion':1,**{k:p[k] for k in ('repository','number','baseSha','headSha')},
+                    'policyDigest':'1'*64,'rulesDigest':'2'*64,'runs':runs,'checks':check_rows,
+                    'validatorRevision':'3'*40,'validatedImpactDigest':sc.digest(impact),'compositionDigest':'4'*64}
+                p['ciDigest']=o['ciDigest']=sc.digest(ci)
+                cfg_edge=copy.deepcopy(final_config)
+                cfg_edge['sourceWrite']['validatorRevision']=ci['validatorRevision']
+                from fortis_approvals.extensions.composite_authority import MergeContextGrant
+                from fortis_approvals.extensions.composite_contract import definition
+                source_digest='d'*64
+                semantic_rows=[{'actor':'owner-actor','service':'registry','operation':'get_component',
+                    'target':'fortis-approvals','subject':subject}
+                    for subject in [{'repository':self.scope['repository']},*self.subjects]]
+                context_rows=[MergeContextGrant('owner-actor','fortis-approvals',service,operation,
+                    'fortis-approvals',self.scope['repository'],
+                    definition('release','merge_and_register').definition_digest).record()
+                    for service,operation in [('github','merge_pull_request'),('registry','register_merge')]]
+                def enrollment_digest(rows):
+                    return sc.digest({'schemaVersion':1,'sourceDigest':source_digest,
+                                      'grants':sorted(rows,key=sc.canonical)})
+                review_edge={'schemaVersion':1,'checkpoint':pt.enrollment_checkpoint(self.domain,baseline),
+                    'proposal':p,'task':'registry-ordinary-release-ready-20261130','actionRevision':'5'*40,
+                    'predecessorAuthorityDigest':cfg_edge['sourceWrite']['policyAuthorityDigest'],
+                    'successorAuthorityDigest':'6'*64,'contextDigest':enrollment_digest(context_rows),
+                    'semanticDigest':enrollment_digest(semantic_rows),
+                    'authorityWitnessDigest':'9'*64}
+                proof={'schema':'fortis-registry-enrollment-edge-v1','decision':'APPROVE_EXACT_ENROLLMENT_EDGE',
+                       'reviewContentDigest':sc.digest(review_edge),'reviewedAt':2000}
+                evidence_root=self.root/'enrollment-input';evidence_root.mkdir(mode=0o700)
+                def put(name,value):
+                    raw=value if isinstance(value,bytes) else sc.canonical(value).encode()
+                    f=evidence_root/name;f.write_bytes(raw);f.chmod(0o600)
+                    return hashlib.sha256(raw).hexdigest()
+                review_edge['ownerReviewProofDigest']=put('enrollment-owner-review.json',proof)
+                revpin=put('enrollment-review.json',review_edge)
+                pr={'number':p['number'],'state':'closed','merged':True,'draft':False,
+                    'merge_commit_sha':o['mergeSha'],'head':{'sha':p['headSha'],'ref':'task/'+review_edge['task'],
+                    'repo':{'full_name':p['repository']}},'base':{'sha':p['baseSha'],'ref':'main',
+                    'repo':{'full_name':p['repository']}},'merged_by':{'login':p['repository'].split('/')[0]},
+                    'body':body,'merged_at':datetime.fromtimestamp(2001,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+                ev={'schemaVersion':1,'reviewDigest':revpin,'observation':o,'ci':ci,'body':body,
+                    'bundleSha256':put('enrollment-main.bundle',b'fixture bundle'),
+                    'ownerMergeBase64':base64.b64encode(sc.canonical(pr).encode()).decode(),'mergedAt':2001}
+                evpin=put('enrollment-evidence.json',ev)
+                clone_dir=self.root/'enrollment-state';clone_dir.mkdir(mode=0o700)
+                clone_path=clone_dir/self.store.path.name
+                args_edge=dict(target=clone_path,evidence_root=evidence_root,review_digest=revpin,
+                    evidence_digest=evpin,expected_target={'device':clone_dir.stat().st_dev,'inode':clone_dir.stat().st_ino})
+                def flags(path):
+                    return SimpleNamespace(f_flag=0 if Path(path)==clone_dir else os.ST_RDONLY)
+                with patch.object(boot.os,'statvfs',side_effect=flags), \
+                     patch.object(pt,'_verify_git',return_value=impact) as verified, \
+                     patch.object(pt,'_check_owner_readonly_mount'):
+                    def account_edge(**changes):
+                        return pt.account_enrollment_clone(original_store,target,cfg_edge,**{**args_edge,**changes})
+                    with self.assertRaises(Denied):account_edge(review_digest='0'*64)
+                    with self.assertRaises(Denied):account_edge(expected_target={'device':0,'inode':0})
+                    self.assertFalse(list(clone_dir.iterdir()))
+                    pt._stage_registry_snapshot(original_store,target,cfg_edge['semantic'],
+                        target=clone_path,expected_checkpoint=review_edge['checkpoint'],
+                        checkpoint=pt.enrollment_checkpoint)
+                    # First append commits, but the transaction ACK is lost.
+                    original_db=ReleaseEventJournal._db
+                    @contextmanager
+                    def lost_ack(store,*a,**kw):
+                        with original_db(store,*a,**kw) as db:yield db
+                        if store.path==clone_path:raise _CommitUncertain('fixture lost ACK')
+                    with patch.object(ReleaseEventJournal,'_db',lost_ack):
+                        receipt_edge=account_edge()
+                    self.assertEqual(receipt_edge['sourceRevision'],12)
+                    self.assertFalse(receipt_edge['deploymentAuthorized'])
+                    self.assertEqual(receipt_edge['kind'],src.ENROLLMENT_EDGE)
+                    self.assertEqual(account_edge(),receipt_edge)
+                    self.assertEqual(verified.call_count,2)
+                    from fortis_approvals.integrations.registry_contracts import transition_contract as tr
+                    expansion_dir=self.root/'first-expanding-state';expansion_dir.mkdir(mode=0o700)
+                    expansion_path=expansion_dir/clone_path.name
+                    auth={'schemaVersion':1,'attemptId':uid(),'sourceRecordDigest':'1'*64,
+                        'targetGeneration':'9'*64,'targetNonce':uid(),'recordedAt':2002,
+                        'normalDigest':sc.digest(normal),'originalCheckpoint':review_edge['checkpoint'],
+                        'gatewayReceiptDigest':'8'*64,'reviewDigest':revpin,'evidenceDigest':evpin,
+                        **{k:review_edge[k] for k in ('authorityWitnessDigest','predecessorAuthorityDigest','successorAuthorityDigest')}}
+                    args_first=dict(target=expansion_path,evidence_root=evidence_root,authorization=auth,
+                        normal=normal,artifacts={'gateway':'a'*64,'registry':'b'*64},
+                        expected_target={'device':expansion_dir.stat().st_dev,'inode':expansion_dir.stat().st_ino})
+                    seed.return_value=(normal,mc.latest_projection(normal,committed=True,registry_digest=None))
+                    with patch.object(tr,'ENROLLMENT_BASE',baseline['sourceCursor']), \
+                         patch.object(boot.os,'statvfs',side_effect=lambda path:SimpleNamespace(
+                             f_flag=0 if Path(path)==expansion_dir else os.ST_RDONLY)):
+                        first=pt.prepare_expanding_pair(original_store,target,cfg_edge,**args_first)
+                        self.assertEqual(first,pt.prepare_expanding_pair(original_store,target,cfg_edge,**args_first))
+                        self.assertEqual(first['authorization']['edgeReceipt'],receipt_edge)
+                        with patch.object(boot.os,'statvfs',return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+                            self.assertEqual(first,pt.prepare_expanding_pair(original_store,target,cfg_edge,
+                                **args_first,verify_only=True))
+                            input_root=self.root/'first-material-source'
+                            shutil.copytree(target,input_root)
+                            cfg_edge['sourceWrite']['target']='fortis-approvals'
+                            (input_root/'profile.json').write_bytes(sc.canonical(cfg_edge).encode())
+                            material_root=self.root/'first-material';material_root.mkdir(mode=0o700)
+                            keys=self.root/'first-material-keys';keys.mkdir(mode=0o700)
+                            for name,data in (('semantic-peer.key',b'j'*32),('semantic-frame.key',b'k'*32)):
+                                (keys/name).write_bytes(data);(keys/name).chmod(0o600)
+                            enrollment={'sourceDigest':source_digest,'semantic':semantic_rows,
+                                'semanticDigest':review_edge['semanticDigest'],'context':context_rows,
+                                'contextDigest':review_edge['contextDigest'],'authorityDigest':review_edge['successorAuthorityDigest'],
+                                'edge':{'reviewDigest':revpin,'evidenceDigest':evpin,'sourceReceipt':receipt_edge,
+                                    'predecessorAuthorityDigest':review_edge['predecessorAuthorityDigest']}}
+                            def produce_first(verify,**changes):
+                                kw=dict(first=first,enrollment=enrollment,peer_key_digest=hashlib.sha256(b'j'*32).hexdigest(),
+                                    frame_key_digest=hashlib.sha256(b'k'*32).hexdigest(),expected_state=args_first['expected_target'],
+                                    expected_target={'device':material_root.stat().st_dev,'inode':material_root.stat().st_ino},
+                                    verify_only=verify,state_target=expansion_dir,target=material_root,
+                                    evidence_root=evidence_root,key_root=keys)
+                                with (patch.object(boot,'_successor_inputs',return_value=(cfg_edge,input_root,cfg_edge['semantic'])),
+                                      patch.object(pt,'_retained_source_evidence',side_effect=fixture_retained),
+                                      patch.object(boot.os,'statvfs',side_effect=lambda path:SimpleNamespace(
+                                          f_flag=0 if Path(path)==material_root and not verify else os.ST_RDONLY))):
+                                    return boot.prepare_expanding_registry_material(sc.digest(cfg_edge),**{**kw,**changes})
+                            with self.assertRaises(Denied):produce_first(False,enrollment={**enrollment,'authorityDigest':'0'*64})
+                            self.assertFalse(list(material_root.iterdir()))
+                            produced=produce_first(False)
+                            self.assertEqual(produced,produce_first(True))
+                            self.assertEqual(produced,produce_first(False))
+                            self.assertEqual(produced['profile']['semantic']['enrollment'],enrollment)
+                            self.assertEqual(produced['profile']['semantic']['generation'],auth['targetGeneration'])
+                            self.assertEqual(produced['profileDigest'],sc.digest(produced['profile']))
+                            self.assertEqual(produced['deploymentAuthorized'],False)
+                            cancelled=self._exercise_expanding_cancellation(first,baseline,original_domain,normal,read_latest_real)
+                        retry_dir=self.root/'retry-expanding-state';retry_dir.mkdir(mode=0o700)
+                        retry_auth={**auth,'attemptId':uid(),'targetNonce':uid(),'targetGeneration':'b'*64,
+                                    'normalDigest':sc.digest(cancelled),'recordedAt':2003}
+                        retry_args={**args_first,'target':retry_dir/clone_path.name,'authorization':retry_auth,
+                            'normal':cancelled,'expected_target':{'device':retry_dir.stat().st_dev,'inode':retry_dir.stat().st_ino}}
+                        seed.return_value=(cancelled,mc.latest_projection(cancelled,committed=True,registry_digest=None))
+                        with patch.object(boot.os,'statvfs',side_effect=lambda path:SimpleNamespace(
+                                f_flag=0 if Path(path)==retry_dir else os.ST_RDONLY)):
+                            wrong={**retry_auth,'originalCheckpoint':{**retry_auth['originalCheckpoint'],'eventDigest':'0'*64}}
+                            with self.assertRaises(Denied):pt.prepare_expanding_pair(original_store,target,cfg_edge,
+                                **{**retry_args,'authorization':wrong})
+                            self.assertFalse(list(retry_dir.iterdir()))
+                            retry=pt.prepare_expanding_pair(original_store,target,cfg_edge,**retry_args)
+                            self.assertEqual(retry['authorization']['edgeReceipt'],receipt_edge)
+                            self.assertNotEqual(retry['begin']['receipts'],first['begin']['receipts'])
+                            self.assertEqual(retry['phasePlan']['records'][0]['sequence'],cancelled['sequence']+1)
+                        with patch.object(boot.os,'statvfs',return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+                            self.assertEqual(first,pt.prepare_expanding_pair(original_store,target,cfg_edge,
+                                **args_first,verify_only=True))
+                        seed.return_value=(normal,mc.latest_projection(normal,committed=True,registry_digest=None))
+                    self.assertEqual(original_domain.snapshot(),baseline)
+                self.assertEqual(original_domain.snapshot(),baseline)
+                self.store=ReleaseEventJournal(clone_path,instance_id=self.instance,scope=self.scope,
+                    expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
+                self.domain=self.reopen()
+                now=self.domain.snapshot()
+                self.assertEqual(now['operations'],baseline['operations'])
+                self.assertEqual({k:v for k,v in now['sourceOperations'].items() if k!=receipt_edge['operationId']},
+                                 baseline['sourceOperations'])
+                row=now['sourceOperations'][receipt_edge['operationId']][0]
+                self.assertIsNone(row['parentRequestId'])
+                with self.assertRaises(Denied):self.domain.register_source(row)
+                for state in now['states'].values():
+                    self.assertEqual(state['desired']['source']['sourceSha'],o['mergeSha'])
+                    self.assertTrue(state['desired']['evidenceVerified'])
+                # Model the already-installed expanded profile, not a host
+                # first handoff. Ordinary preparation must retain all four
+                # new evidence files and the independently reviewed scope.
+                expanded_root=self.root/'expanded-runtime'
+                shutil.copytree(target,expanded_root)
+                for material_file in evidence_root.iterdir():
+                    shutil.copy2(material_file,expanded_root/material_file.name)
+                enrollment={'sourceDigest':source_digest,'semantic':semantic_rows,
+                    'semanticDigest':review_edge['semanticDigest'],'context':context_rows,
+                    'contextDigest':review_edge['contextDigest'],'authorityDigest':review_edge['successorAuthorityDigest'],
+                    'edge':{'reviewDigest':revpin,'evidenceDigest':evpin,'sourceReceipt':receipt_edge,
+                            'predecessorAuthorityDigest':review_edge['predecessorAuthorityDigest']}}
+                final_config={**final_config,'semantic':{**final_config['semantic'],'enrollment':enrollment},
+                    'sourceWrite':{**final_config['sourceWrite'],'policyAuthorityDigest':enrollment['authorityDigest']}}
+                (expanded_root/'profile.json').write_bytes(sc.canonical(final_config).encode())
+                target=expanded_root
+                sealed={**sealed,'profileDigest':sc.digest(final_config)}
+                stack.enter_context(patch.object(boot,'STATE_PATH',clone_path))
+            else:
+                self.domain.register_source(req)
+            prepared=self.root/'next-prepared'
             cfg2=copy.deepcopy(final_config)
-            for k,name,data in (('peerKeyDigest','semantic-peer.key',b'g'*32),
-                                ('frameKeyDigest','semantic-frame.key',b'h'*32)):
-                (prepared/name).write_bytes(data)
-                cfg2['semantic'][k]=hashlib.sha256(data).hexdigest()
-            (prepared/'profile.json').write_bytes(sc.canonical(cfg2).encode())
+            new_keys=(('peerKeyDigest','semantic-peer.key',b'g'*32),
+                      ('frameKeyDigest','semantic-frame.key',b'h'*32))
+            for k,name,data in new_keys:cfg2['semantic'][k]=hashlib.sha256(data).hexdigest()
             next_pin=sc.digest(cfg2)
+            if enrollment_edge:
+                prepared.mkdir(mode=0o700)
+                key_root=self.root/'ordinary-keys';key_root.mkdir(mode=0o700)
+                for k,name,data in new_keys:
+                    (key_root/name).write_bytes(data);(key_root/name).chmod(0o600)
+                seed.return_value=(normal,mc.latest_projection(normal,committed=True,registry_digest=None))
+                before_files={p.name:p.read_bytes() for p in target.iterdir()}
+                def produce(verify,source_sha=req['observation']['mergeSha']):
+                    with patch.object(boot,'_successor_inputs',return_value=(final_config,target,final_config['semantic'])), \
+                         patch.object(boot.os,'statvfs',side_effect=lambda path:SimpleNamespace(f_flag=os.ST_RDONLY if verify or Path(path)!=prepared else 0)), \
+                         patch.object(pt,'_retained_source_evidence',side_effect=fixture_retained), \
+                         patch.object(pt,'_check_owner_readonly_mount'):
+                        return boot.prepare_ordinary_registry_material(sealed['profileDigest'],
+                            source_sha=source_sha,normal=normal,peer_key_digest=cfg2['semantic']['peerKeyDigest'],
+                            frame_key_digest=cfg2['semantic']['frameKeyDigest'],verify_only=verify,
+                            expected_target={'device':prepared.stat().st_dev,'inode':prepared.stat().st_ino},
+                            target=prepared,key_root=key_root)
+                with self.assertRaises(Denied):produce(False,'0'*40)
+                self.assertFalse(list(prepared.iterdir()))
+                produced=produce(False)
+                self.assertEqual(produced,produce(True))
+                self.assertEqual(produced,produce(False))
+                self.assertEqual(produced['profileDigest'],next_pin)
+                self.assertFalse(produced['deploymentAuthorized'])
+                for name in ('enrollment-review.json','enrollment-evidence.json',
+                             'enrollment-owner-review.json','enrollment-main.bundle'):
+                    self.assertEqual((prepared/name).read_bytes(),(target/name).read_bytes())
+                with patch.object(pt,'_pinned_bootstrap_material',side_effect=Denied('tampered proof')):
+                    with self.assertRaises(Denied):produce(True)
+
+                self.assertEqual({p.name:p.read_bytes() for p in target.iterdir()},before_files)
+            else:
+                shutil.copytree(target,prepared)
+                for k,name,data in new_keys:(prepared/name).write_bytes(data)
+                (prepared/'profile.json').write_bytes(sc.canonical(cfg2).encode())
             dest=self.root/'next-final'
             stage_dir=self.root/'next-state'
             reserve_dir=self.root/'next-reserve'

@@ -32,7 +32,8 @@ class ReviewedHistory:
     """
     def __init__(self, incumbent, db, *, expected_witness_digest):
         from .owner_policy_engine_v2 import _EPOCHS, _names
-        need(type(incumbent) is UnifiedPolicyCore, 'COMPOSITE_INCUMBENT_REQUIRED')
+        need(type(incumbent) is UnifiedPolicyCore or is_reviewed_successor(incumbent),
+             'COMPOSITE_INCUMBENT_REQUIRED')
         hex_id(expected_witness_digest, 64)
         witness = authority_witness(incumbent, db)
         need(digest(witness) == expected_witness_digest,
@@ -61,6 +62,8 @@ class ReviewedHistory:
         self._current = current
         self._policy_events = policy_events
         self._legacy_digest = legacy_digest
+        self._reviewed_witness = None
+        self._delivery_sync = None
 
     @staticmethod
     def _policy_prefix(db, revision):
@@ -112,8 +115,17 @@ class ReviewedHistory:
              and meta[0][1:] == (successor_digest, legacy_digest),
              'COMPOSITE_HISTORICAL_PREFIX_CHANGED')
 
-    def verify_prefix(self, db, successor_digest):
+    def verify_prefix(self, db, successor_digest, *, release_active=False):
         """Check old immutable policy bytes even after new owner edits."""
+        if self._delivery_sync is not None:
+            from .bootstrap_delivery_history import verify_enrollment_delivery, verify_retained_enrollment_sync
+            if release_active:
+                verify_retained_enrollment_sync(db,self._delivery_sync)
+            else:
+                verify_enrollment_delivery(db,reviewed=self._reviewed_witness,
+                    binding=self._delivery_sync['binding'],expected=self._delivery_sync,terminal=False)
+                compare_authority_epoch(self._witness,stored_authority_witness(db),
+                                        expected_successor_digest=successor_digest)
         self._verify_prefix(db, witness=self._witness, policy_events=self._policy_events,
                             legacy_digest=self._legacy_digest, successor_digest=successor_digest)
 
@@ -134,10 +146,13 @@ class ReviewedHistoryEvidence:
 
     def __init__(self, value, *, expected_digest):
         from ..integrations.registry_contracts.semantic_contract import fields, revision
-        fields(value, ('schemaVersion', 'witness', 'policyEvents', 'legacyDigest'))
+        need(type(value) is dict and type(value.get('schemaVersion')) is int
+             and value['schemaVersion'] in (1,2), 'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
+        expanded=value['schemaVersion']==2
+        fields(value, ('schemaVersion', 'witness', 'policyEvents', 'legacyDigest')
+               + (('enrollmentAddition',) if expanded else ()))
         hex_id(expected_digest, 64)
-        need(type(value['schemaVersion']) is int and value['schemaVersion'] == 1
-             and digest(value) == expected_digest, 'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
+        need(digest(value) == expected_digest, 'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
         witness = value['witness']
         fields(witness, ('coreHistoryDigest', 'policy', 'unchangedPolicyDigest', 'choicesDigest',
                          'epochCount', 'epochDigest', 'previousEpochDigest', 'lastEpoch'))
@@ -158,23 +173,109 @@ class ReviewedHistoryEvidence:
         hex_id(events['digest'], 64)
         if value['legacyDigest'] != 'NONE':
             hex_id(value['legacyDigest'], 64)
+        self.expansion=None
+        self.reviewed_witness=None
+        self.delivery_sync=None
+        if expanded:
+            from .composite_authority import ContextEnrollment, ReviewedEnrollmentAddition
+            from .semantic_enrollment import SemanticEnrollment
+            addition=value['enrollmentAddition']
+            sync_mode='deliverySync' in addition
+            fields(addition,('previousHistory','previousHistoryDigest','previousContext','previousContextDigest',
+                             'previousSemantic','previousSemanticDigest','review','reviewDigest')
+                   +( ('reviewedWitness','deliverySync') if sync_mode else ()))
+            need(type(addition['previousHistory']) is dict and addition['previousHistory'].get('schemaVersion')==1,
+                 'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
+            self.previous=ReviewedHistoryEvidence(addition['previousHistory'],expected_digest=addition['previousHistoryDigest'])
+            def enrollment(name,kind):
+                meta=addition[name]
+                fields(meta,('schemaVersion','sourceDigest','grants'))
+                need(meta['schemaVersion']==1,'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
+                kwargs=dict(source_digest=meta['sourceDigest'],expected_digest=addition[name+'Digest'])
+                return (kind.from_reviewed_rows(meta['grants'],**kwargs) if kind is ContextEnrollment
+                        else kind(meta['grants'],**kwargs))
+            self.expansion=ReviewedEnrollmentAddition(
+                previous_context=enrollment('previousContext',ContextEnrollment),
+                previous_semantic=enrollment('previousSemantic',SemanticEnrollment),
+                review=addition['review'],expected_digest=addition['reviewDigest'])
+            review=loads_strict(self.expansion._review)
+            old=addition['previousHistory']['witness']
+            reviewed=addition['reviewedWitness'] if sync_mode else witness
+            if sync_mode:
+                from ..integrations.registry_contracts.bootstrap_continuation import receipt_pin_contract
+                proof=addition['deliverySync']
+                fields(proof,('binding','sync','witness'))
+                binding=proof['binding']
+                fields(binding,('number','baseSha','headSha','mergeSha','mergedAt'))
+                receipt_pin_contract(proof['sync'])
+                need(proof['witness']==witness
+                     and {k:v for k,v in reviewed.items() if k!='coreHistoryDigest'}==
+                         {k:v for k,v in witness.items() if k!='coreHistoryDigest'}
+                     and all(binding[k]==review['proposal'][k] for k in ('number','baseSha','headSha')),
+                     'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
+                hex_id(reviewed['coreHistoryDigest'],64)
+                self.reviewed_witness=deepcopy(reviewed)
+                self.delivery_sync=deepcopy(proof)
+            need(witness['epochCount']==old['epochCount']+1
+                 and witness['policy']['revision']>=old['policy']['revision']
+                 and witness['policy']['authorityDigest']==review['predecessorAuthorityDigest']
+                 and digest(reviewed)==review['authorityWitnessDigest'],
+                 'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
         self._raw = canonical(value)
+
+    def restore_enrollment(self, core, db, *, current, previous_scope, predecessor, release_active=False):
+        """Reconstruct both historical admissions from the sealed original
+        proof and the one exact reviewed addition, never from DB grants.
+        Called before new coordinates are composed and before serving.
+        """
+        need(self.expansion is not None, 'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
+        prior=self.previous.restore(core,db,current=current,previous_scope=previous_scope,predecessor=predecessor)
+        context=self.expansion.previous_context
+        semantic=self.expansion.previous_semantic
+        coords=semantic.coordinates() | {tuple(row[key]) for row in context.metadata()['grants']
+                                         for key in ('parent','child')}
+        choices=dict(current.choices)
+        for coord in coords-set(core.policies):
+            core.policies[coord]='DENY'
+            choices[coord]={'DENY','ASK','ALLOW'}
+        scope={**current.scope_binding,'compositeContext':context.sha,'semanticScope':semantic.sha}
+        review=loads_strict(self.expansion._review)
+        admitted=reviewed_additive_authority(core,predecessor=current,enrollment=context,
+            choices=choices,scope_binding=scope,expected_predecessor_digest=current.sha,
+            expected_successor_digest=review['predecessorAuthorityDigest'],semantic_enrollment=semantic)
+        restored=self.restore(core,db,current=admitted,previous_scope=None,predecessor=None,prior_history=prior,release_active=release_active)
+        return restored,choices,scope
+
+    def _verify_delivery_sync(self, db, *, terminal, release_active=False):
+        if self.delivery_sync is not None:
+            from .bootstrap_delivery_history import verify_enrollment_delivery, verify_retained_enrollment_sync
+            if release_active:
+                need(not terminal,'COMPOSITE_SUCCESSOR_MODE_MISMATCH')
+                verify_retained_enrollment_sync(db,self.delivery_sync)
+            else:
+                verify_enrollment_delivery(db,reviewed=self.reviewed_witness,
+                    binding=self.delivery_sync['binding'],expected=self.delivery_sync,terminal=terminal)
 
     def verify_incumbent_storage(self, db):
         """Before cutover, match the exact owner-reviewed incumbent bytes."""
         value = loads_strict(self._raw)
         stored = stored_authority_witness(db)
+        self._verify_delivery_sync(db,terminal=True)
         expected = {k:v for k,v in value['witness'].items() if k != 'choicesDigest'}
         meta = db.execute('SELECT legacy_digest FROM owner_local_policy_v2_meta').fetchall()
         need(stored == expected
              and [tuple(row) for row in meta] == [(value['legacyDigest'],)]
              and ReviewedHistory._policy_prefix(db, stored['policy']['revision']) == value['policyEvents'],
              'COMPOSITE_INCUMBENT_CLONE_CHANGED')
+        return stored
 
-    def verify_successor_storage(self, db, successor_digest):
+    def verify_successor_storage(self, db, successor_digest, *, release_active=True):
         """Read the already-installed successor; never append another epoch."""
         value = loads_strict(self._raw)
         stored = stored_authority_witness(db)
+        self._verify_delivery_sync(db,terminal=False,release_active=release_active)
+        if self.delivery_sync is not None and not release_active:
+            compare_authority_epoch(value['witness'],stored,expected_successor_digest=successor_digest)
         need(stored['policy']['authorityDigest'] == successor_digest,
              'COMPOSITE_SUCCESSOR_MODE_MISMATCH')
         ReviewedHistory._verify_prefix(db, witness=value['witness'],
@@ -182,13 +283,15 @@ class ReviewedHistoryEvidence:
             successor_digest=successor_digest)
         return stored
 
-    def restore(self, core, db, *, current, previous_scope, predecessor):
+    def restore(self, core, db, *, current, previous_scope, predecessor, prior_history=None, release_active=False):
         from .owner_policy_engine_v2 import _EPOCHS, _names
 
         need(db.in_transaction and db.execute('PRAGMA query_only').fetchone()[0] == 1,
              'TRANSITION_READ_ONLY_WITNESS_REQUIRED')
         value = loads_strict(self._raw)
         witness = value['witness']
+        if self.delivery_sync is not None:
+            self._verify_delivery_sync(db,terminal=stored_authority_witness(db)['policy']['authorityDigest']==witness['policy']['authorityDigest'],release_active=release_active)
         need(current.sha == witness['policy']['authorityDigest'],
              'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED')
         count = witness['epochCount']
@@ -202,12 +305,21 @@ class ReviewedHistoryEvidence:
              'COMPOSITE_HISTORICAL_PREFIX_CHANGED')
 
         def resolve(choices, authority, expected):
+            if prior_history is not None:
+                need(type(prior_history) is ReviewedHistory,'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
+                if expected==current.sha:
+                    need(dict(current.choices)=={k:frozenset(v) for k,v in choices.items()},
+                         'COMPOSITE_HISTORICAL_CHOICES_CHANGED')
+                    return current
+                return prior_history.reconstruct(core,choices,expected)
             return core._compiled_historical_admission(
                 choices, authority, expected, previous_scope=previous_scope, predecessor=predecessor)
 
         history = object.__new__(ReviewedHistory)
         history._initialize(current, witness, rows, resolver=resolve,
                             policy_events=value['policyEvents'], legacy_digest=value['legacyDigest'])
+        history._reviewed_witness=deepcopy(self.reviewed_witness)
+        history._delivery_sync=deepcopy(self.delivery_sync)
         return history
 
 
@@ -244,7 +356,7 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
     def install_reviewed(self, *, history, enrollment, choices, scope_binding,
                          expected_predecessor_digest, expected_successor_digest,
                          expected_companion_digest, transition, semantic_enrollment=None,
-                         release_active=False):
+                         release_active=False, expansion=None):
         """Install/reopen the exact reviewed additive epoch on a clone.
 
         Companion schema must already be explicitly installed and checked.
@@ -263,10 +375,17 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
              'COMPOSITE_SUCCESSOR_COMPOSITION_REQUIRED')
         self._gate()  # Explicit maintenance composition; absence is not NORMAL.
         hex_id(expected_companion_digest, 64)
+        if expansion is not None:
+            from .composite_authority import ReviewedEnrollmentAddition
+            need(type(expansion) is ReviewedEnrollmentAddition
+                 and loads_strict(expansion._review)['authorityWitnessDigest']==digest(
+                     history._reviewed_witness if history._delivery_sync is not None else history.witness),
+                 'COMPOSITE_ENROLLMENT_PREDECESSOR_CHANGED')
         candidate = reviewed_additive_authority(
             self, predecessor=history.incumbent, enrollment=enrollment, choices=choices,
             scope_binding=scope_binding, expected_predecessor_digest=expected_predecessor_digest,
-            expected_successor_digest=expected_successor_digest,semantic_enrollment=semantic_enrollment)
+            expected_successor_digest=expected_successor_digest,semantic_enrollment=semantic_enrollment,
+            expansion=expansion)
         self._reviewed_history = history
         # Use the same read snapshot for the authority, history and companion.
         # An already activated release cannot install a predecessor again.
@@ -287,7 +406,15 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
                 need(digest(companion) == expected_companion_digest,
                      'COMPOSITE_COMPANION_PIN_CHANGED')
             if first_transition:
-                need(companion['parents'] == 0, 'COMPOSITE_TRANSITION_COMPANION_NOT_EMPTY')
+                if history._delivery_sync is not None:
+                    from .bootstrap_delivery_history import verify_enrollment_delivery
+                    verify_enrollment_delivery(db,reviewed=history._reviewed_witness,
+                        binding=history._delivery_sync['binding'],expected=history._delivery_sync)
+                if expansion is None:
+                    need(companion['parents'] == 0, 'COMPOSITE_TRANSITION_COMPANION_NOT_EMPTY')
+                else:
+                    from ..integrations.registry_contracts.maintenance_seal import require_quiescent_companion
+                    require_quiescent_companion(companion)
                 previous = history.reconstruct(self, history.incumbent.choices,
                                                expected_predecessor_digest)
                 # Compare the actual clone's old history before any epoch
@@ -298,6 +425,8 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
                 finally:
                     self.authority = None
                 need(before == history.witness, 'COMPOSITE_INCUMBENT_CLONE_CHANGED')
+            if history._delivery_sync is not None and transition and not first_transition and not release_active:
+                history.verify_prefix(db,candidate.sha,release_active=False)
         UnifiedPolicyCore.install_policy_authority(
             self, choices, scope_binding=deepcopy(scope_binding),
             reviewed_upgrade_from=dict(history.incumbent.choices) if first_transition else None)
@@ -307,7 +436,7 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
             compare_authority_epoch(history.witness, after,
                                     expected_successor_digest=candidate.sha)
         # Revalidate the companion and actual policy replay before serving.
-        self._read_only(lambda db: history.verify_prefix(db, candidate.sha))
+        self._read_only(lambda db: history.verify_prefix(db, candidate.sha,release_active=(release_active or not transition)))
         self._read_only(inspect_companion)
         # Read-model metadata comes only from the same verified enrollment.
         # It is not a new policy authority or a provider readiness decision.
@@ -405,7 +534,8 @@ class ReviewedRegistrySuccessor:
             profile_digest,successor_digest,companion_digest)
         self.transition=transition
         if frozen_handoff is not None:
-            need(not transition,'R7_REGISTRY_FROZEN_STATE_PREPARATION_REQUIRED')
+            need(not transition or (type(history) is ReviewedHistoryEvidence and history.expansion is not None),
+                 'R7_REGISTRY_FROZEN_STATE_PREPARATION_REQUIRED')
         self.frozen_handoff=None if frozen_handoff is None else startup_handoff(frozen_handoff)
         self.provider_guard,self.effect_guard,self.ready=provider_guard,effect_guard,ready
         self._verify_delivery = verify_delivery
@@ -444,7 +574,7 @@ class ReviewedRegistrySuccessor:
         from .owner_policy_editor_v2 import OwnerPolicyEditor
         from .registry_group_binding import RegistryGroupBinding
         from .registry_single_binding import RegistrySingleAdapter
-        from .semantic_access import SemanticAccess, SemanticRepoBroker, subjects
+        from .semantic_access import SemanticAccess, SemanticRepoBroker, subjects, admission_subjects
         from .semantic_owner_portal import PREFIX, SemanticOwnerPortal
         from ..read_approval import install_owner_read_approval
 
@@ -464,15 +594,22 @@ class ReviewedRegistrySuccessor:
         # coordinates. New exact coordinates start DENY for owner review.
         current = PolicyAdmission(core, incumbent_choices, scope_binding=incumbent_scope)
         history = self.history
+        expansion=None
         if type(history) is ReviewedHistoryEvidence:
             from .owner_policy_r7_v2 import reviewed_mirror_v1_previous_scope
             with core._db() as db:
                 db.execute('PRAGMA query_only=ON')
                 db.execute('BEGIN')
-                history = history.restore(
-                    core, db, current=current, predecessor=registry_predecessor,
-                    previous_scope=reviewed_mirror_v1_previous_scope(
-                        incumbent_scope, all_methods=opt_in.allow_all_method_policy_upgrade))
+                previous_scope=reviewed_mirror_v1_previous_scope(
+                        incumbent_scope, all_methods=opt_in.allow_all_method_policy_upgrade)
+                if history.expansion is not None:
+                    expansion=history.expansion
+                    history,incumbent_choices,incumbent_scope=history.restore_enrollment(
+                        core,db,current=current,predecessor=registry_predecessor,previous_scope=previous_scope,release_active=(release_active or not self.transition))
+                    current=history.incumbent
+                else:
+                    history = history.restore(core,db,current=current,predecessor=registry_predecessor,
+                                              previous_scope=previous_scope)
         need(current.sha == history.incumbent.sha, 'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED')
         coords=self.semantic.coordinates() | {
             tuple(row[key]) for row in self.context.metadata()['grants']
@@ -488,7 +625,8 @@ class ReviewedRegistrySuccessor:
 
         def scoped(actor, request):
             return request['target']==self.target and all(
-                grant(actor,request['operation'],s) for s in subjects(request))
+                grant(actor,request['operation'],s) for s in (
+                    admission_subjects(request) if expansion is not None else subjects(request)))
 
         def preflight(actor,operation,params):
             return scoped(actor,{'service':'registry','operation':operation,
@@ -518,14 +656,14 @@ class ReviewedRegistrySuccessor:
             expected_predecessor_digest=history.incumbent.sha,
             expected_successor_digest=self.successor_digest,
             expected_companion_digest=self.companion_digest,transition=self.transition,
-            release_active=release_active)
+            release_active=release_active,expansion=expansion)
 
         portal.strong_operations |= frozenset((key[1],key[2]) for key,values
             in core.authority.choices.items() if 'ASK' in values)
         portal.bind_editor(OwnerPolicyEditor(core,portal.auth,source_digest=opt_in.source_digest,
                            credential_generation=opt_in.credential_generation))
         access=SemanticAccess.from_reviewed(core,transport,self.gate,
-                                            enrollment=self.semantic,ready=self.ready)
+                                            enrollment=self.semantic,ready=self.ready,exact_repo=expansion is not None)
         approval=install_owner_read_approval(core,machine_base.broker,portal)
         access.bind_existing_read_approval(approval)
         machine_base.broker=SemanticRepoBroker(machine_base.broker,access)

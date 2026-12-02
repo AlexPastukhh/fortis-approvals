@@ -78,4 +78,8 @@ Need (-not (Test-Registry-Bootstrap-ReadOnlySocket ($mounts.Replace('/run/fortis
 Need (-not (Test-Registry-Bootstrap-ReadOnlySocket '[]' $socketVolume)) 'BOOTSTRAP_FIXTURE_MISSING_SOCKET'
 $socket='{"Type":"volume","Name":"fortis-registry-read","Destination":"/run/fortis-registry-read","RW":false}'
 Need (-not (Test-Registry-Bootstrap-ReadOnlySocket "[$socket,$socket]" $socketVolume)) 'BOOTSTRAP_FIXTURE_DUPLICATE_SOCKET'
+# Required PS5.1 coverage on the actual shared guard and controller boundaries.
+$metadata=@(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'fortis_approvals/tests/docker_inspect_metadata_fixture.ps1'))
+if(@($metadata | Where-Object {$_ -ceq 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'}).Count -ne 1){throw 'WINDOWS_METADATA_FIXTURES_REQUIRED'}
+$metadata
 Write-Output 'E13B_WINDOWS_VOLUME_CONTROLLER_FIXTURES_PASS'

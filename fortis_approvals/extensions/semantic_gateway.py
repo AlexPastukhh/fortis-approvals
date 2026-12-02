@@ -69,9 +69,11 @@ class GatewayRegistrySemanticTransport:
     def read(self,actor,operation,params):
         return self._call(actor,'READ',{'operation':operation,'params':params})
 
-    def owner_write(self,actor,operation,params,*,operation_id,assertion_source,parent_id=None):
-        return self._call(actor,'WRITE',{'operation':operation,'params':params,'operationId':operation_id,
-                     'assertionSource':assertion_source,'parentRequestId':parent_id})
+    def owner_write(self,actor,operation,params,*,operation_id,assertion_source,parent_id=None,group=None):
+        body={'operation':operation,'params':params,'operationId':operation_id,
+              'assertionSource':assertion_source,'parentRequestId':parent_id}
+        if group is not None:body['group']=group
+        return self._call(actor,'WRITE',body)
 
     def begin_group(self,actor,params,*,operation_ids,parent_id,assertion_source):
         return self._call(actor,'BEGIN_GROUP',{'params':params,'operationIds':operation_ids,
@@ -93,6 +95,9 @@ class GatewayRegistrySemanticTransport:
         fields = {'profileDigest', 'sourceRevision'}
         if source_checkpoint:
             fields.add('sourceCheckpoint')
+        if type(result) is dict and 'enrollmentDigest' in result:
+            sc.hex_id(result['enrollmentDigest'],64)
+            fields.add('enrollmentDigest')
         if type(result) is dict and 'sourceDelivery' in result:
             sc.fields(result['sourceDelivery'], ('device','inode','policyAuthorityDigest','interlockDigest'))
             for pin in ('policyAuthorityDigest','interlockDigest'):

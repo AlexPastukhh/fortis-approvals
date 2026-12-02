@@ -22,6 +22,12 @@ REBIND_KINDS = (*CONTINUATION_KINDS, BOOTSTRAP_AUTHORITY_REBIND)
 # Every kind in either bounded offline route; never exposed as an RPC.
 BOOTSTRAP_POSTMERGE = 'BOOTSTRAP_POSTMERGE'
 OFFLINE_KINDS = (*REBIND_KINDS, BOOTSTRAP_POSTMERGE)
+# One finite owner-reviewed successor of the accepted #298 source.
+# Not a Core parent and not an RPC or reusable bootstrap recovery.
+ENROLLMENT_EDGE = 'OWNER_REVIEWED_ENROLLMENT_EDGE'
+OFFLINE_ONLY = (*OFFLINE_KINDS, ENROLLMENT_EDGE)
+from ..integrations.registry_contracts.transition_contract import (
+    ENROLLMENT_BASE as _ENROLLMENT_BASE, ENROLLMENT_REVISION as _ENROLLMENT_REVISION)
 
 
 def continuation_kinds(version):
@@ -70,7 +76,7 @@ def request(value,store):
     sc.fields(value,('operationId','kind','parentRequestId','proposal','observation',
                      'evidenceDigest','transition'))
     sc.uuid_id(value['operationId'])
-    sc.need(value['kind'] in ('TRANSITION','MERGE','EXTERNAL_MERGE',DELIVERY_REPAIR,BOOTSTRAP_MIGRATION,*OFFLINE_KINDS))
+    sc.need(value['kind'] in ('TRANSITION','MERGE','EXTERNAL_MERGE',DELIVERY_REPAIR,BOOTSTRAP_MIGRATION,*OFFLINE_ONLY))
     p=lc.proposal(value['proposal'])
     sc.need(p['repository']==store.scope['repository'])
     lc.observation(value['observation'],p)
@@ -79,6 +85,21 @@ def request(value,store):
         sc.need(value['parentRequestId'] is None)
         lc.transition(value['transition'],p,value['observation'],store.expected_legacy,
                       store.scope,store.transition_digest)
+    elif value['kind'] == ENROLLMENT_EDGE:
+        detail=value['transition']
+        sc.fields(detail,('schemaVersion','predecessorOperationId','predecessorEventDigest',
+                          'reviewDigest','predecessorAuthorityDigest','successorAuthorityDigest'))
+        sc.uuid_id(detail['predecessorOperationId'])
+        for k in ('predecessorEventDigest','reviewDigest','predecessorAuthorityDigest','successorAuthorityDigest'):
+            sc.hex_id(detail[k],64)
+        sc.need(type(detail['schemaVersion']) is int and detail['schemaVersion']==1
+                and value['parentRequestId'] is None
+                and p['expectedSourceRevision']==_ENROLLMENT_REVISION
+                and p['baseSha']==_ENROLLMENT_BASE and p['number']>298
+                and detail['predecessorAuthorityDigest']!=detail['successorAuthorityDigest']
+                and value['operationId']==enrollment_edge_id(detail['predecessorOperationId'],
+                                                              value['observation']['mergeSha']),
+                'SOURCE_ENROLLMENT_EDGE_SCOPE')
     elif value['kind'] == DELIVERY_REPAIR:
         detail = value['transition']
         sc.fields(detail, ('predecessorOperationId', 'predecessorEventDigest'))
@@ -221,6 +242,10 @@ def bootstrap_predecessor(events):
     return prior
 
 
+def enrollment_edge_id(predecessor_id, merge_sha):
+    return str(uuid.uuid5(uuid.UUID(predecessor_id),ENROLLMENT_EDGE+':'+merge_sha))
+
+
 def recovery_id(predecessor_id, kind, merge_sha):
     sc.need(kind in OFFLINE_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
     return str(uuid.uuid5(uuid.UUID(predecessor_id),kind+':'+merge_sha))
@@ -285,7 +310,15 @@ def _replay(store,db,seen,*,pending_recovery=False):
         else:
             sc.need(p['baseSha']==cursor and p['catalogSha256']==catalog and
                     p['profileDigest']==profile, 'SOURCE_CURSOR_OR_EPOCH_CHANGED')
-            if req['kind'] == DELIVERY_REPAIR:
+            if req['kind']==ENROLLMENT_EDGE:
+                prior=list(events.values())[-1]
+                detail=req['transition']
+                sc.need(prior[0]['proposal']['number']==298 and prior[1]['sourceRevision']==_ENROLLMENT_REVISION
+                        and prior[1]['sourceCursor']==_ENROLLMENT_BASE
+                        and detail['predecessorOperationId']==prior[1]['operationId']
+                        and detail['predecessorEventDigest']==prior[1]['eventDigest'],
+                        'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+            elif req['kind'] == DELIVERY_REPAIR:
                 _, predecessor, _ = delivery_repair_predecessor(events, rev-1)
                 sc.need(anchor == 0 and req['transition'] == {
                     'predecessorOperationId': predecessor['operationId'],
@@ -373,7 +406,7 @@ def require_merge_capacity(view, proposal):
 
 
 def append(store,db,req,seen):
-    sc.need(req['kind'] not in OFFLINE_KINDS,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
+    sc.need(req['kind'] not in OFFLINE_ONLY,'SOURCE_BOOTSTRAP_RECOVERY_OFFLINE_REQUIRED')
     return _append(store,db,req,seen)
 
 

@@ -17,15 +17,30 @@ class MaintenanceRegistryTransport:
         sc.need(operation in sc.READ_METHODS)
         return self.transport.read(actor,operation,params)
 
-    def owner_write(self,actor,operation,params,*,operation_id,assertion_source,parent_id=None):
+    def owner_write(self,actor,operation,params,*,operation_id,assertion_source,parent_id=None,group=None):
         sc.need(operation in ('begin_release','report_release_result'))
         params=sc.validate_params(operation,params)
         sc.uuid_id(operation_id)
-        sc.need(self.preflight(actor,operation,params) is True,'POLICY_DENIED')
-        with self.gate.reserve(Coordinate('registry',operation)) as reservation:
+        if group is not None:
+            from .composite_contract import expand_group
+            sc.need(operation=='report_release_result' and parent_id is not None)
+            sc.fields(group,('params','ordinal'))
+            steps=expand_group('registry','report_release_results',parent_id,group['params'])['steps']
+            n=group['ordinal']
+            sc.need(type(n) is int and 0<=n<len(steps) and steps[n]['stepId']==operation_id
+                    and steps[n]['params']==params,'REGISTRY_GROUP_CONTEXT_CHANGED')
+            allowed=self.preflight(actor,'report_release_results',group['params'])
+        else:
+            allowed=self.preflight(actor,operation,params)
+        sc.need(allowed is True,'POLICY_DENIED')
+        from contextlib import nullcontext
+        parent_reservation=(self.gate.reserve(Coordinate('registry','report_release_results'))
+                            if group is not None else nullcontext())
+        with parent_reservation,self.gate.reserve(Coordinate('registry',operation)) as reservation:
             def write():
                 return self.transport.owner_write(actor,operation,params,operation_id=operation_id,
-                    assertion_source=assertion_source,parent_id=parent_id)
+                    assertion_source=assertion_source,parent_id=parent_id,
+                    **({'group':group} if group is not None else {}))
             if operation=='begin_release':
                 return self.gate.register_hold(reservation,write,operation_ids=(operation_id,))
             # An ordinary report may settle its own optional window only;

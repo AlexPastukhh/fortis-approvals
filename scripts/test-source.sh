@@ -97,6 +97,7 @@ tests=(
   test_release_bounded_record_source.py
   test_release_checked_image_source.py
   test_release_auto_owner.py
+  test_release_validation_runner.py
   test_release_emergency_image_source.py
   test_release_emergency_source_mount_preflight.py
   test_release_emergency_promote_source.py
@@ -212,3 +213,9 @@ tests=(
 # Mandatory isolated browser-logic tests; missing Node fails CI.
 echo '=== local_deny_ui.test.cjs + ui.test.cjs ==='
 node --test fortis_approvals/tests/local_deny_ui.test.cjs fortis_approvals/tests/ui.test.cjs
+
+# Keep the normal offline suite on GitHub's merge tree. The release runner
+# independently selects the exact event source and fails this same job.
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  "$PYTHON" -B scripts/release-validation.py --output "${RUNNER_TEMP:?runner temp required}/fortis-release-validation-${GITHUB_RUN_ID:?run id required}-${GITHUB_RUN_ATTEMPT:?attempt required}"
+fi

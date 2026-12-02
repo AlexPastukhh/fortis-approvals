@@ -36,7 +36,9 @@ function Read-BootstrapPostContext {
            $Completion.schema -cne 'fortis-bootstrap-completion-v1' -or
            $Completion.sourceHash -ine $Source.hash -or
            $Completion.primaryDigest -ine (Get-FileHash -LiteralPath $PrimaryPointer -Algorithm SHA256).Hash -or
-           -not $Completion.close -or -not (Same-Json $Completion.close.normal $Actual.record) -or
+           -not $Completion.close -or
+           (-not (Same-Json $Completion.close.normal $Actual.record) -and
+            -not (Test-ExpandingReturnedNormal $Source $Actual $Completion.close.normal)) -or
            $P.pilotName -cne 'fortis-gateway' -or $P.restartPolicy -cne 'unless-stopped'){
             throw 'RELEASE_SUCCESSOR_BOOTSTRAP_COMPLETION_CHANGED'
         }
@@ -68,7 +70,7 @@ function Read-BootstrapPostContext {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_POST_ACTIVATION_CHANGED'
     }
     Assert-Release-Production
-    $Ordinary=$Intent.ContainsKey('ordinary')
+    $Ordinary=$Intent.ContainsKey('ordinary') -or $Intent.ContainsKey('expanding')
     $OriginalRecord=Read-Private $Release.source.path
     if($Ordinary){
         $Original=$OriginalRecord.bootstrapReceiver
@@ -1891,7 +1893,7 @@ function Promote-BootstrapPair {
        $Backup.registryReserve.profileDigest -cne $Release.bootstrapMaterials.registryProfileDigest){
         throw 'PRIMARY_BACKUP_RECEIPT_INVALID'
     }
-    $Ordinary=$Context.intent.ContainsKey('ordinary')
+    $Ordinary=$Context.intent.ContainsKey('ordinary') -or $Context.intent.ContainsKey('expanding')
     $PriorPin=if($Ordinary){$Context.intent.check.binding.primaryPointerHash.ToLowerInvariant()}
         else{$Context.intent.pair.checked.registry.review.primaryRecordDigest}
     $Path=Join-Path (Split-Path $Source.path -Parent) 'bootstrap-primary-intent.json'

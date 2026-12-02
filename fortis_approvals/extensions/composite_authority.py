@@ -6,161 +6,17 @@ activation is performed here. The actual provider still owns readiness,
 credential, maintenance and effect-time guards.
 """
 from dataclasses import dataclass
-from types import MappingProxyType
 
 from ..core import canonical, loads_strict
 from ..integrations.registry_contracts.semantic_contract import (
-    digest, fields, hex_id, need, subject, subject_key, validate_params,
+    digest, fields, hex_id, need,
 )
-from .composite_contract import definition
 from .composite_executor import Admission
-from .owner_policy_engine_v2 import PolicyAdmission, UnifiedPolicyCore, _coordinate
+from .owner_policy_engine_v2 import PolicyAdmission, UnifiedPolicyCore
 
-_GROUP_CHILD = MappingProxyType({
-    'begin_release_group': 'begin_release',
-    'report_release_results': 'report_release_result',
-})
-
-
-@dataclass(frozen=True)
-class ContextGrant:
-    actor: str
-    parent_operation: str
-    parent_target: str
-    child_target: str
-    repository: str
-    target_id: str
-    environment: str
-    definition_digest: str
-
-    def record(self):
-        parent = _coordinate((self.actor, 'registry', self.parent_operation, self.parent_target))
-        need(self.parent_operation in _GROUP_CHILD, 'COMPOSITE_CONTEXT_RECIPE_DENIED')
-        child = _coordinate((self.actor, 'registry',
-                             _GROUP_CHILD[self.parent_operation], self.child_target))
-        item = {'repository': self.repository, 'targetId': self.target_id,
-                'environment': self.environment}
-        subject(item)
-        need(self.definition_digest == definition('registry', self.parent_operation).definition_digest,
-             'COMPOSITE_CONTEXT_DEFINITION_CHANGED')
-        return {'parent': list(parent), 'child': list(child), 'subject': item,
-                'definitionDigest': self.definition_digest}
-
-
-@dataclass(frozen=True)
-class MergeContextGrant:
-    actor: str
-    parent_target: str
-    child_service: str
-    child_operation: str
-    child_target: str
-    repository: str
-    definition_digest: str
-
-    def record(self):
-        from ..integrations.registry_contracts.semantic_contract import repository
-        recipe=definition('release','merge_and_register')
-        repository(self.repository)
-        need((self.child_service,self.child_operation,1) in recipe.children and
-             self.definition_digest==recipe.definition_digest,'MERGE_CONTEXT_RECIPE_DENIED')
-        parent=_coordinate((self.actor,'release','merge_and_register',self.parent_target))
-        child=_coordinate((self.actor,self.child_service,self.child_operation,self.child_target))
-        return {'parent':list(parent),'child':list(child),'repository':self.repository,
-                'definitionDigest':self.definition_digest}
-
-
-def _grant_key(row):
-    if 'subject' in row:
-        return (tuple(row['parent']),subject_key(row['subject']))
-    return (tuple(row['parent']),(row['repository'],row['child'][1],row['child'][2]))
-
-
-class ContextEnrollment:
-    """Immutable, exact finite relation; never an actor wildcard or policy."""
-
-    def __init__(self, grants, *, source_digest, expected_digest):
-        hex_id(source_digest, 64)
-        hex_id(expected_digest, 64)
-        need(type(grants) is tuple and 0 < len(grants) <= 1000
-             and all(type(g) in (ContextGrant, MergeContextGrant) for g in grants), 'COMPOSITE_CONTEXT_GRANTS_INVALID')
-        rows = [g.record() for g in grants]
-        keys = [_grant_key(r) for r in rows]
-        need(len(keys) == len(set(keys)), 'COMPOSITE_CONTEXT_DUPLICATE')
-        value = {'schemaVersion': 1, 'sourceDigest': source_digest,
-                 'grants': sorted(rows, key=canonical)}
-        need(digest(value) == expected_digest, 'COMPOSITE_CONTEXT_PIN_MISMATCH')
-        self._value = canonical(value)
-        self._digest = expected_digest
-        self._rows = MappingProxyType({key: canonical(row) for key, row in zip(keys, rows)})
-
-    @classmethod
-    def from_reviewed_rows(cls, rows, *, source_digest, expected_digest):
-        need(type(rows) is list and 0 < len(rows) <= 1000, 'COMPOSITE_CONTEXT_GRANTS_INVALID')
-        grants = []
-        for row in rows:
-            fields(row, ('parent', 'child', 'definitionDigest',
-                         'subject' if type(row) is dict and 'subject' in row else 'repository'))
-            parent, child = row['parent'], row['child']
-            need(type(parent) is list and len(parent) == 4
-                 and type(child) is list and len(child) == 4,
-                 'COMPOSITE_CONTEXT_GRANTS_INVALID')
-            if 'subject' in row:
-                item = row['subject']
-                subject(item)
-                grant = ContextGrant(parent[0], parent[2], parent[3], child[3],
-                                     item['repository'], item['targetId'], item['environment'],
-                                     row['definitionDigest'])
-            else:
-                grant = MergeContextGrant(parent[0], parent[3], child[1], child[2], child[3],
-                                          row['repository'], row['definitionDigest'])
-            need(grant.record() == row, 'COMPOSITE_CONTEXT_GRANTS_INVALID')
-            grants.append(grant)
-        return cls(tuple(grants), source_digest=source_digest, expected_digest=expected_digest)
-
-    @property
-    def sha(self):
-        return self._digest
-
-    def metadata(self):
-        return loads_strict(self._value)
-
-    def match(self, actor, parent_target, step):
-        # The trusted expansion defines the child, not a caller-controlled op.
-        fields(step, ('parentId', 'definitionDigest', 'ordinal', 'paramsDigest',
-                      'service', 'operation', 'version', 'payloadDigest', 'stepId', 'params'))
-        if (step.get('service'),step.get('operation')) in (
-                ('github','merge_pull_request'),('registry','register_merge')):
-            from .composite_contract import expand_composite
-            from ..integrations.registry_contracts.source_lineage_contract import proposal
-            p=proposal(step['params']['proposal'])
-            expansion=expand_composite('release','merge_and_register',step['parentId'],p)
-            ordinal=step['ordinal']
-            need(type(ordinal) is int and 0<=ordinal<2 and expansion['steps'][ordinal]==step,
-                 'MERGE_CONTEXT_PAYLOAD_CHANGED')
-            coord=_coordinate((actor,'release','merge_and_register',parent_target))
-            raw=self._rows.get((coord,(p['repository'],step['service'],step['operation'])))
-            need(raw is not None,'MERGE_CONTEXT_SCOPE_DENIED')
-            row=loads_strict(raw)
-            need(row['repository']==p['repository'] and row['definitionDigest']==step['definitionDigest'],
-                 'MERGE_CONTEXT_SCOPE_DENIED')
-            return row
-        need(step.get('service') == 'registry'
-             and type(step.get('operation')) is str
-             and type(step.get('version')) is int and step['version'] == 1,
-             'COMPOSITE_CONTEXT_STEP_DENIED')
-        op = next((p for p, c in _GROUP_CHILD.items() if c == step['operation']), None)
-        need(op is not None, 'COMPOSITE_CONTEXT_RECIPE_DENIED')
-        params = validate_params(step['operation'], step['params'])
-        need(digest(params) == step['payloadDigest'], 'COMPOSITE_CONTEXT_PAYLOAD_CHANGED')
-        coord = _coordinate((actor, 'registry', op, parent_target))
-        raw = self._rows.get((coord, subject_key(params['subject'])))
-        need(raw is not None, 'COMPOSITE_CONTEXT_SCOPE_DENIED')
-        row = loads_strict(raw)
-        # Exact enrolled subject spelling is retained (no aliases).
-        need(row['subject'] == params['subject']
-             and row['definitionDigest'] == step['definitionDigest'],
-             'COMPOSITE_CONTEXT_SCOPE_DENIED')
-        return row
+from ..integrations.registry_contracts.semantic_wire import (
+    ContextGrant, MergeContextGrant, ContextEnrollment,
+)
 
 
 @dataclass(frozen=True)
@@ -227,9 +83,114 @@ class ContextAdmission:
             return Admission(child, True, guard.hard_floor, generation)
 
 
+class ReviewedEnrollmentAddition:
+    """Finite exact old/new enrollment relation, independent of domain scope.
+
+    Only the protected owner release builder may supply the independently
+    pinned review; no request DTO, live policy editor or wildcard.
+    """
+    def __init__(self, *, previous_context, previous_semantic, review, expected_digest):
+        from .semantic_enrollment import SemanticEnrollment
+        need(type(previous_context) is ContextEnrollment
+             and type(previous_semantic) is SemanticEnrollment,
+             'COMPOSITE_ENROLLMENT_PREDECESSOR_REQUIRED')
+        fields(review, ('schemaVersion','checkpoint','proposal','task','actionRevision',
+                       'predecessorAuthorityDigest','successorAuthorityDigest',
+                       'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'))
+        hex_id(expected_digest,64)
+        need(type(review['schemaVersion']) is int and review['schemaVersion']==1
+             and digest(review)==expected_digest
+             and review['task']=='registry-ordinary-release-ready-20261130',
+             'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        for k in ('predecessorAuthorityDigest','successorAuthorityDigest',
+                  'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'):
+            hex_id(review[k],64)
+        self._review=canonical(review)
+        self.previous_context=previous_context
+        self.previous_semantic=previous_semantic
+        self.sha=expected_digest
+
+    def validate(self, predecessor, enrollment, semantic, scope, successor_digest):
+        from .semantic_enrollment import SemanticEnrollment
+        review=loads_strict(self._review)
+        old_scope=predecessor.scope_binding
+        need(type(semantic) is SemanticEnrollment and type(old_scope) is dict
+             and old_scope.get('compositeContext')==self.previous_context.sha
+             and old_scope.get('semanticScope')==self.previous_semantic.sha
+             and predecessor.sha==review['predecessorAuthorityDigest']
+             and successor_digest==review['successorAuthorityDigest']
+             and predecessor.sha!=successor_digest
+             and enrollment.sha==review['contextDigest'] and semantic.sha==review['semanticDigest']
+             and scope=={**old_scope,'compositeContext':enrollment.sha,'semanticScope':semantic.sha},
+             'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        return enrollment_addition_coordinates(self.previous_context,self.previous_semantic,enrollment,semantic)
+
+
+def enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic):
+    """Common finite additive scope relation, also used before owner review."""
+    old_context=previous_context.metadata()['grants']
+    old_semantic=previous_semantic.metadata()['grants']
+    new_context=enrollment.metadata()['grants']
+    new_semantic=semantic.metadata()['grants']
+    def rows(values):return {canonical(row) for row in values}
+    need(rows(old_context)<=rows(new_context) and rows(old_semantic)<=rows(new_semantic)
+         and (rows(old_context)!=rows(new_context) or rows(old_semantic)!=rows(new_semantic)),
+         'COMPOSITE_ENROLLMENT_NOT_ADDITIVE')
+    # No new identities or repositories in this finite upgrade.
+    principals={row['actor'] for row in old_semantic}
+    repositories={row['subject']['repository'] for row in old_semantic}
+    need(all(row['actor'] in principals and row['subject']['repository'] in repositories
+             for row in new_semantic)
+         and all(row['parent'][0] in principals and row['child'][0] in principals
+                 and row.get('repository',row.get('subject',{}).get('repository')) in repositories
+                 for row in new_context),'COMPOSITE_ENROLLMENT_IDENTITY_CHANGED')
+    return previous_semantic.coordinates()
+
+
+def project_enrollment_review_authority(incumbent, *, expected_predecessor_digest,
+        previous_context, previous_semantic, enrollment, semantic):
+    """Exact preimage of the installed authority digest, never a grant.
+
+    The protected owner caller independently verifies the sealed old
+    composition and stored authority digest. Hash the same admission DTO
+    as PolicyAdmission; existing baseline/choices remain byte-exact.
+    """
+    from .owner_policy_engine_v2 import _coordinate
+    fields(incumbent,('baseline','choices','scope'))
+    hex_id(expected_predecessor_digest,64)
+    need(digest(incumbent)==expected_predecessor_digest
+         and type(incumbent['scope']) is dict
+         and incumbent['scope'].get('compositeContext')==previous_context.sha
+         and incumbent['scope'].get('semanticScope')==previous_semantic.sha,
+         'COMPOSITE_INCUMBENT_AUTHORITY_CHANGED')
+    old_coords=enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic)
+    baseline={_coordinate(tuple(k)):v for k,v in incumbent['baseline']}
+    choices={_coordinate(tuple(k)):v for k,v in incumbent['choices']}
+    need(incumbent['baseline']==[[list(k),v] for k,v in sorted(baseline.items(),key=lambda row:repr(row[0]))]
+         and incumbent['choices']==[[list(k),v] for k,v in sorted(choices.items())]
+         and all(type(v) is str and v in ('ALLOW','ASK','DENY','CONDITIONAL') for v in baseline.values())
+         and all(type(v) is list and v==sorted(set(v)) and 'DENY' in v
+                 and set(v)<={'DENY','ASK','ALLOW'} and k in baseline
+                 and (baseline[k]=='CONDITIONAL' or baseline[k] in v) for k,v in choices.items()),
+         'COMPOSITE_INCUMBENT_AUTHORITY_CHANGED')
+    semantic_coords=semantic.coordinates()
+    need(not any(k in baseline and k not in old_coords and k[1:3]!=('github','list_pull_requests')
+                 for k in semantic_coords),'SEMANTIC_LEGACY_COORDINATE_REUSE_DENIED')
+    enrolled=semantic_coords | {tuple(row[key]) for row in enrollment.metadata()['grants']
+                               for key in ('parent','child')}
+    for k in enrolled-set(baseline):
+        baseline[k]='DENY';choices[k]=['ALLOW','ASK','DENY']
+    need(enrolled<=set(choices),'COMPOSITE_SUCCESSOR_ADDITION_DENIED')
+    successor={'baseline':[[list(k),v] for k,v in sorted(baseline.items(),key=lambda row:repr(row[0]))],
+               'choices':[[list(k),v] for k,v in sorted(choices.items())],
+               'scope':{**incumbent['scope'],'compositeContext':enrollment.sha,'semanticScope':semantic.sha}}
+    need(digest(successor)!=expected_predecessor_digest,'COMPOSITE_ENROLLMENT_NOT_ADDITIVE')
+    return successor
+
+
 def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
                                scope_binding, expected_predecessor_digest,
-                               expected_successor_digest, semantic_enrollment=None):
+                               expected_successor_digest, semantic_enrollment=None, expansion=None):
     """Validate a proposed additive epoch; does NOT install it.
 
     Real predecessor reconstruction, historical epoch replay and owner
@@ -256,13 +217,19 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
              'SEMANTIC_SCOPE_PIN_CHANGED')
         semantic_coords=semantic_enrollment.coordinates()
         added_scope.add('semanticScope')
-    need(type(old_scope) is dict and not (set(old_scope)&added_scope)
-         and {k: v for k, v in scope_binding.items() if k not in added_scope} == old_scope,
-         'COMPOSITE_SUCCESSOR_SCOPE_CHANGED')
+    if expansion is None:
+        need(type(old_scope) is dict and not (set(old_scope)&added_scope)
+             and {k: v for k, v in scope_binding.items() if k not in added_scope} == old_scope,
+             'COMPOSITE_SUCCESSOR_SCOPE_CHANGED')
+        old_semantic_coords=set()
+    else:
+        need(type(expansion) is ReviewedEnrollmentAddition,'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        old_semantic_coords=expansion.validate(predecessor,enrollment,semantic_enrollment,
+                                               scope_binding,expected_successor_digest)
     old = dict(predecessor.baseline)
     old_choices = dict(predecessor.choices)
-    need(not any(k in old and k[1:3]!=('github','list_pull_requests') for k in semantic_coords),
-         'SEMANTIC_LEGACY_COORDINATE_REUSE_DENIED')
+    need(not any(k in old and k not in old_semantic_coords and k[1:3]!=('github','list_pull_requests')
+                 for k in semantic_coords),'SEMANTIC_LEGACY_COORDINATE_REUSE_DENIED')
 
     need(all(k in core.policies and core.policies[k] == v for k, v in old.items())
          and all(k in choices and frozenset(choices[k]) == v for k, v in old_choices.items()),

@@ -57,7 +57,7 @@ def _project_retained_profiles(gateway, registry, composition, *,
             and new_source_digest!=expected_gateway_source_digest
             and sc.digest(composition)==gateway['successorSha256']
             and composition['schemaVersion'] in expected_composition_versions
-            and composition['transition'] is False
+            and (composition['transition'] is False or 'enrollmentEdge' in composition)
             and (composition['frozenHandoff'] is None or (staged and composition['schemaVersion']==3))
             and nonce!=gateway['releaseNonce'],
             'R7_REGISTRY_CORRECTIVE_SOURCE_SEAL_CHANGED')
@@ -69,7 +69,8 @@ def _project_retained_profiles(gateway, registry, composition, *,
     ProtectedRegistrySuccessor(composition,source_digest=expected_gateway_source_digest)
     successor={**composition,'schemaVersion':composition['schemaVersion'] if composition['schemaVersion']==3 else 2,
                'retainedEnrollmentSourceDigest':composition.get(
-                   'retainedEnrollmentSourceDigest',expected_gateway_source_digest)}
+                   'retainedEnrollmentSourceDigest',expected_gateway_source_digest),
+               'transition':False}
     ProtectedRegistrySuccessor(successor,source_digest=new_source_digest)
     target_gateway={**gateway,'releaseNonce':nonce,'gatewaySourceDigest':new_source_digest,
                     'plannerKeySha256':peer_key_digest,'semanticFrameKeySha256':frame_key_digest,
@@ -82,6 +83,11 @@ def _project_retained_profiles(gateway, registry, composition, *,
 def _assert_retained_profile_pair(gateway,registry,composition):
     pins=registry['semantic']
     writer=registry['sourceWrite']
+    if 'enrollmentEdge' in composition:
+        sc.need(pins.get('enrollment')==_registry_enrollment_projection(composition),
+                'R7_REGISTRY_ENROLLMENT_PAIR_CHANGED')
+    else:
+        sc.need('enrollment' not in pins,'R7_REGISTRY_ENROLLMENT_PAIR_CHANGED')
     sc.need(gateway['instanceId']==registry['instanceId']
             and gateway['scopeDigest']==sc.digest(registry['scope'])
             and gateway['semanticProfileDigest']==pins['successorProfileDigest']
@@ -192,19 +198,29 @@ def _project_prepared_profiles(gateway,registry,composition,*,checked,final,ordi
                                  staged_companion_digest=composition['companionDigest'])
 
 
+def _registry_enrollment_projection(composition):
+    return {'sourceDigest':composition['retainedEnrollmentSourceDigest'],
+            'semantic':composition['semantic'],'semanticDigest':composition['semanticDigest'],
+            'context':composition['context'],'contextDigest':composition['contextDigest'],
+            'authorityDigest':composition['successorDigest'],'edge':composition['enrollmentEdge']}
+
+
 class ProtectedRegistrySuccessor:
     def __init__(self, value, *, source_digest):
         sc.need(type(value) is dict and type(value.get('schemaVersion')) is int
                 and value['schemaVersion'] in (1, 2, 3), 'R7_REGISTRY_SUCCESSOR_PROFILE_DENIED')
         retained = value['schemaVersion'] in (2,3)
         dynamic = value['schemaVersion']==3
+        expanded='enrollmentEdge' in value
+        sc.need(not expanded or dynamic,'R7_REGISTRY_RETAINED_ENROLLMENT_DENIED')
         fields = ('schemaVersion', 'repository', 'target', 'ownerPrincipal',
                   'context', 'contextDigest', 'semantic', 'semanticDigest',
                   'successorDigest', 'companionDigest', 'interlockDigest',
                   'transition', 'frozenHandoff', 'validatorRevision',
                   'impactBinding', 'buildPins', 'ciPolicy', 'ciPolicyDigest')
         sc.fields(value, fields + (('retainedEnrollmentSourceDigest',) if retained else ())
-                  + (('latestPin',) if dynamic else ()))
+                  + (('latestPin',) if dynamic else ())
+                  + (('enrollmentEdge',) if expanded else ()))
         sc.need(not dynamic or (value['latestPin'] is True and value['frozenHandoff'] is not None),
                 'R7_REGISTRY_SUCCESSOR_PROFILE_DENIED')
         sc.need(value['repository'] == REPOSITORY and type(value['transition']) is bool,
@@ -216,9 +232,19 @@ class ProtectedRegistrySuccessor:
             # No first transition or new authority epoch may use this path.
             # install_reviewed still requires the exact stored successor
             # authority, original history and both exact enrollment digests.
-            sc.need(enrollment_source == _RETAINED_288_ENROLLMENT_SOURCE
-                    and source_digest != enrollment_source and not value['transition'],
-                    'R7_REGISTRY_RETAINED_ENROLLMENT_DENIED')
+            if expanded:
+                sc.hex_id(enrollment_source,64)
+                sc.need(enrollment_source!=_RETAINED_288_ENROLLMENT_SOURCE
+                        and value['transition']==(source_digest==enrollment_source),
+                        'R7_REGISTRY_RETAINED_ENROLLMENT_DENIED')
+                from .semantic_enrollment import registry_enrollment
+                registry_enrollment(_registry_enrollment_projection(value),
+                    authority=value['successorDigest'],repository=value['repository'],
+                    target=value['target'],internal_actor=None)
+            else:
+                sc.need(enrollment_source == _RETAINED_288_ENROLLMENT_SOURCE
+                        and source_digest != enrollment_source and not value['transition'],
+                        'R7_REGISTRY_RETAINED_ENROLLMENT_DENIED')
         for name in ('target', 'ownerPrincipal'):
             sc.name(value[name])
         for pin in ('successorDigest', 'companionDigest', 'interlockDigest', 'ciPolicyDigest'):
@@ -230,7 +256,7 @@ class ProtectedRegistrySuccessor:
         handoff = value['frozenHandoff']
         if handoff is not None:
             handoff = startup_handoff(handoff)
-            sc.need(handoff['role'] == 'staged_target' and not value['transition']
+            sc.need(handoff['role'] == 'staged_target' and (not value['transition'] or expanded)
                     and handoff['interlockDigest'] == value['interlockDigest'],
                     'R7_REGISTRY_SUCCESSOR_PROFILE_DENIED')
         self._raw = sc.canonical(value)
@@ -244,6 +270,25 @@ class ProtectedRegistrySuccessor:
                 and all(row['subject']['repository'] == REPOSITORY
                         for row in self.semantic.metadata()['grants']),
                 'R7_REGISTRY_SUCCESSOR_PROFILE_DENIED')
+
+    def verify_enrollment_history(self, history):
+        config=sc.loads_strict(self._raw)
+        if 'enrollmentEdge' not in config:
+            sc.need(history.expansion is None,'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
+            return
+        expansion=history.expansion
+        sc.need(expansion is not None,'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
+        review=sc.loads_strict(expansion._review);edge=config['enrollmentEdge']
+        if history.delivery_sync is not None:
+            sc.need(history.delivery_sync['binding']['mergeSha']==edge['sourceReceipt']['sourceCursor'],
+                    'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
+        sc.need(edge['reviewDigest']==expansion.sha
+                and review['contextDigest']==self.context.sha
+                and review['semanticDigest']==self.semantic.sha
+                and review['successorAuthorityDigest']==config['successorDigest']
+                and review['predecessorAuthorityDigest']==edge['predecessorAuthorityDigest']
+                and review['proposal']['expectedSourceRevision']+1==edge['sourceReceipt']['sourceRevision'],
+                'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
 
     def _maintenance_gate(self, reader, config):
         transport = reader._semantic_transport
@@ -280,20 +325,29 @@ class ProtectedRegistrySuccessor:
             profile = reader._semantic_transport.profile()
         sc.need(profile.get('sourceDelivery') == expected and
                 (not dynamic or phase_pin()==expected['interlockDigest']), 'SOURCE_EVIDENCE_BINDING_CHANGED')
+        if 'enrollmentEdge' in config:
+            sc.need(profile.get('enrollmentDigest')==sc.digest(_registry_enrollment_projection(config)),
+                    'R7_REGISTRY_ENROLLMENT_PAIR_CHANGED')
+        else:
+            sc.need('enrollmentDigest' not in profile,'R7_REGISTRY_ENROLLMENT_PAIR_CHANGED')
         return expected
 
-    def inspect_existing_companion(self, reader, path):
+    def inspect_existing_companion(self, reader, path, *, before_activation=False):
         """Check the exact retained source or its untouched staged copy."""
         from .composite_preservation import inspect_staged_successor
 
         config = sc.loads_strict(self._raw)
         history = reader._policy_history
         sc.need(reader._successor_config is self and config['schemaVersion'] in (2,3)
-                and not config['transition'] and type(history) is ReviewedHistoryEvidence,
+                and (not config['transition'] or 'enrollmentEdge' in config)
+                and type(history) is ReviewedHistoryEvidence,
                 'R7_REGISTRY_SUCCESSOR_TRANSITION_REQUIRED')
+        sc.need(type(before_activation) is bool,'R7_REGISTRY_SUCCESSOR_TRANSITION_REQUIRED')
+        verify_history=history.verify_incumbent_storage if (before_activation and config['transition']
+            and 'enrollmentEdge' in config) else lambda db: history.verify_successor_storage(db, config['successorDigest'])
         return inspect_staged_successor(
             path, expected_digest=config['companionDigest'],
-            verify_history=lambda db: history.verify_successor_storage(db, config['successorDigest']),
+            verify_history=verify_history,
             require_empty=config['frozenHandoff'] is None)
 
     def checked_delivery(self, reader, *, expected_interlock_digest, incumbent_core=None,
@@ -349,10 +403,15 @@ class ProtectedRegistrySuccessor:
         if incumbent_core is not None:
             history = reader._policy_history
             sc.need(type(history) is ReviewedHistoryEvidence, 'R7_REGISTRY_SUCCESSOR_PROFILE_DENIED')
-            if config['transition']:
+            if config['transition'] and 'enrollmentEdge' not in config:
                 receipt['legacyCompanion'] = project_staged_companion(
                     incumbent_core, expected_digest=config['companionDigest'],
                     verify_history=history.verify_incumbent_storage, scratch_root=scratch_root)
+            elif config['transition'] and 'enrollmentEdge' in config and not running_source:
+                from .composite_preservation import inspect_staged_successor
+                receipt['existingCompanion']=inspect_staged_successor(incumbent_core,
+                    expected_digest=config['companionDigest'],
+                    verify_history=history.verify_incumbent_storage,require_empty=False,require_quiescent=True)
             else:
                 receipt['existingCompanion'] = self.inspect_existing_companion(reader, incumbent_core)
             sc.need(read_delivery() == delivery, 'SOURCE_EVIDENCE_BINDING_CHANGED')

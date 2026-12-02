@@ -135,7 +135,14 @@ class ActionCoreReleaseSourceTests(unittest.TestCase):
         self.assertLess(PS.index("function Complete-ActionCoreNetwork"),
                         PS.index("function Resume-Target"))
         self.assertNotIn("'--network','host'", PS)
-        self.assertNotIn("'--privileged'", PS)
+        # The frozen-probe fixture explicitly rejects privileged arguments.
+        # Keep the source-wide prohibition except for that exact negative
+        # assertion; no runtime command may contain the flag.
+        fixture = PS.split("function Assert-PairedReadOnlyFrozenProbeSelfTest {", 1)[1]
+        guard = "$Arguments -ccontains '--privileged' -or"
+        self.assertIn(guard, fixture.split("function Write-ReleaseTiming", 1)[0])
+        self.assertEqual(PS.count("'--privileged'"), 1)
+        self.assertNotIn("'--privileged'", PS.replace(guard, "", 1))
 
     def test_contract_is_source_only_no_auto_provision(self):
         doc = (ROOT / "docs/ACTION-CORE-NETWORK-ISOLATION.md").read_text()

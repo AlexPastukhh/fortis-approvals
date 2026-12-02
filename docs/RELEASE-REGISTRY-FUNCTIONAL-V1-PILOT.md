@@ -3010,3 +3010,283 @@ No live retirement, root provision, new accounting or new Check is implied
 by these source changes. The targeted source-only Registry/ingress/mount
 suite and isolated PowerShell returned-branch guard passed; owner package
 generation, exact-head CI and actual Windows proof remain required.
+
+### Ordinary successor: confined frozen probe correction (local, not installed)
+
+The accepted #298 NORMAL pair remains the operational baseline. Its
+successful recovery used an isolated read-only probe; the ordinary shared
+Resume-Target still executed the frozen probe in the writable candidate.
+The correction moves that same frozen-probe implementation to an exact
+admitted candidate's temporary read-only helper, sharing its network and
+mounting only the nine required named volumes read-only. The existing
+Python witness, mount identity, authority, phase, reservation and
+activation checks are unchanged. No general RW admission, new credential,
+policy, or retained recovery resource cleanup is introduced.
+
+The PowerShell SelfTest exercises the helper's arguments and fail-closed
+scope; the focused Python composition test calls the real reviewed
+delivery and mount admission against a real fixture directory with
+simulated OS mount metadata and peer responses. RW and inode drift deny
+before the upstream call; exact RO succeeds. Local PS7 substitutes
+Windows serialization and Docker execution; it is not Windows/live
+acceptance. This is a local corrective checkpoint, not a release-ready
+claim: the ordinary pre-STOP probe now shares the confined RO helper and
+executes the checked target image using the admitted running source network
+and retained materials. It verifies source activation, committed phase,
+profile and effective catalog, the target configuration and the exact
+retained probe set; the staged probe remains mandatory. Preflight precedes
+new attempt directory/record creation, with the original final GO and state
+recheck retained. A previously stopped APPLY_STOP source is a recovery
+observation, not a successful preflight. Mirror failures have bounded
+classification without raw exception text or automatic retry. Source-only
+fixtures do not prove future target networking. Ordinary material producer/
+recovery, actual scoped semantic admission, exact-head CI and Windows
+PS5.1/host acceptance remain separate applicable requirements. Do not repeat D291 or block unrelated native
+development on optional delivery performance improvements.
+
+
+### Functional Board and maintenance projection (local, not installed)
+
+The semantic maintenance aggregate now includes each exact hold subject,
+so the existing Gateway scope check and Board can consume the local
+Registry projection. A hidden hold still denies/withholds aggregate
+information; candidate restrictions are not a proof of effective policy.
+Board summary counts only the loaded accessible rows, labels partial or
+unavailable data, and supports selection of eligible visible components.
+Component detail/history uses the typed reads and bound continuation
+cursor. Begin/report displays the exact per-component source and preview;
+group reports retain separate contexts, outcomes, observations and
+evidence. Owner reports do not set technical Installed or close protected
+holds. The planner displays pins, affected nonselected targets, conflict
+windows and check outcomes; it has no deployment authority.
+
+Local Python Core/Registry ingress tests and Node DOM/transport fixtures
+cover these changes, not actual owner browser or host acceptance. The
+retained narrow semantic enrollment cannot admit a merge affecting an
+unenrolled subject even when the parent coordinate is ASK. Ordinary
+material projection retains the existing authority; a separate reviewed
+additive authority/source-accounting transition is required if the exact
+incumbent enrollment cannot admit the candidate. Do not merge to create a
+source gap, override DENY, reuse historical bootstrap authorizations, or
+claim that a local fixture proves the required transition. The existing
+owner controller remains the only protected host-effect route.
+
+### Finite enrollment transition and ordinary preparation (local partial)
+
+The existing protected copy and event-journal mechanisms now distinguish a
+single reviewed enrollment edge from MERGE/EXTERNAL_MERGE: the edge is
+restricted to the retained #298 base and revision 11, binds exact pre-review,
+post-merge evidence and predecessor/successor authority, and has no invented
+Core parent. Authorization additions preserve old grants and policy epochs;
+new coordinates default to DENY. The domain catalog/profile is unchanged.
+The sealed history can reconstruct the first and second authority epochs.
+Ordinary preparation functions build exact inactive Gateway and Registry
+material and verify it against the existing consumer. Proven pre-effect
+submit denial releases the UI lock; an ambiguous outcome retains the UUID.
+
+Isolated SQLite and Git fixtures exercise these pieces, not an actual
+owner-authorized next PR or live copy. The first expanding delivery still
+requires a composed protected host transition in the existing controller.
+The ordinary consumer test begins with an already-accounted state; the
+unchanged incumbent #298 cannot account that edge via its live writer.
+Ordinary Return requires matching holds on the original journal, not
+holds invented from the target clone. Do not publish a new anchor or
+substitute that clone for the incumbent. The original #298 runtime can
+only resume without a matching freeze hold under a committed NORMAL pin
+for its own generation. A finite pre-activation cancellation must therefore
+prove both pairs excluded, no activation, the untouched original and the
+exact attempted edge, before publishing a new monotonic original-generation
+NORMAL record. The current ordinary RECOVERY_HOLD Return is not that path.
+Do not broaden generic phase transitions or use a fabricated completion.
+The limited first-expansion cancellation contract and actual publication
+helper now preserve the original wire format and monotonic anchor.
+The offline first-pair producer accounts revision 12 and exact paired
+begins only on the separately fenced clone; first Registry and Gateway
+material producers seal from the retained original NORMAL, including the
+additional enrollment evidence. Isolated fixtures exercise the real
+journal, seals, original #298 startup gate and real Python publisher;
+the PowerShell publisher reconciles lost publish, host commit and
+projection commit ACKs with fixture host records and the real helper.
+A fresh attempt after cancellation retains the same edge receipt, uses
+new begin IDs, and refuses a changed original checkpoint. These are
+component-level/local results, not an owner-authorized host operation.
+The existing controller now has a first-expansion Check/Prepared/Return
+route selected by the exact protected enrollment record. Check binds the
+reviewed edge and the original receipt; Prepared stops both originals,
+produces and reads back the clone and both final materials under NORMAL,
+then uses the existing monotonic publication and receiver. The stopped
+Gateway proof checks the activation marker, exact original receipt,
+companion, and actual Core history: either unchanged predecessor or exactly
+one expected epoch with all other logical rows and effects unchanged.
+Return resumes the original images and volumes, not the candidate. Retained
+cancelled containers qualify only as exact stopped RO holders; the original
+completed release remains distinct from the cancellation chain.
+Local PS7 orchestration fixtures exercise prepare/Return, lost material
+ACKs, drift refusal and retained history; physical actions are mocked.
+The pre-merge review-content helper independently checks the exact head
+bundle, retained catalog, pinned validator/action, and CI bindings without
+inventing a merge or granting authority. Owner approval and post-merge
+evidence remain separate. Expanding Apply uses the existing upstream RO GET
+before STOP, but only against the active original with exact committed NORMAL
+and no holds. Check and final Registry material read back the validator,
+socket and delivery-evidence roots; their readiness must not be assumed
+before merge. The actual AttemptRecord dispatcher rejects Resume of Prepared
+without a Gateway candidate; pre-publication Return and repeated readback
+were exercised with simulated host/service observations, including lost
+start ACK. Full stopped-Gateway receipts were exercised with real cloned
+Core history and a real authority epoch installation; an unrelated provider
+receipt is rejected. A linked isolated PS7 fixture now drives the actual
+controller material adapters, receiver, publisher, advancing Return and fresh
+Check/Prepared with the same edge and new attempt/generation/nonce. Actual
+SQLite receipt/authority installation and journal readback, extra-effect
+STOP, lost publish/commit ACK reconciliation and original #298 startup
+contract under committed NORMAL pass. Physical Docker, host ACL/durability,
+holder/admission and transport observations are fixture boundaries, not
+Windows acceptance. The passive PreviewEnrollment owner action binds exact
+head bundle/CI, prospective roots, sealed incumbent admission and independently
+read authority witness; a separate owner decision and actual post-merge
+provider evidence are required. Gateway/Registry preview adapter tests pass.
+Full Windows 5.1 action execution, actual owner preimage/review, both original
+service restarts and actual activation/Backup/Promote remain unverified.
+The cancellation contract validates
+evidence bindings, not the authenticity of fencing/activation observations;
+no ordinary Return dispatch or unverified caller proof is permitted.
+
+The expanded protected runtime profile now pins the exact reviewed semantic
+and contextual enrollment, second policy epoch and revision-12 source
+receipt. The private receiver independently enforces exact repository and
+subject admission, actor provenance, contextual group membership/operation
+IDs and effect-time maintenance reservation before journal append. The
+receiver supplies recordedAt. Mandatory paired State Freeze windows remain
+controller-only; ordinary semantic begin cannot create their holds.
+Ordinary successors of the expanded profile retain the four pinned enrollment
+evidence files and authority/history, with transition disabled. Local
+producer/consumer, scoped denial, readback and group atomicity fixtures do
+not replace actual protected owner review, host writer exclusion or live
+acceptance. The shared scope and composite data contract and common
+maintenance gate are imported through the exact existing Registry image
+COPY closure, without copying the Gateway policy engine or executor.
+The unchanged conservative Impact matcher also matches the shared private
+wire contract to the separate publisher build unit. This requires truthful
+candidate Impact coverage, not publisher activation or a catalog migration.
+The local linked Return evidence is accepted in its proved scope; actual
+acceptance remains separate. Publication of source for review/CI is an
+independent gate, not conditional on already having its future PR/CI/images.
+No merge or functional acceptance is implied.
+
+#### Owner readback and ordinary preparation entrypoints (local candidate)
+
+The existing controller's ReadEnrollmentAdmission action, with explicit
+ConfirmWorkerQuiescent, compiles the retained #298 admission inside the exact
+incumbent image in disposable scratch. It intercepts the real builder before
+authority installation or listener creation. The sealed predecessor history
+and finite first-addition projection are compared against the independently
+read incumbent Core, owner, companion and committed NORMAL/checkpoint;
+receipt and source must remain unchanged. It saves the full preimage to a
+private owner ACL record and emits only its path, file digest, authority
+digest and deploymentAuthorized=false. This is not a policy edit or grant.
+PreviewEnrollment consumes that separately pinned record; the protected
+preview input must not supply a second incumbentAdmission. Fresh protected
+readback is mandatory on drift. The first actual Windows readback stopped
+in the shared Assert-OnlyWriter guard at the publisher-mount preflight:
+Docker bind/tmpfs mount DTOs may omit Name under StrictMode. The source
+correction reads that optional field explicitly, retains named-volume and
+exact/ancestor/descendant Source alias detection, and rejects malformed
+unnamed mounts or missing/non-boolean RW. The real batch-parser SelfTest
+covers the absent-property DTO, unrelated mounts, writable aliases,
+read-only aliases and the exact allowed writer. That correction passed exact
+source CI; the second authorized Windows readback progressed to the scratch
+runtime replay and stopped at ADMISSION_REPLAY_RUNTIME_CHANGED. The replay
+helper used /run/r7-machine-powershell, whereas the incumbent loader reads
+only /run/fortis-machine-powershell. The source correction uses the existing
+fixed loader path, without changing volume identity, read-only/no-copy mode
+or the replay predicates. The mandatory ordinary adapter fixture now calls
+the actual admission controller with synthetic host observations, checks
+all mount arguments against loader paths and exercises the real optional
+loaders on synthetic roots for all four presence combinations (machine TLS
+transport stubbed). This is not an actual host replay or admission record.
+Fresh exact-head CI and a separately authorized protected Windows readback
+remain required; both failed checkouts and their records are retained.
+
+The first enrollment's immutable premerge review retains its complete Core
+authority witness, including coreHistoryDigest. The required postmerge
+source-only native update_main_from_pr must complete before Check. Check
+derives a separate delivery witness from the original protected source:
+exact reviewed request/event prefix, unchanged policy/choices/epochs, and
+one exact native sync suffix for the independently verified PR/base/head/
+merge and mergedAt, with the original EXECUTED request, matching DONE job,
+original canonical receipt and clean main at the exact merge. No invented
+sync receipt, unrelated request, unresolved effect or drift is admissible.
+This is the finite first-enrollment verifier, not the historical D291
+continuation or another source-accounting operation.
+
+The protected postmerge input is fortis-first-enrollment-input-v2. Its
+authorityWitness remains the original preview output; it may not contain
+a caller-supplied deliverySync. Check seals the derived sync proof and
+deliveryWitnessDigest in the existing protected record/attempt. Material
+production, exact authority epoch installation, preactivation re-entry
+and Return re-read the actual original/clone against these pins. After
+activation and on later ordinary successors, retain the immutable cutover
+proof and original sync receipt plus the existing historical policy replay;
+lawful post-activation work must not be mistaken for preactivation drift.
+Retain existing publisher and machine-shell identities and their exact protected
+mount digests; premerge candidate readback must match. No new publisher mount,
+activation, release or grant. The previous authority cannot be preserved by
+silently dropping an already-admitted identity. Any unexpected preactivation change
+is STOP, never a replacement of the premerge owner review. The isolated
+linked test executes native Core/worker/Git sync, Check, material, epoch
+reopen and advancing Return; provider and physical host facts are fixtures,
+not actual acceptance. The base offline suite does not set the opt-in PS7
+fixture flags; Release Validation V1 now invokes the linked cases as a
+mandatory isolated exact-event-HEAD gate through the existing Source CI
+test-source.sh entrypoint, separate from authoritative Release Impact.
+
+
+PrepareOrdinary consumes a separately authorized, already-provisioned inactive
+nonce and both exact source images, peer/frame key digests and worker
+quiescence. Source must be the healthy admitted NORMAL pair with the requested
+source already accounted and both verified Desired records. It first reads
+both roles' root identities and keys, refuses aliases, then produces only the
+two prepared profiles via the existing producers and verifies their readback
+and ordinary compatibility, original receipt and phase. It never creates
+volumes, changes phase or starts either service. Partial inactive writes
+are STOP/retain, not an automatic cleanup or retry. Output is not Check or
+Apply authorization. Fresh existing Check and separately approved Apply,
+Backup and Promote remain required. PS7 orchestration and real isolated
+producer/compiler tests are not physical Windows acceptance.
+
+Board selection is retained across pages and filters in a single exact
+snapshot. Snapshot drift or duplicate subjects clears stale selection and
+requires a fresh read. Single-row begin/report use the same local preview and
+admission flow as batch selection; mandatory paired holds remain controller
+only. Browser/actual scoped access acceptance remains open.
+
+### Docker inspect metadata at the owner controller boundary
+
+On the #299 premerge candidate, Docker omitted the empty Registry image
+Entrypoint field. The build helper initially stopped; after its separate
+recovery, the actual owner PreviewEnrollment also stopped because the
+controller inherited StrictMode from the launcher. The owning shared guard
+now admits only omitted, null or a genuinely empty array on valid Config
+objects, never filtered falsey entries or malformed scalars. All affected
+Preview, Check, ordinary preparation and recovery image guards and the
+corrective container guard use the same check; the latter and the common
+public projection also check optional CapAdd. Structural public inspection
+permits absent Health for a non-healthy/created container, without changing
+the Python live healthy or required healthcheck policy. No scope, policy,
+Dockerfile or workflow change. The existing mandatory PS5.1 source fixture
+exercises real JSON DTOs through the controller functions under inherited
+StrictMode; target host Preview and exact-head CI remain separate proofs.
+
+The prior owner admission, premerge images and inactive roots are historical
+evidence at the accepted observation, not proof for the next exact revision.
+Native publication appends Core requests/events; the original admission
+witness includes their full digest. Retain the original record and obtain a
+fresh protected admission observation after the exact publication if the
+full witness changed; verify unchanged authority/choices/companion/phase
+and exact authorized publication suffix, never edit the old witness or
+suppress the equality check. New image revisions and exact reviewed-head
+bundle are required; reuse of inactive roots/keys is conditional on their
+exact identity, content, permissions, no holders/effects, current receipts
+and separate owner approval. No repeat provisioning by default, no retag as
+new source, no owner-review proof, no merge authorization.

@@ -201,6 +201,83 @@ class SemanticAccessTests(fixture.LineageFixture,unittest.TestCase):
         self.assertEqual(out['state'],'EXECUTED')
         self.assertEqual(self.component()['activeAttempt']['attemptId'],q['requestId'])
 
+    def test_active_hold_read_owner_and_machine_scope_and_no_core_effect(self):
+        q=self.query('begin_release',self.params())
+        status,out=self.http('/v1/actions',q)
+        self.assertEqual((status,out['state']),(202,'PENDING'))
+        row=self.core._read(q['requestId'])
+        self.core.owner_decide(q['requestId'],'approve',
+            self.owner.proof(q['requestId'],row['fingerprint'],'approve'))
+        self.assertIsNotNone(self.component()['activeAttempt'])
+        read=self.query('get_maintenance_status',{'repository':self.scope['repository']})
+        before=self.core.owner_list(pending=False)
+        owner=self.http(PREFIX+'/read',read,owner=True)
+        machine=self.http('/v1/reads',read)
+        self.assertEqual(owner[0],200)
+        self.assertEqual(machine[0],200)
+        self.assertEqual(owner[1]['data'],machine[1]['data'])
+        data=machine[1]['data']['data']
+        self.assertEqual(data['status'],'NORMAL')
+        self.assertEqual(data['holds'][0]['subject'],self.subjects[0])
+        self.assertEqual(data['holds'][0]['attemptId'],q['requestId'])
+        self.assertEqual(before,self.core.owner_list(pending=False))
+        # A hold hidden at the Gateway boundary must not be leaked.
+        self.hidden.add(self.subjects[0]['targetId'])
+        denied=self.http('/v1/reads',read)
+        self.assertEqual(denied[0],403)
+        self.assertNotIn('data',denied[1])
+        # A narrower service-side view deliberately withholds all aggregates.
+        self.hidden.clear()
+        self.service.authorize=lambda a,op,s:s.get('targetId')!=self.subjects[0]['targetId']
+        restricted=self.http('/v1/reads',read)
+        self.assertEqual(restricted[0],200)
+        partial=restricted[1]['data']['data']
+        self.assertEqual(partial['status'],'UNKNOWN')
+        self.assertIsNone(partial['holds'])
+        self.assertIsNone(partial['blockedOperations'])
+
+    def test_narrow_enrollment_cannot_merge_scope_expanding_edge(self):
+        from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+        repo=self.scope['repository']
+        coord={'actor':'owner-actor','service':'release',
+               'operation':'merge_and_register','target':'scope'}
+        grants=[{**coord,'subject':{'repository':repo}},
+                {**coord,'subject':self.subjects[0]}]
+        source='9'*64
+        envelope={'schemaVersion':1,'sourceDigest':source,
+                  'grants':sorted(grants,key=sc.canonical)}
+        enrollment=SemanticEnrollment(grants,source_digest=source,
+                                      expected_digest=sc.digest(envelope))
+        self.access.grant=enrollment.allows
+        allowed=self.query('merge_and_register',self.pr,service='release')
+        self.assertEqual(self.access.authorize('owner-actor',allowed,read=False),'ASK')
+        proposal=self.merge(targets=[{'subject':s,'actions':['image-rebuild']}
+                                     for s in self.subjects])['proposal']
+        denied=self.query('merge_and_register',proposal,service='release')
+        before=self.domain.snapshot()
+        status,out=self.http(PREFIX+'/submit',denied,owner=True)
+        self.assertEqual(status,403)
+        self.assertEqual(out,{'error':'POLICY_DENIED','requestId':denied['requestId'],'preEffect':True})
+        self.assertEqual(self.provider.calls,0)
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        self.assertEqual(self.domain.snapshot(),before)
+
+    def test_submit_error_pre_effect_vs_existing_durable_request(self):
+        q=self.query('begin_release',self.params())
+        self.ready=False
+        status,out=self.http(PREFIX+'/submit',q,owner=True)
+        self.assertEqual(status,403)
+        self.assertEqual(out,{'error':'PROVIDER_UNAVAILABLE','requestId':q['requestId'],'preEffect':True})
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        self.ready=True
+        status,out=self.http(PREFIX+'/submit',q,owner=True)
+        self.assertEqual((status,out['state']),(200,'PENDING'))
+        self.ready=False
+        status,out=self.http(PREFIX+'/submit',q,owner=True)
+        self.assertEqual(status,403)
+        self.assertNotIn('preEffect',out)
+        self.assertEqual(self.core._read(q['requestId'])['state'],'PENDING')
+
     def test_discovery_dedup_terminal_rejection_no_auto_reproposal(self):
         status,first=self.http(PREFIX+'/discover',{},owner=True)
         self.assertEqual(status,200)
