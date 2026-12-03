@@ -592,6 +592,15 @@ class ReviewedRegistrySuccessor:
         need(type(provider) is NativeMergeProvider and provider.reader.adapter is native['adapter']
              and provider.discovery.repository==self.repository,
              'SUCCESSOR_NATIVE_COMPOSITION_REQUIRED')
+        # Retained policy can already name release.merge_and_register.
+        admission=ContextAdmission(core,self.context,guard=self.provider_guard)
+        merge_binding=TransportMergeRegisterBinding(provider=provider,registry=self.transport,
+                         admission=admission.admit,effect_guard=self.effect_guard,gate=self.gate,
+                         policy_authority_digest=self.successor_digest)
+        merge=MergeRegisterAdapter(binding=merge_binding)
+        merge_binding.adapter=merge
+        merge.core=core
+        core.adapters['release']=merge
         # Keep the independently reconstructed incumbent policy and source
         # coordinates. New exact coordinates start DENY for owner review.
         current = PolicyAdmission(core, incumbent_choices, scope_binding=incumbent_scope)
@@ -639,19 +648,14 @@ class ReviewedRegistrySuccessor:
 
         core.bind_maintenance(self.gate)
         transport=MaintenanceRegistryTransport(self.transport,self.gate,preflight=preflight)
-        admission=ContextAdmission(core,self.context,guard=self.provider_guard)
         group_binding=RegistryGroupBinding(transport=transport,admission=admission.admit,
                          provenance=provenance,profile_digest=self.profile_digest)
         single=RegistrySingleAdapter(transport,authorize=scoped,provenance=provenance,
                          profile_reader=self.transport.profile_digest,ordinary=core.adapters['registry'])
         group=GroupAdapter(binding=group_binding,ordinary=single)
-        merge_binding=TransportMergeRegisterBinding(provider=provider,registry=self.transport,
-                         admission=admission.admit,effect_guard=self.effect_guard,gate=self.gate,
-                         policy_authority_digest=self.successor_digest)
-        merge=MergeRegisterAdapter(binding=merge_binding)
-        group_binding.adapter,merge_binding.adapter=group,merge
-        group.core=merge.core=single.core=core
-        core.adapters.update(registry=group,release=merge)
+        group_binding.adapter=group
+        group.core=single.core=core
+        core.adapters['registry']=group
         scope={**incumbent_scope,'compositeContext':self.context.sha,'semanticScope':self.semantic.sha}
         core.install_reviewed(history=history,enrollment=self.context,
             semantic_enrollment=self.semantic,choices=choices,scope_binding=scope,

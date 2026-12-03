@@ -9021,7 +9021,15 @@ function Admit {
         }
         $Expected.allowPendingActionNetwork=$true
     }
-    if($P.restartPolicy -ceq 'unless-stopped'){
+    # Staged/legacy DTOs intentionally omit restartPolicy. Only the exact
+    # promoted-primary value enters the existing normalization branch.
+    $PrimaryRestart=if($P -is [Collections.IDictionary]){
+        $P.Contains('restartPolicy') -and $P['restartPolicy'] -ceq 'unless-stopped'
+    }else{
+        $RestartField=$P.PSObject.Properties['restartPolicy']
+        $null -ne $RestartField -and $RestartField.Value -ceq 'unless-stopped'
+    }
+    if($PrimaryRestart){
         # The already deployed immutable image still validates the original
         # review name and restart=no. Admit the exact primary rename/policy
         # explicitly, then normalize only those two public fields for the
@@ -9081,6 +9089,68 @@ function Admit {
         }
     }
 }
+function Assert-AdmitRestartPolicySelfTest {
+    $RunId='a'*32
+    $PilotName='fortis-github-pilot-'+$RunId
+    $Runtime=[ordered]@{
+        runId=$RunId;pilotId=('b'*64);pilotName=$PilotName;image=('sha256:'+('c'*64))
+        extensionsConfig='';releaseNonce='';stateVolume='fixture-state';tokenVolume='fixture-token'
+        owner='fixture';repository='fixture';filePrBranch='';ciReads=$false;nativeWorktree=$false
+        requiredWorkflows='';bootstrapTask='';vaultVolume=''
+    }
+    $Container=[pscustomobject]@{
+        Id=$Runtime.pilotId;Name='/'+$PilotName;State=@{Status='created'}
+        Config=@{Labels=@{'io.fortis.review-update'=$RunId}}
+        HostConfig=@{RestartPolicy=@{Name='no';MaximumRetryCount=0}}
+    }
+    $Observed=@{count=0;payload=$null}
+    function Public-Inspect($C){
+        [pscustomobject]@{Name=$C.Name;Config=@{Env=@()}
+            HostConfig=@{RestartPolicy=@{Name=$C.HostConfig.RestartPolicy.Name;MaximumRetryCount=0}}}
+    }
+    function State-Helper($Payload){
+        if($Payload.action -cne 'admit'){throw 'RELEASE_RESTART_POLICY_SELFTEST_SCOPE'}
+        $Observed.count++
+        $Observed.payload=$Payload
+    }
+
+    $RoundTrip=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Runtime -Compress)
+    foreach($Staged in @($Runtime,$RoundTrip)){
+        Admit $Container $Staged -AllowUnhealthy
+        if($Observed.payload.expected.name -cne $PilotName -or
+           $Observed.payload.container.Name -cne ('/'+$PilotName) -or
+           $Observed.payload.container.HostConfig.RestartPolicy.Name -cne 'no'){
+            throw 'RELEASE_STAGED_RESTART_POLICY_SELFTEST_FAILED'
+        }
+    }
+
+    $Primary=[ordered]@{originalPilotName=$PilotName;restartPolicy='unless-stopped'}+$Runtime
+    $Primary.pilotName='fortis-gateway'
+    $Container.Name='/fortis-gateway'
+    $Container.State.Status='running'
+    $RoundTrip=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Primary -Compress)
+    foreach($Record in @($Primary,$RoundTrip)){
+        $Container.HostConfig.RestartPolicy.Name='unless-stopped'
+        Admit $Container $Record
+        if($Observed.payload.expected.name -cne $PilotName -or
+           $Observed.payload.container.Name -cne ('/'+$PilotName) -or
+           $Observed.payload.container.HostConfig.RestartPolicy.Name -cne 'no'){
+            throw 'RELEASE_PRIMARY_RESTART_POLICY_SELFTEST_FAILED'
+        }
+
+        $Container.HostConfig.RestartPolicy.Name='always'
+        $Rejected=$false
+        try{Admit $Container $Record}
+        catch{
+            if($_.Exception.Message -cne 'PRIMARY_RUNTIME_IDENTITY_MISMATCH'){throw}
+            $Rejected=$true
+        }
+        if(-not $Rejected){throw 'RELEASE_INVALID_RESTART_POLICY_SELFTEST_FAILED'}
+    }
+    if($Observed.count -ne 4){throw 'RELEASE_RESTART_POLICY_SELFTEST_SCOPE'}
+    Write-Host 'FORTIS_RELEASE_ADMIT_RESTART_POLICY_SELFTEST_PASS'
+}
+
 function Admit-Source {
     param($C,$Source)
     # Mandatory before EACH source admission, including the final pre-stop
@@ -10776,6 +10846,7 @@ if($Action -eq 'SelfTest'){
     Write-Host 'FORTIS_RELEASE_STATE_HELPER_WAIT_SELFTEST_PASS'
     Assert-BoundedReleaseJsonSelfTest
     Assert-OptionalActionCoreSelfTest
+    Assert-AdmitRestartPolicySelfTest
     Assert-Emergency-Promote-BindingSelfTest
     Assert-RegistryReturnSelfTest
     Assert-Registry288RecoveredProfileSelfTest
