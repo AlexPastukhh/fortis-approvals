@@ -31,10 +31,15 @@ CASES = (
      "test_successor_evidence.ImpactTests.test_expanding_controller_linked_manual_forward"),
     ("expanding_return", "Finite expanding sync, Check, staged Return and fresh attempt",
      "test_successor_evidence.ImpactTests.test_expanding_controller_linked_staged_return"),
+    ("expanding_startup_replay", "Gateway startup restores retained merge-and-register authority",
+     "test_successor_evidence.ImpactTests.test_expanding_gateway_startup_restores_retained_merge_register_policy"),
 )
 # Milestones are emitted only after the real linked assertions. A green
 # unittest exit alone cannot hide a missing linked stage.
 MILESTONES = {
+    "expanding_startup_replay": (
+        ("Production composition restores exact retained policy", "EXPANDING_STARTUP_RETAINED_POLICY_PASS"),
+    ),
     "expanding_forward": (
         ("Native sync and drift rejection", "LINKED_NATIVE_SYNC_AND_DRIFT_DENIAL_PASS"),
         ("Check", "LINKED_POST_SYNC_CHECK_PASS"),

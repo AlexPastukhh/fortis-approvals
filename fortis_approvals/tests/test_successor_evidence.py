@@ -2828,6 +2828,7 @@ class ImpactTests(unittest.TestCase):
                 self.assertEqual(staged_core.authority.choices[parent],core.authority.choices[parent])
                 self.assertEqual(staged_core.authority.sha,expected)
                 self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),before)
+                print('EXPANDING_STARTUP_RETAINED_POLICY_PASS')
                 return
             # Actual stopped-state Return proof on a private Core copy. The
             # full receipt helper is exercised separately by release fixtures;
