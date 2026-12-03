@@ -1728,6 +1728,10 @@ class ImpactTests(unittest.TestCase):
     def test_readonly_admission_scratch_compilation(self):
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, replay_admission=True)
 
+    def test_expanding_gateway_startup_restores_retained_merge_register_policy(self):
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True,
+                                 startup_replay=True)
+
     def test_expanding_controller_linked_staged_return(self):
         if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller=True)
@@ -1742,7 +1746,8 @@ class ImpactTests(unittest.TestCase):
 
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
                             kernel_peer=False, corrective=False, rebind_seal=False, preview_authority=False,
-                            linked_controller=False, replay_admission=False, manual_edges=0):
+                            linked_controller=False, replay_admission=False, manual_edges=0,
+                            startup_replay=False):
         """Real source components with isolated Git, virtual passkey and synthetic GitHub."""
         from time import perf_counter
         from fortis_approvals.core import Authenticator
@@ -2181,6 +2186,7 @@ class ImpactTests(unittest.TestCase):
                                                       peer_key=(profile_path.parent/'semantic-peer.key').read_bytes())
 
         server_pair = None
+        startup_options = {}
 
         def build(*, transition, companion, adapter=native, reopening=False, rebind=False):
             nonlocal peer, transport, socket_peer, stop_peer, registry_config, server_pair
@@ -2346,6 +2352,8 @@ class ImpactTests(unittest.TestCase):
                                 server.create_servers(**options, registry_candidate_reader=peer)
                         candidate.assert_not_called()
                     owner_server, machine_server = server.create_servers(**options, registry_candidate_reader=peer)
+                if startup_replay:
+                    startup_options.update(candidate.call_args.kwargs)
                 server_pair = (owner_server, machine_server)
                 self.addCleanup(owner_server.server_close)
                 self.addCleanup(machine_server.server_close)
@@ -2699,20 +2707,18 @@ class ImpactTests(unittest.TestCase):
                 self.assertEqual(sc.digest(result),core.authority.sha)
                 self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),witness)
                 return
-            if preview_authority:
-                from fortis_approvals.extensions.composite_authority import ContextEnrollment
-                from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
-                admission={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL']
-                    for k,v in sorted(core.authority.baseline.items(),key=lambda row:repr(row[0]))],
-                    'choices':[[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())],
-                    'scope':core.authority.scope_binding}
+            if preview_authority or startup_replay:
                 en={'sourceDigest':newsource,'semantic':expanded,'semanticDigest':pin(expanded),
                     'context':exp_context,'contextDigest':pin(exp_context)}
                 next_context=ContextEnrollment.from_reviewed_rows(exp_context,source_digest=newsource,expected_digest=en['contextDigest'])
                 next_semantic=SemanticEnrollment(expanded,source_digest=newsource,expected_digest=en['semanticDigest'])
-                from fortis_approvals.extensions.owner_policy_engine_v2 import PolicyAdmission
                 expected=PolicyAdmission(core,dict(core.authority.choices),scope_binding={
                     **core.authority.scope_binding,'compositeContext':next_context.sha,'semanticScope':next_semantic.sha}).sha
+            if preview_authority:
+                admission={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL']
+                    for k,v in sorted(core.authority.baseline.items(),key=lambda row:repr(row[0]))],
+                    'choices':[[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())],
+                    'scope':core.authority.scope_binding}
                 def preview(**changes):
                     args=dict(incumbent_nonce=final['gateway']['releaseNonce'],
                         incumbent_source_digest=final['gateway']['gatewaySourceDigest'],
@@ -2738,7 +2744,8 @@ class ImpactTests(unittest.TestCase):
                 'scopeDigest':normal['scopeDigest']}
             review={'schemaVersion':1,'checkpoint':ec,'proposal':{'expectedSourceRevision':11},
                 'task':'registry-ordinary-release-ready-20261130','actionRevision':'4'*40,
-                'predecessorAuthorityDigest':final['successor']['successorDigest'],'successorAuthorityDigest':'6'*64,
+                'predecessorAuthorityDigest':final['successor']['successorDigest'],
+                'successorAuthorityDigest':expected if startup_replay else '6'*64,
                 'authorityWitnessDigest':sc.digest(witness),'contextDigest':pin(exp_context),'semanticDigest':pin(expanded),
                 'ownerReviewProofDigest':'5'*64}
             edge={'schemaVersion':4,'instanceId':ec['instanceId'],'operationId':str(uuid.uuid4()),
@@ -2794,6 +2801,34 @@ class ImpactTests(unittest.TestCase):
             self.assertEqual(exp['registryProfileDigest'],sc.digest(rr))
             self.assertFalse(exp['deploymentAuthorized'])
             self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),before)
+            if startup_replay:
+                from fortis_approvals.extensions.merge_register import MergeRegisterAdapter
+
+                parent=('owner-actor','release','merge_and_register','scope')
+                self.assertIn(parent,core.authority.choices)
+                staged_state=self.root/'expanding-startup-state'
+                shutil.copytree(startup_options['state'],staged_state)
+                staged_profile=sc.loads_strict((et/'profile.json').read_bytes())
+                # Use the sealed expansion and a fresh production composition.
+                # The test supplies the private socket and mount boundary.
+                with (patch.object(mount,'_check_owner_readonly_mount'),
+                      patch.object(mount,'GatewayRegistryUnixCandidateRead',return_value=copy.copy(socket_peer)),
+                      patch.object(successor_runtime,'InterlockReservations',return_value=reservations)):
+                    staged_reader,_,_=mount._load_sealed_registry_reader(
+                        et,staged_profile['releaseNonce'],newsource)
+                    self.assertIsNotNone(staged_reader._policy_history.expansion)
+                    composition=staged_reader._successor_config.compose(
+                        staged_reader,state=staged_state,project_key='pilot',
+                        github_pilot=github_config,credential_generation=opt_in.credential_generation)
+                with patch.object(composition,'verify_startup'):
+                    staged_core,_,_,_=server.build_r7_unified_candidate(**{
+                        **startup_options,'state':staged_state,'registry_candidate_reader':staged_reader,
+                        'reviewed_registry_successor':composition})
+                self.assertIs(type(staged_core.adapters['release']),MergeRegisterAdapter)
+                self.assertEqual(staged_core.authority.choices[parent],core.authority.choices[parent])
+                self.assertEqual(staged_core.authority.sha,expected)
+                self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),before)
+                return
             # Actual stopped-state Return proof on a private Core copy. The
             # full receipt helper is exercised separately by release fixtures;
             # here substitute only the outer non-Core receipt and mount facts.

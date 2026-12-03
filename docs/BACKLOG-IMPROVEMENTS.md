@@ -73,6 +73,16 @@ Windows source update; no Gateway image release needed. Further receipt,
 build and backup downtime optimizations require measured evidence; no
 artificial release or repeated deletion just to time them.
 
+## Registry Functional V1 — startup and staged admission checkpoint (2026-12-03)
+
+This source candidate binds the release adapter before restoring retained
+policy and handles staged controller records without a restart policy field.
+Local regression covers an expanding Gateway startup with retained
+release.merge_and_register authority, staged and promoted admission, and
+the Resume route through its verified start boundary. The owner-controlled
+release still requires exact source CI, Windows source sync, a fresh protected
+Check and separately authorized Apply, and live acceptance.
+
 ## Registry Functional V1 — checkpoint after #285 (2026-11-26)
 
 Owner #273 continuity readback PASS: original instance/genesis at revision
