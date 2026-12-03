@@ -8934,15 +8934,23 @@ function Admit {
     param($C,$P,[switch]$AllowUnhealthy,[switch]$AllowPendingIngress,
           [string]$MountPreflightImageId='', [string]$VerifiedPromoteRescueImage='',
           [switch]$RegistryReturnSource,[switch]$BootstrapRetained,[switch]$RetainedMaintenance)
+    # Staged/legacy DTOs intentionally omit restartPolicy. Only the exact
+    # promoted-primary value satisfies the retained-role policy requirement.
+    $PrimaryRestart=if($P -is [Collections.IDictionary]){
+        $P.Contains('restartPolicy') -and $P['restartPolicy'] -ceq 'unless-stopped'
+    }else{
+        $RestartField=$P.PSObject.Properties['restartPolicy']
+        $null -ne $RestartField -and $RestartField.Value -ceq 'unless-stopped'
+    }
     if($RetainedMaintenance -and (-not $RegistryReturnSource -or -not $AllowUnhealthy -or
        -not (Test-SuccessorLatestDelivery $P.registryDelivery) -or
-       $P.pilotId -cne $C.Id -or $P.restartPolicy -cne 'unless-stopped' -or
+       $P.pilotId -cne $C.Id -or (-not $PrimaryRestart) -or
        $C.State.Status -cnotin @('running','exited') -or $C.HostConfig.RestartPolicy.Name -cne 'no')){
         throw 'RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'
     }
     if($BootstrapRetained -and ($P.runId -cne 'cd6d3d97350e4f5590d9c3e9ece69580' -or
        $P.pilotId -cne '2a6e198d6356ed225e61cad93938e1f40f4f13fe99450e782c93ddbfc6cba417' -or
-       $P.restartPolicy -cne 'unless-stopped' -or $C.State.Status -cnotin @('running','exited') -or
+       (-not $PrimaryRestart) -or $C.State.Status -cnotin @('running','exited') -or
        $C.HostConfig.RestartPolicy.Name -cnotin @('no','unless-stopped'))){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_SOURCE_CHANGED'
     }
@@ -9020,14 +9028,6 @@ function Admit {
             throw 'RELEASE_PENDING_ACTION_CORE_NETWORK_NOT_PRISTINE'
         }
         $Expected.allowPendingActionNetwork=$true
-    }
-    # Staged/legacy DTOs intentionally omit restartPolicy. Only the exact
-    # promoted-primary value enters the existing normalization branch.
-    $PrimaryRestart=if($P -is [Collections.IDictionary]){
-        $P.Contains('restartPolicy') -and $P['restartPolicy'] -ceq 'unless-stopped'
-    }else{
-        $RestartField=$P.PSObject.Properties['restartPolicy']
-        $null -ne $RestartField -and $RestartField.Value -ceq 'unless-stopped'
     }
     if($PrimaryRestart){
         # The already deployed immutable image still validates the original
@@ -9146,6 +9146,30 @@ function Assert-AdmitRestartPolicySelfTest {
             $Rejected=$true
         }
         if(-not $Rejected){throw 'RELEASE_INVALID_RESTART_POLICY_SELFTEST_FAILED'}
+    }
+    # These source roles require the primary policy. A malformed retained
+    # record must take the role-specific denial before any helper call.
+    $Container.State.Status='exited'
+    $Container.HostConfig.RestartPolicy.Name='no'
+    $Runtime['registryDelivery']=[ordered]@{latestPin=$true}
+    $Retained=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Runtime -Depth 3 -Compress)
+    $Runtime.runId='cd6d3d97350e4f5590d9c3e9ece69580'
+    $Runtime.pilotId='2a6e198d6356ed225e61cad93938e1f40f4f13fe99450e782c93ddbfc6cba417'
+    $Bootstrap=ConvertFrom-Json -InputObject (ConvertTo-Json -InputObject $Runtime -Depth 3 -Compress)
+    $Denials=@(
+        @{invoke={Admit $Container $Retained -AllowUnhealthy -RegistryReturnSource -RetainedMaintenance}
+          expected='RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'}
+        @{invoke={Admit $Container $Bootstrap -BootstrapRetained}
+          expected='RELEASE_SUCCESSOR_BOOTSTRAP_SOURCE_CHANGED'}
+    )
+    foreach($Case in $Denials){
+        $Rejected=$false
+        try{& ($Case.invoke)}
+        catch{
+            if($_.Exception.Message -cne $Case.expected){throw}
+            $Rejected=$true
+        }
+        if(-not $Rejected){throw 'RELEASE_RETAINED_RESTART_POLICY_SELFTEST_FAILED'}
     }
     if($Observed.count -ne 4){throw 'RELEASE_RESTART_POLICY_SELFTEST_SCOPE'}
     Write-Host 'FORTIS_RELEASE_ADMIT_RESTART_POLICY_SELFTEST_PASS'

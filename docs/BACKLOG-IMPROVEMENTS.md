@@ -79,7 +79,10 @@ This source candidate binds the release adapter before restoring retained
 policy and handles staged controller records without a restart policy field.
 Local regression covers an expanding Gateway startup with retained
 release.merge_and_register authority, staged and promoted admission, and
-the Resume route through its verified start boundary. The owner-controlled
+the Resume route through its verified start boundary. The required release
+validation runner executes the Gateway startup regression. Retained
+controller roles reject an absent primary restart policy with their
+existing role-specific denials. The owner-controlled
 release still requires exact source CI, Windows source sync, a fresh protected
 Check and separately authorized Apply, and live acceptance.
 
