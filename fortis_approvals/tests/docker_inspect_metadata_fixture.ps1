@@ -145,4 +145,64 @@ Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_EXPANDING_PREMERGE_I
 $script:PreviewSpec.delivery.edges=@()
 Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_MANUAL_DELIVERY_CHAIN_CHANGED'
 'FORTIS_MANUAL_DELIVERY_CONTROLLER_INPUT_FIXTURES_PASS'
+# UC-GW-004: inventory is not Gateway admission; preserve all mounts/IDs.
+. (Join-Path $PSScriptRoot '../deploy/Provider-Credentials.ps1')
+$Ids=@(('a'*64),('b'*64),('c'*64))
+$Rows=@(
+    @{Id=$Ids[0];State=@{Status='running'};Config=@{Entrypoint=$null};HostConfig=@{CapAdd=$null};Mounts=@(
+        @{Type='volume';Name='fortis-github-pilot-token-fixture';Source='/var/lib/docker/volumes/fortis-github-pilot-token-fixture/_data';Destination='/run/github-token';RW=$false})},
+    @{Id=$Ids[1];State=@{Status='running'};Config=@{Entrypoint=@('proxy');Env=@('DO_NOT_EXPORT=fixture')};HostConfig=@{CapAdd=@('CAP_NET_BIND_SERVICE')};Mounts=@(
+        @{Type='bind';Source='/srv/proxy';Destination='/etc/proxy';RW=$false},
+        @{Type='tmpfs';Source='';Destination='/tmp';RW=$true})},
+    @{Id=$Ids[2];State=@{Status='exited'};Config=@{Entrypoint=@('sleep')};HostConfig=@{CapAdd=$null};Mounts=@()}
+)
+$script:CredentialFixtureRows=$Rows
+$script:CredentialFixtureIds=$Ids
+function Docker-Text {
+    param([string[]]$Arguments)
+    if(($Arguments -join ' ') -ceq 'ps -aq --no-trunc'){return ($script:CredentialFixtureIds -join "`n")}
+    if($Arguments.Count -ge 4 -and ($Arguments[0..2] -join ' ') -ceq 'inspect --type container'){
+        $Requested=$Arguments[3..($Arguments.Count-1)]
+        return (ConvertTo-Json -InputObject @($script:CredentialFixtureRows|Where-Object{$Requested -ccontains $_.Id}) -Depth 12 -Compress)
+    }
+    throw 'FIXTURE_UNEXPECTED_DOCKER'
+}
+$Inventory=@(Credential-Inventory)
+if($Inventory.Count -ne 3 -or $Inventory[0].Id -cne $Ids[0] -or
+   $Inventory[1].Id -cne $Ids[1] -or $Inventory[2].State.Status -cne 'exited' -or
+   $Inventory[0].Mounts.Count -ne 1 -or $Inventory[1].Mounts.Count -ne 2 -or $Inventory[2].Mounts.Count -ne 0 -or
+   $Inventory[1].Mounts[0].Source -cne '/srv/proxy' -or -not $Inventory[1].Mounts[1].RW -or
+   (ConvertTo-Json -InputObject $Inventory -Depth 12 -Compress) -match 'Entrypoint|CapAdd|DO_NOT_EXPORT'){
+    throw 'FIXTURE_CREDENTIAL_INVENTORY_SCOPE'
+}
+# The original strict target guard is untouched.
+$row=ConvertFrom-Json (ConvertTo-Json -InputObject $Rows[1] -Depth 12)
+Expect-Guard {Public-Inspect $row} 'PILOT_ENTRYPOINT_INVALID'
+$row.Config.Entrypoint=$null
+Expect-Guard {Public-Inspect $row} 'PILOT_CAP_ADD_INVALID'
+# Retain a stopped writer and parent/subpath bind aliases, never filter them.
+$Rows[2].Mounts=@(@{Type='bind';Source='/var/lib/docker/volumes';Destination='/retained';RW=$true})
+$Inventory=@(Credential-Inventory)
+if($Inventory[2].Mounts[0].Source -cne '/var/lib/docker/volumes' -or -not $Inventory[2].Mounts[0].RW){
+    throw 'FIXTURE_CREDENTIAL_ALIAS_LOST'
+}
+$Rows[2].Mounts[0].RW='false'
+Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+$Rows[2].Mounts[0].RW=$true
+$Rows[2].Mounts[0].Source=$null
+Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+$Rows[2].Mounts[0].Source='/var/lib/docker/volumes'
+$Rows[2].Mounts[0].Type='volume'
+Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+$Rows[2].Mounts=@()
+$Rows[2].State.Status='unknown'
+Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+$Rows[2].State.Status='exited'
+$script:CredentialFixtureIds=@($Ids[0],$Ids[1],('d'*64))
+Expect-Guard {Credential-Inventory} 'PILOT_CONTAINER_INVENTORY_INVALID'
+$script:CredentialFixtureIds=@($Ids[0],$Ids[0])
+Expect-Guard {Credential-Inventory} 'PILOT_CONTAINER_INVENTORY_INVALID'
+$script:CredentialFixtureIds=@()
+Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+'FORTIS_CREDENTIAL_INVENTORY_SCOPE_FIXTURES_PASS'
 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'

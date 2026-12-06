@@ -19,10 +19,43 @@ function Credential-Helper {
     (Private-Process ($Arguments+@('--entrypoint','python',$script:Image,'-I','-B','-c',$Wrapper)) $InputJson) | ConvertFrom-Json
 }
 function Credential-Inventory {
+    # Enumerate ALL containers, including retained/stopped ones. This is a
+    # mount/consumer inventory, not Gateway admission. The actual targets
+    # still pass Admit and Credential-Identity (strict Public-Inspect).
+    $Ids=@((Docker-Text @('ps','-aq','--no-trunc')) -split '\r?\n'|Where-Object{$_})
+    if(-not $Ids.Count){throw 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'}
+    $Rows=@(Inspect-Containers $Ids)
+    if($Rows.Count -ne $Ids.Count){throw 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'}
     $Items=@()
-    foreach($Id in @((Docker-Text @('ps','-aq','--no-trunc')) -split '\r?\n'|Where-Object{$_})){
-        $Items+=@(Public-Inspect (Container $Id))
+    foreach($C in $Rows){
+        if($C.State.Status -isnot [string] -or
+           $C.State.Status -cnotin @('created','running','paused','restarting','removing','exited','dead') -or
+           $C.Mounts -isnot [array]){throw 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'}
+        $Mounts=@()
+        foreach($M in $C.Mounts){
+            if($M -isnot [pscustomobject]){throw 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'}
+            $Type=$M.PSObject.Properties['Type'];$Name=$M.PSObject.Properties['Name']
+            $Source=$M.PSObject.Properties['Source'];$Destination=$M.PSObject.Properties['Destination']
+            $RW=$M.PSObject.Properties['RW']
+            if($null -eq $Type -or $Type.Value -isnot [string] -or
+               $Type.Value -cnotin @('volume','bind','tmpfs') -or
+               $null -eq $Source -or $Source.Value -isnot [string] -or
+               ($Type.Value -cne 'tmpfs' -and -not $Source.Value) -or
+               $null -eq $Destination -or $Destination.Value -isnot [string] -or
+               -not $Destination.Value.StartsWith('/') -or
+               $null -eq $RW -or $RW.Value -isnot [bool] -or
+               ($null -ne $Name -and $Name.Value -isnot [string]) -or
+               ($Type.Value -ceq 'volume' -and ($null -eq $Name -or -not $Name.Value))){
+                throw 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
+            }
+            $Mount=[ordered]@{Type=$Type.Value;Source=$Source.Value;Destination=$Destination.Value;RW=$RW.Value}
+            if($null -ne $Name){$Mount['Name']=$Name.Value}
+            $Mounts+=,$Mount
+        }
+        $Items+=,[ordered]@{Id=$C.Id;State=[ordered]@{Status=$C.State.Status};Mounts=$Mounts}
     }
+    # Return only after the entire inventory passes. Preserve every alias and
+    # RW bit, without exposing command/env/secret or unrelated config fields.
     $Items
 }
 function Credential-Identity {
