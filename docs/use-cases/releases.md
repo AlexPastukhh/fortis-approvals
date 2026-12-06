@@ -120,7 +120,14 @@ can settle offline without relaxing the Gateway loader. The finite automatic pro
 registered source, two builds and eleven inactive roots; unknown readback is
 STOP. Ordinary Portal candidate records separate conditional Apply/Backup/
 Promote ASK decisions before CHECK; frozen readback must confirm each.
-Actual native gate and useful installed delivery remain open. See
+The technical CHECK and three conditional phase ASK decisions use the
+existing release extension and owner-only ceremony, not a public machine
+operation or generic approval. Production UnifiedPolicyCore retains its
+pinned authority baseline; only the plain Core fixture path uses its
+existing trusted predicate hook. Partial or conflicting composition stops.
+The immutable Core/OwnerPortal persistence-source baseline and historical
+storage compatibility gate remain unchanged. Actual native gate and useful
+installed delivery remain open. See
 [owner handoff](../OWNER-POWERSHELL.md#release-specific-handoff--local-source-candidate-not-installed).
 
 For a no-deployment successor event, retain the earlier paired deployable

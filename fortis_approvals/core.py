@@ -190,9 +190,6 @@ class Core:
                 'failure': row['failure']}
 
     def _policy(self, actor, payload):
-        approval=getattr(self,'_release_check_approval',None)
-        if approval is not None and payload.get('service')=='release-check-authorization' and payload.get('operation') in ('approve','approve_apply','approve_backup','approve_promote'):
-            return approval.policy(actor,payload)
         key = (payload['service'], payload['operation'])
         rule = self.policies.get((actor, *key, payload['target']),
             self.policies.get((actor, *key), self.policies.get(key, 'DENY')))

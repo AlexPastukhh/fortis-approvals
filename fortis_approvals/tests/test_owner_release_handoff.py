@@ -211,6 +211,10 @@ class OwnerReleaseTests(unittest.TestCase):
                 with self.assertRaises(Denied):approval.current(*invalid)
             with patch.object(self.core,'clock',return_value=row['expiresAt']):
                 with self.assertRaises(Denied):approval.current(*args)
+            from fortis_approvals.extensions.release_check_approval import SERVICE
+            with patch.dict(self.core.adapters,{SERVICE:object()}):
+                with self.assertRaisesRegex(Denied,'RELEASE_APPROVAL_COMPOSITION_CHANGED'):
+                    approval.current(*args)
             # Runtime drift is not an implicit new policy or approval.
             with patch.dict(self.core.policies,{self.coordinate:'DENY'}):
                 with self.assertRaisesRegex(Denied,'OWNER_POLICY_AUTHORITY_DRIFT'):
@@ -370,6 +374,7 @@ class OwnerReleaseTests(unittest.TestCase):
             body={'job':self.job,'phase':phase,'approvalId':retry['approvalId'],
                   'fingerprint':retry['fingerprint'],'ceremonyId':retry['ceremonyId'],
                   'response':self.key.assert_(retry)}
+            self.assert_private_ask_not_public(body)
             code,result=self.json_call('POST',PREFIX+'/finish',body)
             self.assertEqual(code,200,result);self.assertEqual(result['state'],'AUTHORIZED')
             self.assertEqual(result['condition']['predecessor'],PREDECESSORS[phase])
@@ -575,8 +580,8 @@ class OwnerReleaseTests(unittest.TestCase):
         self.assertEqual(200,self.json_call('POST',PREFIX+'/finish',self.finish_body())[0])
         self.assertEqual(1,self.client.releases)
 
-    def test_technical_check_ask_cannot_be_approved_through_normal_decisions(self):
-        body=self.finish_body()
+    def assert_private_ask_not_public(self,body):
+        from fortis_approvals.gateway import ClientGateway
         ident=body['approvalId']
         pending=self.core._read(ident)
         self.assertEqual(pending['state'],'PENDING')
@@ -591,12 +596,112 @@ class OwnerReleaseTests(unittest.TestCase):
             self.assertEqual((403,'OWNER_OPERATION_WRITE_NOT_ENABLED'),(code,result['error']))
             self.assertEqual(self.core._read(ident)['state'],'PENDING')
         self.assertFalse([e for e in self.core.events(ident) if e['state']=='APPROVED'])
+        # A machine credential cannot assert the owner principal even with
+        # exact private payload bytes. Use a fresh UUID so this tests admission,
+        # not just the existing request-id conflict.
+        req={**pending['request'],'requestId':str(uuid.uuid4())}
+        raw=json.dumps(req).encode();statuses=[]
+        app=ClientGateway(self.core,host='localhost:18991')
+        env={'HTTP_HOST':'localhost:18991','REQUEST_METHOD':'POST','PATH_INFO':'/v1/actions',
+             'HTTP_AUTHORIZATION':'Bearer agent-secret','CONTENT_TYPE':'application/json',
+             'CONTENT_LENGTH':str(len(raw)),'wsgi.input':BytesIO(raw)}
+        app(env,lambda status,_:statuses.append(int(status[:3])))
+        self.assertEqual(statuses,[403])
+        with self.assertRaises(Denied):self.core._read(req['requestId'])
+
+    def test_technical_check_ask_cannot_be_approved_through_normal_decisions(self):
+        body=self.finish_body()
+        ident=body['approvalId']
+        self.assert_private_ask_not_public(body)
         # The same valid exact special-path ceremony was not consumed.
         code,held=self.json_call('POST',PREFIX+'/finish',body)
         self.assertEqual(code,200,held)
         self.assertEqual(self.core._read(ident)['state'],'EXECUTED')
         self.assertEqual(len([e for e in self.core.events(ident) if e['state']=='APPROVED']),1)
         self.assertEqual((1,1),(self.client.accepts,self.client.releases))
+
+    def test_plain_core_private_composition_conflicts_and_reinstall(self):
+        from unittest.mock import patch
+        from fortis_approvals.extensions.release_check_approval import (
+            SERVICE,OPERATIONS,ReleaseCheckApproval,install_release_check_approval)
+        core=self.core;base=self.base
+        adapter=core._release_check_approval
+        install=lambda:install_release_check_approval(core,base,self.binding.admission,self.binding.history)
+        keys={(SERVICE,op) for op in OPERATIONS}
+        self.assertIs(install(),adapter)
+        self.assertTrue(keys <= base.strong_operations and keys <= base.blocked_approvals)
+        self.assertEqual({k:v for k,v in core.policies.items() if SERVICE in k},
+                         {k:adapter.policy for k in keys})
+        key=(SERVICE,'approve')
+        for change in (
+                patch.dict(core.adapters,{SERVICE:object()}),
+                patch.dict(core.policies,{key:lambda *_:'ASK'}),
+                patch.dict(core.policies,{(self.actor,SERVICE,'approve','fortis-approvals'):'ALLOW'}),
+                patch.object(core,'_release_check_approval',None)):
+            with change:
+                with self.assertRaisesRegex(Denied,'RELEASE_APPROVAL_COMPOSITION_CHANGED'):install()
+                req=adapter.request(str(uuid.uuid4()),self.owner.owner,self.actor,self.job,'a'*64)
+                self.assertEqual(adapter.policy(self.actor,req),'DENY')
+        with self.assertRaises(Denied):
+            install_release_check_approval(core,base,lambda *_:'a'*64)
+        # Even if a trusted in-memory exact rule is accidentally added
+        # after composition, the adapter's prepare veto prevents a row.
+        with patch.dict(core.policies,{(self.actor,SERVICE,'approve','fortis-approvals'):'ALLOW'}):
+            with self.assertRaises(Denied):core.submit(self.actor,req)
+            with self.assertRaises(Denied):core._read(req['requestId'])
+        with patch.dict(core.policies,clear=True):
+            with self.assertRaises(Denied):install()
+        # A pre-existing adapter or a private literal rule is a partial
+        # composition, not a reason to adopt it or silently overwrite it.
+        del core._release_check_approval
+        with self.assertRaises(Denied):install()
+        self.assertIs(core.adapters[SERVICE],adapter)
+        del core.adapters[SERVICE]
+        with self.assertRaises(Denied):install()
+        for k in keys:del core.policies[k]
+        req=ReleaseCheckApproval.request(str(uuid.uuid4()),self.owner.owner,self.actor,self.job,'a'*64)
+        self.assertEqual(core._policy(self.actor,req),'DENY')
+        self.assertIsNot(install(),adapter)
+        from fortis_approvals.incidents import IncidentCore
+        legacy=IncidentCore(Path(self.temp.name)/'legacy-composition.sqlite',
+            adapters={},policies={},authenticator=core.auth,owner_verifier=self.owner)
+        with self.assertRaises(Denied):
+            install_release_check_approval(legacy,OwnerPortal(legacy,self.owner),self.binding.admission)
+        self.assertEqual(legacy._policy(self.actor,req),'DENY')
+        self.assertNotIn(SERVICE,legacy.adapters)
+        self.assertFalse(hasattr(legacy,'_release_check_approval'))
+
+    def test_unified_private_authority_never_falls_back_or_shadows(self):
+        from unittest.mock import patch
+        from fortis_approvals.extensions.release_check_approval import (
+            SERVICE,OPERATIONS,ReleaseCheckApproval,install_release_check_approval)
+        self._exact_history_fixture(portal_phases=True)
+        core=self.core;adapter=core._release_check_approval
+        pins=dict(core.policies);authority=core.authority
+        req=adapter.request(str(uuid.uuid4()),self.owner.owner,self.actor,self.job,'a'*64)
+        self.assertEqual(core._policy(self.actor,req),'ASK')
+        self.assertIs(install_release_check_approval(core,self.base,self.binding.admission,self.binding.history),adapter)
+        self.assertEqual(core.policies,pins);self.assertIs(core.authority,authority)
+        for change in (
+                patch.object(core,'_release_check_approval',None),
+                patch.dict(core.adapters,{SERVICE:object()}),
+                patch.dict(core.policies,{(SERVICE,'approve'):'ALLOW'}),
+                patch.object(core,'_composing',True)):
+            with change:self.assertEqual(core._policy(self.actor,req),'DENY')
+        self.assertEqual(core._policy(self.actor,{**req,'operation':'unknown'}),'DENY')
+        # A legacy exact DENY cannot be shadowed by the technical dispatcher.
+        # The existing snapshot validator is exercised separately; here the
+        # snapshot result is synthetic to isolate the dispatch rule.
+        coord=(self.actor,SERVICE,'approve','fortis-approvals')
+        with patch.object(core,'_snapshot',return_value=(0,{}, {coord:'DENY'})):
+            self.assertEqual(core._policy(self.actor,req),'DENY')
+            self.assertEqual(adapter.policy(self.actor,req),'DENY')
+        with patch.object(core,'authority',None):
+            self.assertEqual(core._policy(self.actor,req),'DENY')
+        with patch.dict(core.policies,{(SERVICE,'approve'):'ALLOW'}):
+            with self.assertRaises(Denied):
+                install_release_check_approval(core,self.base,self.binding.admission,self.binding.history)
+        self.assertEqual(core.policies,pins);self.assertIs(core.authority,authority)
 
     def test_missing_executor_row_after_approval_is_unknown(self):
         code,response=self.request('POST',PREFIX+'/finish',self.finish_body())

@@ -478,8 +478,18 @@ class ReleaseCheckApproval:
 
     def policy(self,actor,payload):
         try:
+            sc.need(_release_composition_matches(self.core,self),
+                    'RELEASE_APPROVAL_COMPOSITION_CHANGED')
             p=self._checked(payload)
             sc.need(actor==p['actor'])
+            from .owner_policy_engine_v2 import UnifiedPolicyCore
+            if isinstance(self.core,UnifiedPolicyCore):
+                sc.need(not self.core._constructing and not self.core._composing
+                        and self.core.authority is not None)
+                with self.core._db() as db:
+                    db.execute('BEGIN')
+                    _,overlay,legacy=self.core._snapshot(db)
+                    sc.need(_private_rule_absent(actor,payload['operation'],overlay,legacy))
             query={'service':'release','operation':POLICY_OPERATIONS.get(phase_of(payload),'check_ordinary'),
                    'target':'fortis-approvals','params':p['job']}
             sc.need(self.core._policy(actor,query)=='ASK')
@@ -601,8 +611,10 @@ class ReleaseCheckApproval:
                     coord=(actor,'release',operation,'fortis-approvals')
                     sc.need(_explicit_decision(core,coord,overlay,legacy)==required,
                             'RELEASE_APPROVAL_POLICY_CHANGED')
-                sc.need(getattr(core,'_release_check_approval',None) is self,
+                sc.need(_release_composition_matches(core,self),
                         'RELEASE_APPROVAL_COMPOSITION_CHANGED')
+                sc.need(_private_rule_absent(actor,OPERATION,overlay,legacy),
+                        'RELEASE_APPROVAL_POLICY_CHANGED')
                 allowed=True
             else:
                 # The base Core is used by existing local fixtures, never
@@ -617,7 +629,9 @@ class ReleaseCheckApproval:
                     sc.need(isinstance(core,UnifiedPolicyCore),'RELEASE_PHASE_APPROVAL_UNAVAILABLE')
                     for phase in PHASES:
                         coord=(actor,'release',POLICY_OPERATIONS[phase],'fortis-approvals')
-                        sc.need(_explicit_decision(core,coord,overlay,legacy)=='ASK','RELEASE_APPROVAL_POLICY_CHANGED')
+                        sc.need(_explicit_decision(core,coord,overlay,legacy)=='ASK'
+                                and _private_rule_absent(actor,PHASE_OPERATIONS[phase],overlay,legacy),
+                                'RELEASE_APPROVAL_POLICY_CHANGED')
                     phase_rows=db.execute("SELECT expires_at,payload FROM requests WHERE json_extract(payload,'$.params.job.actionId')=? AND json_extract(payload,'$.operation') IN (?,?,?)",
                         (job['actionId'],*PHASE_OPERATIONS.values())).fetchall()
                     if self.history.material(job)['intent']['schemaVersion']==2:
@@ -631,18 +645,58 @@ class ReleaseCheckApproval:
             return audit
 
 
+def _private_rule_absent(actor,operation,overlay,legacy):
+    coord=(actor,SERVICE,operation,'fortis-approvals')
+    return coord not in legacy and coord not in overlay and coord[:3] not in overlay
+
+
+def _private_policy_rows(core):
+    # The private technical service must not have a shadow rule at any
+    # Core policy specificity. Production authority remains unchanged.
+    return {k:v for k,v in core.policies.items()
+            if isinstance(k,tuple) and len(k) in (2,3,4)
+            and k[0 if len(k)==2 else 1]==SERVICE}
+
+
+def _release_composition_matches(core,adapter):
+    from ..core import Core
+    from .owner_policy_engine_v2 import UnifiedPolicyCore
+    if (type(adapter) is not ReleaseCheckApproval or adapter.core is not core
+            or getattr(core,'_release_check_approval',None) is not adapter
+            or core.adapters.get(SERVICE) is not adapter):
+        return False
+    rows=_private_policy_rows(core)
+    if type(core) is Core:
+        from types import MethodType
+        return (set(rows)=={(SERVICE,op) for op in OPERATIONS}
+                and all(type(rule) is MethodType and rule.__self__ is adapter
+                        and rule.__func__ is ReleaseCheckApproval.policy
+                        for rule in rows.values()))
+    return isinstance(core,UnifiedPolicyCore) and not rows
+
+
 def install_release_check_approval(core,base,resolve,history=None):
-    prior=getattr(core,'_release_check_approval',None)
-    if prior is not None:
-        sc.need(type(prior) is ReleaseCheckApproval and prior.core is core and prior.resolve==resolve and prior.history is history,
+    from ..core import Core
+    from .owner_policy_engine_v2 import UnifiedPolicyCore
+    sc.need(base.core is core and (type(core) is Core or isinstance(core,UnifiedPolicyCore)),
+            'RELEASE_APPROVAL_COMPOSITION_CHANGED')
+    if hasattr(core,'_release_check_approval'):
+        prior=core._release_check_approval
+        sc.need(_release_composition_matches(core,prior)
+                and prior.resolve==resolve and prior.history is history,
                 'RELEASE_APPROVAL_COMPOSITION_CHANGED')
-        base.strong_operations |= {(SERVICE,op) for op in OPERATIONS}
-        base.blocked_approvals |= {(SERVICE,op) for op in OPERATIONS}
-        return prior
-    sc.need(SERVICE not in core.adapters,'RELEASE_APPROVAL_COMPOSITION_CHANGED')
-    adapter=ReleaseCheckApproval(core,resolve,history)
-    core.adapters[SERVICE]=adapter
-    core._release_check_approval=adapter
+        adapter=prior
+    else:
+        sc.need(SERVICE not in core.adapters and not _private_policy_rows(core),
+                'RELEASE_APPROVAL_COMPOSITION_CHANGED')
+        adapter=ReleaseCheckApproval(core,resolve,history)
+        # Plain Core uses its existing trusted predicate mechanism. The
+        # reviewed UnifiedPolicyCore owns its private dispatch itself; never
+        # add technical coordinates to its pinned authority baseline.
+        if type(core) is Core:
+            core.policies.update({(SERVICE,op):adapter.policy for op in OPERATIONS})
+        core.adapters[SERVICE]=adapter
+        core._release_check_approval=adapter
     base.strong_operations |= {(SERVICE,op) for op in OPERATIONS}
     base.blocked_approvals |= {(SERVICE,op) for op in OPERATIONS}
     return adapter
