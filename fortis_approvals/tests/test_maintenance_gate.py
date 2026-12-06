@@ -133,6 +133,39 @@ class GateTests(unittest.TestCase):
             self.assertEqual(process.exitcode,0)
             self.assertTrue(self.gate.drain_status()['ready'])
 
+    def test_exact_context_fence_keeps_startup_closed_but_running_reads_passive(self):
+        from fortis_approvals.extensions.maintenance_interlock_reader import InterlockReservations
+        root=self.domain.store.path.parent/'pending-restart-interlock'
+        root.mkdir(mode=0o555)
+        shared=InterlockReservations(root)
+        record,pin=self.ctrl.read()
+        fence={'schemaVersion':1,'releaseId':uid(),'actionId':uid(),'approvalId':uid(),
+            'owner':'fixture-owner','actor':'fixture-owner-actor','jobDigest':'1'*64,
+            'admissionDigest':'2'*64,'decisionDigest':'3'*64,'intentDigest':'4'*64,
+            'pairDigest':'5'*64,'contextDigest':'6'*64,'issuedAt':100,'expiresAt':160}
+        projection=mc.context_fence_projection(record,fence)
+        gate=MaintenanceGate(instance_id=self.ctrl.record['registryInstanceId'],
+            scope_digest=self.ctrl.record['scopeDigest'],generation=self.ctrl.record['generation'],
+            read_interlock=lambda:(record,pin),read_holds=self.domain.maintenance_snapshot,
+            read_latest=lambda:(record,projection),shared_reservations=shared)
+        before=self.domain.snapshot()
+        # The actual startup gate and real inode reservation execute here;
+        # only protected host mount/uid observations are modeled.
+        with patch('fortis_approvals.extensions.maintenance_interlock_reader._check_owner_readonly_mount'), \
+             patch('fortis_approvals.extensions.maintenance_interlock_reader.os.fstat',
+                   side_effect=lambda fd: type('Directory',(),{
+                       'st_uid':0,'st_mode':root.stat().st_mode,
+                       'st_dev':root.stat().st_dev,'st_ino':root.stat().st_ino})()):
+            with self.assertRaises(Denied):
+                gate.verify_startup(release_active=True)
+            gate.passive_read(Coordinate('registry','get_operation'))
+            self.assertTrue(gate.effective_status()['stateFreeze'])
+            self.deny(gate)
+            # Control: same receiver/checkpoint at exact Committed NORMAL.
+            projection=mc.latest_projection(record,committed=True,registry_digest=None)
+            self.assertEqual(gate.verify_startup(release_active=True)[0],record)
+        self.assertEqual(before,self.domain.snapshot())
+
     def test_existing_reservation_drains_no_new_effect_and_own_begin_settles(self):
         with self.gate.reserve(MUTATE) as token:
             self.start()

@@ -55,10 +55,20 @@ class FakeProvider:
 
 
 class MergeRegisterTests(fixture.LineageFixture,unittest.TestCase):
-    def setUp(self):
+    def setUp(self, *, paired=False):
         super().setUp()
+        if paired:
+            from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+            self.subjects=list(mc.paired_subjects(self.scope['repository']).values())
+            for profile in (self.profile,self.successor):
+                for i,row in enumerate(profile['subjects']):
+                    row.update(subject=self.subjects[i],resources=['registry-read'],
+                               dependencies=[self.subjects[1]] if i==0 else [])
+                    if profile is self.successor:row['maintenance']=fixture.maintenance(True,True)
+            self.domain=self.reopen()
+            self.service=fixture.SemanticRegistry(self.domain,authorize=lambda a,op,s:True,clock=lambda:100)
         self.domain.register_source(self.transition())
-        self.proposed=self.merge()
+        self.proposed=self.merge(targets=[{'subject':s,'actions':['image-rebuild']} for s in self.subjects] if paired else None)
         self.provider=FakeProvider()
         impact='schemaVersion: 1'
         body='<!-- fortis-release-impact:start -->\n```yaml\n'+impact+'\n```\n<!-- fortis-release-impact:end -->'
@@ -126,6 +136,45 @@ class MergeRegisterTests(fixture.LineageFixture,unittest.TestCase):
         with self.core._db() as db:
             db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
             self.assertEqual(inspect_companion(db)['parentStates'],{'EXECUTED':1})
+
+    def test_completed_registration_exact_original_no_new_merge(self):
+        self.owner.owner='test-owner'
+        view=self.submit()
+        ident=view['requestId']
+        args=('test-owner','agent-1',ident,self.proposed['proposal']['repository'],'scope')
+        with self.assertRaises(Denied):
+            self.binding.completed_registration(*args)
+        self.assertEqual(self.approve(view)['state'],'EXECUTED')
+        receipt=self.binding.completed_registration(*args)
+        self.assertEqual(receipt['sourceCursor'],self.proposed['observation']['mergeSha'])
+        self.assertEqual(receipt['operationId'],self.steps(view)[1]['stepId'])
+        self.assertEqual(sc.digest(receipt),self.steps(view)[1]['receipt']['receiptDigest'])
+        from fortis_approvals.registry.owner_functional_v1_bootstrap import verify_ordinary_registration
+        from fortis_approvals.integrations.registry_contracts.maintenance_contract import paired_subjects
+        ctx,digest=self.binding.completed_parent(*args)
+        registration={'releaseId':ident,'operationId':ctx.step_id,
+                      'proposal':ctx.params['proposal'],'receiptDigest':digest}
+        snapshot=self.domain.snapshot()
+        # This fixture may represent a non-paired proposal. The new
+        # preparation guard must not convert it to paired deployment.
+        paired=all(any(t['subject']==subject for t in registration['proposal']['targets'])
+                   for subject in paired_subjects(args[3]).values())
+        if paired:
+            verify_ordinary_registration(snapshot,registration,receipt['sourceCursor'])
+        else:
+            with self.assertRaises(Denied):
+                verify_ordinary_registration(snapshot,registration,receipt['sourceCursor'])
+        with self.assertRaises(Denied):
+            verify_ordinary_registration(snapshot,{**registration,'receiptDigest':'0'*64},receipt['sourceCursor'])
+
+        for changed in [('other',*args[1:]),(args[0],'other',*args[2:]),
+                        (*args[:3],'other/repo',args[4]),(*args[:4],'other')]:
+            with self.assertRaises(Denied):self.binding.completed_registration(*changed)
+        with patch.object(self.domain,'source_operation',return_value={**receipt,'sourceCursor':'e'*40}):
+            with self.assertRaises(Denied):self.binding.completed_registration(*args)
+        self.make_core()
+        self.assertEqual(receipt,self.binding.completed_registration(*args))
+        self.assertEqual(self.provider.calls,1)
 
     def test_merge_context_exact_repo_and_hard_ask_from_actual_policy_engine(self):
         from fortis_approvals.extensions.composite_authority import (

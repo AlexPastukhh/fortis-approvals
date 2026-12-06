@@ -86,7 +86,7 @@ and private mount reject other SHA values; the offline preview validates the
 same pin. The accepted fixed `executorIdentity` is
 `windows-owner-nonadmin-v1`. This is an owner-reviewable **role label**,
 not a unique Windows user, process PID/SID or live-runtime authentication.
-The changed contract digest invalidates any earlier ASK preview.
+For the Stage 1.3 source candidate the exact preview executorGitSha changes; the v1 contract digest remains unchanged. Stored preview equality denies pre-change dispatch.
 
 The source checks cannot prove which Python code the running Windows
 listener loaded. Before a first protected Gateway release, the owner must
@@ -200,3 +200,8 @@ handling, restrictions and ALLOW/ASK routing are future work, not hidden V1
 prerequisites.
 
 This contract-only PR does not itself enable, deploy or invoke any machine route.
+
+
+### Stage 1.3 reviewed-source successor (local candidate; not installed)
+
+The successor image pins exact E main `1a8feb42d72cfc75070b9e204df0fc8bef9a42c5`; the earlier `3a455fd34c9b442e3480729b377680a895c5399c` pin above is historical. The predecessor image/volume/digest remain intact for original Return. The one explicit owner-private adoption input binds the exact incumbent record, proposal base/HEAD, reviewed image/source, successor nonce and digest into existing Preview/Check/Apply. Each image independently validates its pair; a private offline comparison requires five unchanged files and only executorGitSha changed. The new volume is derived from machineMaterialNonce, mounted at the same fixed path RO/volume-nocopy; subsequent releases inherit this nonce/digest without following the new Registry nonce. No grant change, additional actor, credential rotation or dual live SHA. Actual old/new shell admission, phase/probe compatibility, process identity, original receipt DB and rollback remain separate mandatory gates. This source alone authorizes no provisioning or deployment.

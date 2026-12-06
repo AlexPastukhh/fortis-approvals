@@ -240,7 +240,7 @@ class ProtectedRegistrySuccessor:
                 from .semantic_enrollment import registry_enrollment
                 registry_enrollment(_registry_enrollment_projection(value),
                     authority=value['successorDigest'],repository=value['repository'],
-                    target=value['target'],internal_actor=None)
+                    target=value['target'],internal_actor=None,owner_actor=value['ownerPrincipal'])
             else:
                 sc.need(enrollment_source == _RETAINED_288_ENROLLMENT_SOURCE
                         and source_digest != enrollment_source and not value['transition'],
@@ -279,10 +279,13 @@ class ProtectedRegistrySuccessor:
         expansion=history.expansion
         sc.need(expansion is not None,'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
         review=sc.loads_strict(expansion._review);edge=config['enrollmentEdge']
+        if review['schemaVersion']==3:
+            sc.need(review['ownerPrincipal']==config['ownerPrincipal'],
+                    'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
         if history.delivery_sync is not None:
             sc.need(history.delivery_sync['binding']['mergeSha']==edge['sourceReceipt']['sourceCursor'],
                     'R7_REGISTRY_ENROLLMENT_HISTORY_CHANGED')
-        sc.need(edge['sourceReceipt']['schemaVersion']==(5 if review['schemaVersion']==2 else 4)
+        sc.need(edge['sourceReceipt']['schemaVersion']=={1:4,2:5,3:6}[review['schemaVersion']]
                 and edge['reviewDigest']==expansion.sha
                 and review['contextDigest']==self.context.sha
                 and review['semanticDigest']==self.semantic.sha
@@ -298,7 +301,7 @@ class ProtectedRegistrySuccessor:
         phase_pin = config['interlockDigest']
 
         dynamic=config.get('latestPin') is True
-        def read_latest():return read_latest_interlock(**pins)
+        def read_latest():return read_latest_interlock(**pins,allow_context_fence=True)
         def read_phase():
             if dynamic:
                 record,projection=read_latest()
@@ -318,7 +321,10 @@ class ProtectedRegistrySuccessor:
         def phase_pin():
             if not dynamic:return config['interlockDigest']
             _,projection=read_latest_interlock(instance_id=reader._instance,scope_digest=reader._scope,
-                                                generation=reader._semantic_transport.generation)
+                                                generation=reader._semantic_transport.generation,allow_context_fence=True)
+            if 'contextFence' in projection:
+                from .maintenance_interlock_reader import read_context_anchor
+                read_context_anchor(projection=projection)
             return projection['interlockDigest']
         expected = {**binding, 'policyAuthorityDigest':config['successorDigest'],
                     'interlockDigest':phase_pin()}

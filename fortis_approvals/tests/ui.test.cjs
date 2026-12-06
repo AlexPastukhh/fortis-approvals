@@ -9,7 +9,7 @@ function harness(){
   const elements=new Map(),notifications=[],requests=[],timers=[];
   const state={pending:[],history:[], logged:true, csrf:'known-csrf',permission:'default'};
   class Element{
-    constructor(tag){this.tag=tag;this.children=[];this.dataset={};this.hidden=false;this.textContent='';this.value='';
+    constructor(tag){this.tag=tag;this.isConnected=true;this.children=[];this.dataset={};this.hidden=false;this.textContent='';this.value='';
       this.classList={toggle(){}};this.style={setProperty(){}};this.onclick=null;this.onsubmit=null;}
     addEventListener(type,fn){this['on'+type]=fn;}
     setAttribute(name,value){this[name]=value;}
@@ -76,8 +76,16 @@ function harness(){
     if(state.registration&&url==='/v1/owner/requests/'+state.registration.row.requestId){
       return response(state.registration.row);
     }
+    if(state.checkCard&&url.startsWith('/v1/owner/release-handoff/')){
+      const segment=url.split('/').at(-2);
+      assert.equal(url.split('/').at(-1),state.checkCard.releaseId);
+      assert.equal(opts.method??'GET','GET');
+      if(segment==='readiness'&&state.checkCard.readinessError)
+        return {ok:false,status:403,json:async()=>({error:state.checkCard.readinessError})};
+      return response(segment==='by-release'?state.checkCard.saved:state.checkCard.ready);
+    }
     if(url==='/v1/owner/pending')return response(state.pending);
-    if(url==='/v1/owner/unresolved')return response({items:[],total:0,truncated:false});
+    if(url==='/v1/owner/unresolved')return response(state.unresolved??{items:[],total:0,truncated:false});
     if(url==='/v1/owner/history')return response(state.history);
     if(url==='/v1/owner/decision/session'){
       const body=JSON.parse(opts.body);
@@ -158,23 +166,50 @@ test('ordinary approval uses session+CSRF+exact fingerprint, not WebAuthn prompt
   assert.equal(h.requests.some(r=>r.url==='/v1/owner/decision/begin'),false);
 });
 
-test('semantic discovery shows blocked PR reason and clears it on revoked access',async()=>{
+test('semantic discovery below requests: independent count, collapse and visible errors',async()=>{
+ const html=fs.readFileSync(path.join(__dirname,'../static/index.html'),'utf8');
+ assert.ok(html.indexOf('id="approval-view"')<html.indexOf('id="semantic-discovery-panel"'));
+ assert.match(html,/<details id="semantic-discovery-panel" hidden>/);
  const h=harness();await h.flush();
+ h.state.pending=[row('pending-one')];
+ h.state.unresolved={items:[],total:2,truncated:false};
  h.state.semanticCaps={configured:true,discoveryConfigured:true,repository:'Owner/repo',target:'scope'};
  h.state.discoveryRows=[{number:42,state:'BLOCKED',reason:'CI_NOT_READY'},
+                        {number:43,state:'BLOCKED',reason:'EXTERNAL_MERGE'},
                         {requestId:'ready',state:'PENDING'}];
+ let before=h.requests.filter(r=>r.url.endsWith('/discover')).length;
  await h.run('loadSemanticRegistry()');await h.flush();
  const box=h.elements.get('semantic-discovery-status');
- assert.equal(box.hidden,false);
- assert.equal(box.children.length,1);
+ const panel=h.elements.get('semantic-discovery-panel');
+ const error=h.elements.get('semantic-discovery-error');
+ const count=h.elements.get('semantic-discovery-count');
+ assert.equal(h.requests.filter(r=>r.url.endsWith('/discover')).length,before+1);
+ assert.equal(panel.hidden,false);
+ assert.equal(box.children.length,2);
+ assert.equal(count.textContent,' · 2');
+ assert.equal(h.elements.get('unresolved-count').textContent,' · 2');
+ assert.equal(h.elements.get('requests').children.length,1);
  assert.equal(box.children[0].children[0].href,'https://github.com/Owner/repo/pull/42');
  assert.match(box.children[0].children[1],/CI не подтверждён/);
- h.state.discoveryError=true;
+ assert.match(box.children[1].children[1],/Слито в GitHub/);
+ panel.open=true;h.state.discoveryRows=[{number:42,state:'BLOCKED',reason:'CI_NOT_READY'}];
+ await h.run('loadSemanticRegistry()');
+ assert.equal(panel.open,true);
+ assert.equal(count.textContent,' · 1');
+ assert.equal(h.elements.get('unresolved-count').textContent,' · 2');
+ h.state.discoveryError=true;panel.open=false;
  await h.run('loadSemanticRegistry()');
  assert.equal(box.children.length,0);
- assert.match(box.textContent,/POLICY_DENIED/);
+ assert.equal(panel.hidden,true);
+ assert.equal(error.hidden,false);assert.match(error.textContent,/POLICY_DENIED/);
+ assert.equal(count.textContent,'');
+ h.state.discoveryError=false;h.state.discoveryRows={invalid:true};
+ await h.run('loadSemanticRegistry()');
+ assert.equal(error.hidden,false);assert.match(error.textContent,/UNKNOWN/);
+ h.state.discoveryRows=[];await h.run('loadSemanticRegistry()');
+ assert.equal(error.hidden,true);assert.equal(panel.hidden,true);
  h.run("signedOut('session ended')");
- assert.equal(box.hidden,true);
+ assert.equal(panel.hidden,true);assert.equal(error.hidden,true);
 });
 
 test('merge accounting selects exact owner action and external readback does not request another proof',async()=>{
@@ -438,4 +473,72 @@ test('Registry unavailable or policy denied is visible, without discovery or eff
   assert.equal(h.elements.get('semantic-report').disabled,true);
   assert.deepEqual(h.requests.slice(start).map(r=>r.url),['/v1/owner/registry/semantic/capabilities']);
  }
+});
+
+test('registered CHECK card exposes absent producer and sealed continuation without a false launch',async()=>{
+  const h=harness();await h.flush();
+  const releaseId='11111111-1111-4111-8111-111111111111';
+  h.state.history=[{...row(releaseId),state:'EXECUTED',request:{service:'release',operation:'merge_and_register',target:'fortis-approvals',params:{repository:'AlexPastukhh/fortis-approvals',number:42,classification:'deployment',targets:[{subject:{targetId:'fortis-gateway',environment:'production'},actions:['image-rebuild']}]}}}];
+  h.state.checkCard={releaseId,saved:{state:'NOT_FOUND'},ready:{state:'STOP',reason:'CHECK_MATERIAL_NOT_PRODUCED',job:null}};
+  await h.elements.get('history-tab').onclick();
+  h.elements.get('requests').children[0].onclick();
+  const panel=h.elements.get('detail').children.find(e=>e.tag==='section'&&e.children[0].textContent==='Ordinary CHECK');
+  assert.ok(panel);
+  const detail=panel.children[1],refresh=panel.children[2],check=panel.children[3];
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/ожидает штатной подготовки/);
+  assert.equal(check.disabled,true);
+  h.state.checkCard.saved={state:'CHECK_SEALED',controllerOutcome:{attemptId:'original-attempt'}};
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/продолжить исходную попытку, не создавать новую/);
+  for(const [deliveryOutcome,expected] of [
+    [{phase:'CHECK_SEALED',declined:'Apply'},/отказ владельца до эффекта/],
+    [{phase:'STAGED_TARGET_FROZEN',pending:'Backup'},/не повторять эффект/],
+    [{phase:'CHECK_SEALED',unused:'Apply'},/исходный допуск эффекта не использован/],
+    [{phase:'RETURNED_RECOVERY_HOLD',installed:false},/RECOVERY_HOLD сохранён/],
+    [{phase:'NORMAL',completionDigest:'a'.repeat(64)},/Registry receipts подтверждены/]
+  ]){
+    h.state.checkCard.saved={state:'CHECK_SEALED',controllerOutcome:{attemptId:'original-attempt'},deliveryOutcome};
+    await refresh.onclick();await h.flush();
+    assert.match(detail.textContent,expected);
+    assert.equal(check.disabled,true);
+  }
+  assert.equal(check.disabled,true);
+  assert.equal(h.requests.filter(r=>r.url.includes('/release-handoff/')&&r.opts.method==='POST').length,0);
+});
+
+test('RELEASED retains its receipt through wait, invalidation and unavailable readiness',async()=>{
+  const h=harness();await h.flush();
+  const releaseId='11111111-1111-4111-8111-111111111111';
+  h.state.history=[{...row(releaseId),state:'EXECUTED',request:{service:'release',operation:'merge_and_register',target:'fortis-approvals',params:{repository:'AlexPastukhh/fortis-approvals',number:42,classification:'deployment',targets:[{subject:{targetId:'fortis-gateway',environment:'production'},actions:['image-rebuild']}]}}}];
+  h.state.checkCard={releaseId,saved:{state:'RELEASED',actionId:'action',approvalId:'approval'},ready:{state:'STOP',reason:'RELEASE_ACTION_WAIT',job:null}};
+  await h.elements.get('history-tab').onclick();
+  h.elements.get('requests').children[0].onclick();
+  const panel=h.elements.get('detail').children.find(e=>e.tag==='section'&&e.children[0].textContent==='Ordinary CHECK');
+  const [,detail,refresh,check,recover]=panel.children;
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/^RELEASED.*WAIT:/);
+  assert.equal(check.disabled,true);assert.equal(recover.disabled,true);
+  h.state.checkCard.ready.reason='REGISTRY_CHECKPOINT_CHANGED';
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/^RELEASED.*REGISTRY_CHECKPOINT_CHANGED/);
+  assert.equal(check.disabled,true);assert.equal(recover.disabled,false);
+  h.state.checkCard.ready.reason='WORKER_QUIESCENCE_NOT_CONFIRMED';
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/^RELEASED/);assert.equal(recover.disabled,true);
+  h.state.checkCard.readinessError='RELEASE_HANDOFF_UNRESOLVED';
+  await refresh.onclick();await h.flush();
+  assert.match(detail.textContent,/^RELEASED.*readback недоступен/);
+  assert.equal(check.disabled,true);assert.equal(recover.disabled,true);
+  assert.equal(h.requests.filter(r=>r.url.includes('/release-handoff/')&&r.opts.method==='POST').length,0);
+});
+
+test('no-deployment registration does not start a Windows CHECK query',async()=>{
+  const h=harness();await h.flush();
+  h.state.history=[{...row('registered-docs'),state:'EXECUTED',request:{service:'release',operation:'merge_and_register',
+    target:'fortis-approvals',params:{repository:'AlexPastukhh/fortis-approvals',number:42,classification:'no-deployment'}}}];
+  await h.elements.get('history-tab').onclick();
+  h.elements.get('requests').children[0].onclick();
+  assert.equal(h.elements.get('detail').children.some(e=>e.tag==='section'&&e.children[0].textContent==='Ordinary CHECK'),false);
+  assert.equal(h.requests.some(r=>r.url.includes('/release-handoff/')),false);
 });

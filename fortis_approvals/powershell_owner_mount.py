@@ -132,3 +132,67 @@ def reviewed_machine_mount_digest(*, expected_actor, root=MOUNT):
         digest.update(len(data).to_bytes(4, "big"))
         digest.update(data)
     return digest.hexdigest()
+
+def verify_machine_material_successor(*, expected_actor, predecessor_root,
+                                      predecessor_sha, predecessor_digest,
+                                      successor_digest, root=MOUNT):
+    """Offline private comparison after each image independently validates its pair.
+
+    Caller mounts two exact owner volumes RO in the successor image. The
+    predecessor digest must already be witnessed by the original image;
+    this helper never constructs an adapter accepting the predecessor pin.
+    """
+    import hashlib
+
+    def snapshot(directory):
+        directory = Path(directory)
+        if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+            raise RuntimeError("MACHINE_POWERSHELL_MOUNT_INSECURE")
+        info = directory.stat()
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise RuntimeError("MACHINE_POWERSHELL_MOUNT_INSECURE")
+        if {entry.name for entry in directory.iterdir()} != FILES:
+            raise RuntimeError("MACHINE_POWERSHELL_MOUNT_INCOMPLETE")
+        return {name: _private_file(directory, name, 2048 if name == "profile.json" else 8192)
+                for name in sorted(FILES)}
+
+    def digest(rows):
+        value = hashlib.sha256(b"fortis-machine-powershell-mount-v1\x00")
+        for name, content in rows.items():
+            key = name.encode("ascii")
+            value.update(len(key).to_bytes(2, "big")); value.update(key)
+            value.update(len(content).to_bytes(4, "big")); value.update(content)
+        return value.hexdigest()
+
+    before = Path(predecessor_root)
+    after = Path(root)
+    if before == after or before.samefile(after):
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_ALIAS")
+    if (predecessor_sha != "3a455fd34c9b442e3480729b377680a895c5399c" or
+            predecessor_sha == ACCEPTED_EXECUTOR_GIT_SHA or
+            any(type(x) is not str or re.fullmatch(r"[0-9a-f]{64}", x) is None
+                for x in (predecessor_digest, successor_digest)) or
+            predecessor_digest == successor_digest):
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_PIN_INVALID")
+    if reviewed_machine_mount_digest(expected_actor=expected_actor, root=after) != successor_digest:
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_DIGEST_CHANGED")
+    prior = snapshot(before)
+    next_ = snapshot(after)
+    if digest(prior) != predecessor_digest or digest(next_) != successor_digest:
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_DIGEST_CHANGED")
+    try:
+        p = loads_strict(prior["profile.json"])
+        n = loads_strict(next_["profile.json"])
+        valid = (type(p) is dict and type(n) is dict and set(p) == set(n) == _KEYS
+                 and p["executorGitSha"] == predecessor_sha
+                 and n["executorGitSha"] == ACCEPTED_EXECUTOR_GIT_SHA
+                 and {**p, "executorGitSha": ACCEPTED_EXECUTOR_GIT_SHA} == n
+                 and all(type(p[k]) is type(n[k]) for k in _KEYS)
+                 and all(prior[k] == next_[k] for k in FILES - {"profile.json"}))
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        valid = False
+    if not valid:
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_MATERIAL_CHANGED")
+    if snapshot(before) != prior or snapshot(after) != next_:
+        raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_DIGEST_CHANGED")
+    return successor_digest

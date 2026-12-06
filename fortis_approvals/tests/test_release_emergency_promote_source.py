@@ -285,7 +285,12 @@ class EmergencyPromoteSourceTests(unittest.TestCase):
         head = MANAGE.split("$ForwardParameters=", 1)[0]
         self.assertNotIn("[switch]$EmergencyPromote", head)
         self.assertIn("$Action -cnotin @('Check','Apply')", MANAGE)
-        self.assertIn("if($Action -eq 'Promote'){Promote-Primary;return}", MANAGE)
+        self.assertTrue(
+            "if($Action -eq 'Promote'){\n"
+            "    Promote-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}" in MANAGE,
+            "Promote dispatcher must preserve stock effect and typed readback")
         ret = section(MANAGE, "function Return-Source {",
                       "function Complete-ActionCoreNetwork {")
         self.assertIn("Admit $Old $script:R.source.runtime", ret)

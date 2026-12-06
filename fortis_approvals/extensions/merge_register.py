@@ -13,6 +13,44 @@ from . import composite_journal as journal
 from . import merge_capture
 
 
+def verify_merge_owner_approval(db,row,ctx,owner):
+    sc.need(ctx.owner==owner,'MERGE_REGISTER_OWNER_CHANGED')
+    events=db.execute('SELECT state,at,detail FROM events WHERE request_id=? '
+                      'ORDER BY seq LIMIT 3',(ctx.parent_id,)).fetchall()
+    sc.need([entry[0] for entry in events]==['PENDING','APPROVED','DISPATCHED']
+            and row['created_at']==events[0][1]<=events[1][1]<=events[2][1]
+            and events[1][1]<row['expires_at']
+            and sc.loads_strict(events[0][2])=={'policy':'ASK'},
+            'MERGE_REGISTER_OWNER_AUDIT_CHANGED')
+    proof=sc.loads_strict(events[1][2])
+    sc.fields(proof,('owner','proofSHA256','requestSHA256'))
+    sc.hex_id(proof['proofSHA256'],64)
+    sc.need(proof['owner']==ctx.owner and proof['requestSHA256']==ctx.fingerprint,
+            'MERGE_REGISTER_OWNER_AUDIT_CHANGED')
+
+
+def completed_parent_readback(db,owner,actor,release_id,repository,target):
+    # The caller owns an existing read transaction and exact private state
+    # binding. This is historical receipt verification, not new admission.
+    sc.need(db.in_transaction,'COMPOSITE_READ_TRANSACTION_REQUIRED')
+    row,expansion,authority=journal._parent(db,release_id)
+    payload=sc.loads_strict(row['payload'])
+    sc.need(row['state']=='EXECUTED' and row['decision']=='approve'
+            and row['actor']==actor and row['owner']==owner
+            and payload['service']=='release' and payload['operation']=='merge_and_register'
+            and payload['target']==target and payload['params']['repository']==repository,
+            'RELEASE_PARENT_NOT_CONFIRMED')
+    ctx=GroupAdapter._context(row,expansion['steps'][1],authority)
+    verify_merge_owner_approval(db,row,ctx,owner)
+    view=journal.inspect(db,release_id)
+    sc.need(view['allConfirmed'] and len(view['steps'])==2
+            and sc.loads_strict(row['result'])=={
+                'kind':'COMPOSITE_CONFIRMED','parentId':release_id,
+                'receipts':[step['receipt'] for step in view['steps']]},
+            'RELEASE_PARENT_NOT_CONFIRMED')
+    return ctx,view['steps'][1]['receipt']['receiptDigest']
+
+
 class MergeRegisterAdapter(GroupAdapter):
     def __init__(self, *, binding, ordinary=None):
         super().__init__(binding=binding, ordinary=ordinary)
@@ -311,20 +349,32 @@ class MergeRegisterBinding:
             return row,expansion,authority,view
 
     def _verify_owner_approval(self,db,row,ctx):
-        core=self.adapter.core
-        sc.need(ctx.owner==core.owner_verifier.owner,'MERGE_REGISTER_OWNER_CHANGED')
-        events=db.execute('SELECT state,at,detail FROM events WHERE request_id=? '
-                          'ORDER BY seq LIMIT 3',(ctx.parent_id,)).fetchall()
-        sc.need([entry[0] for entry in events]==['PENDING','APPROVED','DISPATCHED']
-                and row['created_at']==events[0][1]<=events[1][1]<=events[2][1]
-                and events[1][1]<row['expires_at']
-                and sc.loads_strict(events[0][2])=={'policy':'ASK'},
-                'MERGE_REGISTER_OWNER_AUDIT_CHANGED')
-        proof=sc.loads_strict(events[1][2])
-        sc.fields(proof,('owner','proofSHA256','requestSHA256'))
-        sc.hex_id(proof['proofSHA256'],64)
-        sc.need(proof['owner']==ctx.owner and proof['requestSHA256']==ctx.fingerprint,
-                'MERGE_REGISTER_OWNER_AUDIT_CHANGED')
+        return verify_merge_owner_approval(db,row,ctx,self.adapter.core.owner_verifier.owner)
+
+    def completed_parent(self,owner,actor,release_id,repository,target):
+        """Read the exact terminal parent, not a new merge authorization."""
+        a=self.adapter
+        sc.need(type(a) is MergeRegisterAdapter and a.binding is self
+                and owner==a.core.owner_verifier.owner)
+        with a.core._db() as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            return completed_parent_readback(db,owner,actor,release_id,repository,target)
+
+    def completed_registration(self,owner,actor,release_id,repository,target):
+        ctx,expected=self.completed_parent(owner,actor,release_id,repository,target)
+        receipt=self._completed_source(ctx)
+        sc.need(type(receipt) is dict and receipt.get('kind')=='MERGE'
+                and receipt.get('operationId')==ctx.step_id
+                and receipt.get('deploymentAuthorized') is False
+                and sc.digest(receipt)==expected,
+                'RELEASE_REGISTRATION_RECEIPT_CHANGED')
+        sc.need(self.completed_parent(owner,actor,release_id,repository,target)==(ctx,expected),
+                'RELEASE_PARENT_CHANGED')
+        return receipt
+
+    def _completed_source(self,ctx):
+        return self.registry.source_operation(ctx.step_id)
 
     def _merge_receipt(self,ctx,receipt):
         p=ctx.params['proposal']
@@ -469,4 +519,9 @@ class TransportMergeRegisterBinding(MergeRegisterBinding):
 
     def _lookup_source(self,ctx):
         self._check(ctx,lookup=True)
+        return self.registry.source_operation(ctx.actor,self._source_context(ctx),ctx.params['proposal'])
+
+    def _completed_source(self,ctx):
+        # The existing private SOURCE_LOOKUP is passive, including for a
+        # terminal parent. No effect-time merge authorization is reused.
         return self.registry.source_operation(ctx.actor,self._source_context(ctx),ctx.params['proposal'])

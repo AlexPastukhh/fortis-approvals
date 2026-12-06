@@ -409,6 +409,13 @@ class UnifiedPolicyCore(IncidentCore):
         # The owner controls the OUTER autonomy level. Trusted provider
         # adapters independently enforce their own required approval and
         # scope. Never turn an inner ASK/DENY into automatic execution.
+        # The exact release CHECK approval has no merge provider effect.
+        # Do not call MergeRegisterAdapter.inner_policy for a distinct action.
+        if payload.get('service')=='release' and payload.get('operation') in ('check_ordinary','read_handoff','apply_ordinary','backup_ordinary','promote_ordinary'):
+            from .release_check_approval import _release_composition_matches
+            required='ALLOW' if payload['operation']=='read_handoff' else 'ASK'
+            approval=getattr(self,'_release_check_approval',None)
+            return required if outer==required and _release_composition_matches(self,approval) else 'DENY'
         adapter=self.adapters.get(payload['service'])
         predicate=getattr(adapter,'inner_policy',None)
         if not callable(predicate):
@@ -420,11 +427,18 @@ class UnifiedPolicyCore(IncidentCore):
                    key={'DENY':0,'ASK':1,'ALLOW':2}.__getitem__)
 
     def _policy(self, actor, payload):
+        # A private Core ASK is never an ordinary policy coordinate. No
+        # unbound, composing, unknown-operation or legacy-rule fallback.
+        if payload.get('service')=='release-check-authorization':
+            from .release_check_approval import OPERATIONS, _release_composition_matches
+            approval=getattr(self,'_release_check_approval',None)
+            if (self._constructing or self._composing or self.authority is None
+                    or payload.get('operation') not in OPERATIONS
+                    or not _release_composition_matches(self,approval)):
+                return 'DENY'
+            return approval.policy(actor,payload)
         if self._constructing or self._composing:
             return super()._policy(actor,payload)
-        # A private Core ASK adapter represents one synchronous READ
-        # authorization. It has no machine-write policy coordinate or
-        # externally addressable direct Core route.
         read_approval=getattr(self,'_owner_read_approval',None)
         if (read_approval is not None and
                 (payload.get('service'),payload.get('operation')) ==

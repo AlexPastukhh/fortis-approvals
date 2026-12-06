@@ -178,8 +178,18 @@ class CheckedImageSourceTests(unittest.TestCase):
 
     def test_unrelated_backup_and_promote_paths_stay_guarded(self):
         self.assertIn("-or $PreserveApprovedRequest -or $CheckedImageRecord -or $AllowUncertainGrowth)", SCRIPT)
-        self.assertIn("if($Action -eq 'Backup'){Backup-Primary;return}", SCRIPT)
-        self.assertIn("if($Action -eq 'Promote'){Promote-Primary;return}", SCRIPT)
+        self.assertTrue(
+            "if($Action -eq 'Backup'){\n"
+            "    Backup-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}" in SCRIPT,
+            "Backup dispatcher must preserve stock effect and typed readback")
+        self.assertTrue(
+            "if($Action -eq 'Promote'){\n"
+            "    Promote-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}" in SCRIPT,
+            "Promote dispatcher must preserve stock effect and typed readback")
         self.assertIn("PRIMARY_VERIFIED_BACKUP_REQUIRED", PRIMARY)
         self.assertIn("PRIMARY_BACKUP_RECEIPT_INVALID", PRIMARY)
 

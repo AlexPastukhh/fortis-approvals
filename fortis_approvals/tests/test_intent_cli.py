@@ -25,6 +25,11 @@ class CLITests(unittest.TestCase):
         client,result=self.invoke(['create_task'],json.dumps(dict(task='agent',baseSha='a'*40,adoptHeadSha=None)))
         self.assertEqual(result['status'],'DONE')
         self.assertIsNone(client.command.call_args.kwargs['request_id'])
+        client,result=self.invoke(['inspect'],json.dumps(dict(task='agent')))
+        self.assertEqual(result['status'],'DONE')
+        self.assertIsNone(client.command.call_args.kwargs['request_id'])
+        self.assertEqual(client.command.call_args.args,
+                         ('inspect','fortis-approvals',{'task':'agent'}))
         client,_=self.invoke(['publish'],json.dumps(dict(task='agent',expectedHeadSha=None,newSha='b'*40)))
         self.assertIsNone(client.publish.call_args.kwargs['request_id'])
     def test_retry_accepts_only_intent_id_and_never_reads_stdin(self):
@@ -45,7 +50,7 @@ class CLITests(unittest.TestCase):
         client.resume.assert_called_once_with(ident)
         client.intents.retry.assert_not_called()
     def test_missing_or_mixed_handle_fails_before_client_creation(self):
-        for args in [['retry'],['retry','--intent-id','x','--request-id','y'],['inspect'],
+        for args in [['retry'],['retry','--intent-id','x','--request-id','y'],['resume'],['result'],
                      ['publish','--intent-id','x']]:
             with patch.object(sys,'argv',['workflow',*args]),patch.object(sys,'stderr',io.StringIO()),\
                  patch('fortis_approvals.workflow.client.default_client') as create:

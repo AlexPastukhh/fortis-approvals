@@ -2,6 +2,14 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
+import pathlib
+import tempfile
+import types
+from unittest.mock import patch
+from fortis_approvals.core import Denied
+from fortis_approvals.integrations.registry_contracts import merge_evidence as me
+from fortis_approvals.extensions import successor_source_delivery as module
 from pathlib import Path
 import unittest
 
@@ -59,6 +67,55 @@ def run_read(fake):
 
 
 class AutoOwnerSourceTests(unittest.TestCase):
+    def test_stock_typed_context_cannot_be_consumed_by_manual_check(self):
+        import os
+        import subprocess
+        from tempfile import TemporaryDirectory
+        pwsh=os.getenv('FORTIS_ORDINARY_PREPARATION_PWSH')
+        if not pwsh:self.skipTest('explicit isolated PowerShell fixture required')
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'maintenance-fixture.json').write_text('{}')
+            script=r'''
+$ErrorActionPreference='Stop'
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:FORTIS_TEST_STOCK,[ref]$null,[ref]$null)
+$node=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Prepare-SuccessorMaintenanceContext'},$true)
+. ([scriptblock]::Create($node.Extent.Text))
+$ReleaseBase=$env:FORTIS_TEST_ROOT
+$Source=@{runtime=@{runId='fixture'}}
+$Digest='a'*64
+$script:Stored=[pscustomobject]@{intentDigest=$Digest;handoffIntentDigest=$Digest}
+function Read-Private {param($Path) $script:Stored}
+function Write-Private {throw 'UNEXPECTED_MUTATION'}
+function Read-Host {throw 'UNEXPECTED_PROMPT'}
+function State-Helper {throw 'UNEXPECTED_PROJECTION'}
+function Read-OrdinarySuccessorSource {throw 'UNEXPECTED_PROVIDER_READ'}
+function Assert-Failure([scriptblock]$Call,[string]$Expected) {
+    $Caught=$null
+    try {$null=& $Call} catch {$Caught=$_.Exception.Message}
+    if($Caught -cne $Expected){throw "expected $Expected got $Caught"}
+}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest ('b'*64)} 'RELEASE_HANDOFF_INTENT_CHANGED'
+$script:Stored.handoffIntentDigest='b'*64
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_HANDOFF_INTENT_CHANGED'
+$script:Stored=[pscustomobject]@{intentDigest=$Digest}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest $Digest} 'RELEASE_HANDOFF_INTENT_CHANGED'
+# The legacy untyped manual route still reaches its existing pin checks;
+# a matching typed original may likewise proceed to those checks.
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
+$script:Stored=[pscustomobject]@{intentDigest=$Digest;handoffIntentDigest=$Digest}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest $Digest} 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
+Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
+'''
+            env={**os.environ,'FORTIS_TEST_ROOT':str(root),
+                 'FORTIS_TEST_STOCK':str(ROOT/'fortis_approvals/deploy/Manage-Integrations.ps1')}
+            r=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-Command',script],
+                env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(0,r.returncode,r.stdout+r.stderr)
+            self.assertIn('TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT',r.stdout)
+            self.assertEqual('{}',(root/'maintenance-fixture.json').read_text())
+
     def test_ordinary_preparation_controller_adapter(self):
         import os
         import subprocess
@@ -70,11 +127,36 @@ class AutoOwnerSourceTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ORDINARY_PREPARE_DTO_MOUNTS_SEQUENCE_PASS',result.stdout)
         self.assertIn('ORDINARY_PREPARE_ROOT_ALIAS_PREWRITE_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARING_ORIGINAL_RESUME_PASS',result.stdout)
+        self.assertIn('TYPED_PHASE_DECLINE_AND_DRIFT_PASS',result.stdout)
+        self.assertIn('STOCK_DURABLE_PHASE_GATE_PASS',result.stdout)
+        self.assertIn('STOCK_PHASE_AUTHORIZATION_BEFORE_ORIGINAL_RECORD_PASS',result.stdout)
+        self.assertIn('STOCK_OFFLINE_MATERIAL_SETTLEMENT_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARATION_AUTHORITY_EFFECT_ORDER_PASS',result.stdout)
+        self.assertIn('FORTIS_SUCCESSOR_ORDINARY_RETURN_SELFTEST_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARATION_LIVE_PEER_SCOPE_PASS',result.stdout)
+        self.assertIn('STOCK_RESOURCE_ORIGINAL_READBACK_PASS',result.stdout)
+        material=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+            str(ROOT/'fortis_approvals/tests/machine_material_adoption_fixture.ps1')],
+            cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(material.returncode,0,material.stdout+material.stderr)
+        self.assertIn('BINDING_INHERITANCE_AND_ROLLBACK_PASS',material.stdout)
+        self.assertIn('FROZEN_CHECK_APPLY_BINDING_PASS',material.stdout)
+        self.assertIn('EXACT_ADOPTION_LINEAGE_AND_PAIR_NEGATIVES_PASS',material.stdout)
+        shell=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+            str(ROOT/'fortis_approvals/tests/ordinary_shell_admission_fixture.ps1')],
+            cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(shell.returncode,0,shell.stdout+shell.stderr)
+        self.assertIn('PROTECTED_PROFILE_CAPABILITY_PASS',shell.stdout)
+        self.assertIn('SHARED_SHELL_PHASE_RESTART_RETURN_INHERITANCE_PASS',shell.stdout)
+
+
         # Compare the actual controller argv against the real loader defaults,
         # not a second literal of the controller's mount destinations.
         from fortis_approvals import powershell_owner_mount as machine
         from fortis_approvals.integrations.github import publisher_owner_mount as publisher
         from fortis_approvals import r7_registry_reader_mount as reader
+        from fortis_approvals.integrations.registry_contracts import merge_evidence
         from fortis_approvals.extensions import maintenance_interlock_reader as maintenance
         from inspect import signature
         from tempfile import TemporaryDirectory
@@ -93,6 +175,7 @@ class AutoOwnerSourceTests(unittest.TestCase):
             with self.subTest(publisher=row['publisher'],machine=row['machine']):
                 expected={'/incumbent':'incumbent-state',str(reader.MOUNT):'incumbent-reader',
                           '/run/fortis-secrets':'fixture-vault',
+                          str(merge_evidence.MOUNT):'fortis-registry-source-evidence-87654321123442348234123456789abc',
                           str(maintenance.MOUNT):'fortis-r7-maintenance-interlock-v3',
                           str(maintenance.LATEST_MOUNT):'fortis-r7-maintenance-anchor-v3'}
                 if row['publisher']:expected[publisher_path]='fortis-r7-publisher-activation'
@@ -144,7 +227,7 @@ class AutoOwnerSourceTests(unittest.TestCase):
         self.assertIn("(publisher_profile is not None)==p['publisherMounted']",admission)
         self.assertIn("(machine_shell is not None)==p['machineMounted']",admission)
         self.assertIn('(Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)',preview)
-        self.assertIn('(Image-MachinePowerShell-Preflight -ImageId $script:Image) -cne (Read-MachinePowerShellDigest $Source.runtime)',preview)
+        self.assertIn('(Image-MachinePowerShell-Preflight -ImageId $script:Image -Name (Read-MachinePowerShellVolume $Source.runtime)) -cne (Read-MachinePowerShellDigest $Source.runtime)',preview)
         self.assertIn('$EnablePublisherMount -or $script:PublisherActivationVolume -cne (Read-PublisherActivationVolume $SourceForOwnerShell.runtime)',SOURCE)
         self.assertIn('$RegistryCrashRecovery -or $PreserveApprovedRequest -or $EnablePublisherMount -or',SOURCE)
         self.assertNotIn('RELEASE_EXPANDING_PUBLISHER_ACTIVE',SOURCE)
@@ -225,7 +308,11 @@ class AutoOwnerSourceTests(unittest.TestCase):
     def test_ordinary_entrypoint_uses_protected_check_and_exact_stopped_source(self):
         dispatch=SOURCE[ SOURCE.index("if($Report.status -cne 'READY')"): ]
         self.assertLess(dispatch.index('Assert-PairedReleaseProbes $SourceForOwnerShell'),
-                        dispatch.index('Prepare-SuccessorMaintenanceContext $SourceForOwnerShell $OrdinaryCandidate -Report $Report'))
+                        dispatch.index('Invoke-OrdinaryCheck $SourceForOwnerShell $OrdinaryCandidate $Report'))
+        ordinary=SOURCE.split('function Invoke-OrdinaryCheck {',1)[1].split('function Complete-OrdinarySuccessorCheck {',1)[0]
+        self.assertLess(ordinary.index('Assert-Previous-Image-Retained $Source'),
+                        ordinary.index('Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report'))
+        self.assertIn('RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN',ordinary)
         self.assertIn("if(-not $OrdinaryPairRequested){",dispatch)
         self.assertIn("if($Bootstrap289 -and $Action -ceq 'Apply')",dispatch)
         preflight=dispatch.split("Step 'REPO_CLIENT_PREFLIGHT'",1)[1].split("Step 'PREVIOUS_IMAGE_RETENTION_PREFLIGHT'",1)[0]
@@ -341,10 +428,27 @@ class AutoOwnerSourceTests(unittest.TestCase):
             'RELEASE_PREVIOUS_IMAGE_MISSING',
             'Assert-Previous-Image-Retained $Source',
             'RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN',
-            "if($Action -eq 'Backup'){Backup-Primary;return}",
-            "if($Action -eq 'Promote'){Promote-Primary;return}",
+            "if($Action -eq 'Backup'){\n"
+            "    Backup-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}",
+            "if($Action -eq 'Promote'){\n"
+            "    Promote-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}",
         ):
-            with self.subTest(marker=marker):self.assertIn(marker,SOURCE)
+            with self.subTest(marker=marker):
+                self.assertTrue(marker in SOURCE, "Missing controller guard: " + marker)
+        phase=SOURCE.index("$Declined=Confirm-TypedDeliveryPhase $script:TypedHandoff $HandoffMode")
+        approved=SOURCE.index("RELEASE_APPROVED_BACKUP_PROMOTE_REQUIRES_QUIESCENCE")
+        claimed=SOURCE.index("RELEASE_CLAIMED_BACKUP_PROMOTE_REQUIRES_QUIESCENCE")
+        decline=SOURCE.index("if($Declined){Write-TypedHandoffResult $Declined;return}",phase)
+        for action in ('Backup','Promote'):
+            dispatch=SOURCE.index("if($Action -eq '"+action+"'){\n")
+            self.assertLess(phase,decline)
+            self.assertLess(decline,dispatch)
+            self.assertLess(approved,dispatch)
+            self.assertLess(claimed,dispatch)
         for disallowed in ('reconcile(','.publish(','.submit(','.execute('):
             self.assertNotIn(disallowed,read_code())
 
@@ -409,6 +513,64 @@ class AutoOwnerSourceTests(unittest.TestCase):
         for token in ('@($Snapshot.pending).Count','@($Snapshot.dispatched).Count',
                       '@($Snapshot.approved).Count'):
             self.assertIn(token,SOURCE)
+
+
+class AdmissionReplayMountTests(unittest.TestCase):
+    def setUp(self):
+        code=SOURCE.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
+        self.scope={'__name__':'fixture_admission'}
+        exec(compile(code,'<stock-admission-mount>','exec'),self.scope)
+        self.original=module.SuccessorSourceDelivery
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)/'evidence';self.root.mkdir(mode=0o750);self.root.chmod(0o2750)
+        self.uid,self.gid=os.getuid(),os.getgid()
+        self.reader=types.SimpleNamespace(_reader=(self.uid,99999),_registry=(0,99998,self.gid))
+        self.enterContext(patch.object(me,'MOUNT',self.root))
+        self.mount_mode=b'ro';self.fs_flags=os.ST_RDONLY
+        real_read=pathlib.Path.read_bytes;real_statvfs=os.statvfs
+        def read(path):
+            if path==pathlib.Path('/proc/self/mountinfo'):
+                return b'1 2 0:42 / '+os.fsencode(self.root)+b' '+self.mount_mode+b' - ext4 /dev/fixture rw\n'
+            return real_read(path)
+        def flags(path):
+            if pathlib.Path(path)==self.root:return types.SimpleNamespace(f_flag=self.fs_flags)
+            return real_statvfs(path)
+        self.enterContext(patch.object(pathlib.Path,'read_bytes',read))
+        self.enterContext(patch.object(os,'statvfs',flags))
+        s=self.root.stat();self.pin={'device':s.st_dev,'inode':s.st_ino}
+    def construct(self,cls,**kwargs):
+        return cls(backend=None,repository='AlexPastukhh/fortis-approvals',state_root=self.root.parent,producer_uid=kwargs.get('uid',self.uid),registry_gid=kwargs.get('gid',self.gid))
+    def readonly(self,**changes):
+        return self.construct(self.scope['replay_delivery_type'](self.reader,{**self.pin,**changes}))
+    def test_actual_constructor_missing_mount_and_rw_mode(self):
+        self.root.rmdir()
+        with self.assertRaises(FileNotFoundError):self.construct(self.original)
+        self.root.mkdir();self.root.chmod(0o2750)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.construct(self.original)
+        self.mount_mode=b'rw';self.fs_flags=0
+        self.assertIs(type(self.construct(self.original)),self.original)
+    def test_exact_ro_and_no_effects(self):
+        replay=self.readonly();replay.check_mount()
+        for method in ('review','merged','_fetch'):
+            with self.assertRaisesRegex(RuntimeError,'ADMISSION_REPLAY_DELIVERY_EFFECT_DENIED'):getattr(replay,method)()
+        self.assertIs(module.SuccessorSourceDelivery,self.original)
+    def test_bad_inode_or_device(self):
+        for key in ('inode','device'):
+            with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED'):self.readonly(**{key:self.pin[key]+1})
+    def test_writable_or_inconsistent_mount(self):
+        for mode,flags in ((b'rw',0),(b'ro',0),(b'rw',os.ST_RDONLY)):
+            self.mount_mode,self.fs_flags=mode,flags
+            with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
+    def test_bad_owner_mode_or_missing(self):
+        replay_type=self.scope['replay_delivery_type'](self.reader,self.pin)
+        with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED'):self.construct(replay_type,uid=self.uid+1)
+        self.root.chmod(0o750)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
+        self.root.rmdir()
+        with self.assertRaises(FileNotFoundError):self.readonly()
+    def test_symlink(self):
+        moved=self.root.with_name('moved');self.root.rename(moved);self.root.symlink_to(moved)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
 
 
 if __name__=='__main__':

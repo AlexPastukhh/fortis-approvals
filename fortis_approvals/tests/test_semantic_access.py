@@ -181,6 +181,17 @@ class SemanticAccessTests(fixture.LineageFixture,unittest.TestCase):
             self.assertEqual(out['data']['data']['subject'],self.subjects[0])
             self.assertEqual(self.http(path,q,owner=owner)[0],403)
 
+    def test_internal_allow_only_never_materializes_ask(self):
+        q=self.query('get_component',{'subject':self.subjects[0]})
+        before=self.core.owner_list(pending=False)
+        with self.assertRaisesRegex(Denied,'POLICY_DENIED'):
+            self.access.read('owner-actor',q,allow_only=True)
+        self.assertEqual(self.core.owner_list(pending=False),before)
+        self.assertEqual(self.core.owner_list(),[])
+        allowed=self.query('list_components')
+        self.assertIn('data',self.access.read('owner-actor',allowed,allow_only=True))
+        self.assertEqual(self.core.owner_list(pending=False),before)
+
     def test_owner_and_machine_write_provenance(self):
         q=self.query('report_release_result',self.report())
         status,result=self.http(PREFIX+'/submit',q,owner=True)

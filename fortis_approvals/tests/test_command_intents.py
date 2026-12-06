@@ -34,6 +34,10 @@ class GitHub:
         assert any(request_id in [a['requestId'] for a in r['attempts']] for r in saved)
         outcome = self.outcomes.pop(0) if self.outcomes else 'success'
         if outcome == 'before': raise Denied('FORTIS_HTTP_500')
+        if outcome in ('RELEASE_MAINTENANCE','MAINTENANCE_STATE_UNKNOWN','POLICY_DENIED'):raise Denied(outcome)
+        if outcome=='maintenance_pre_delegate':
+            exc=Denied('RELEASE_MAINTENANCE');exc.maintenance_pre_delegate=True
+            raise exc
         row = {'requestId': request_id, 'target': repo, 'operation': operation,
                'params': copy.deepcopy(params)}
         self.parent.rows[request_id] = {'request': row, 'state': 'UNCERTAIN'}
@@ -181,6 +185,70 @@ class IntentTests(unittest.TestCase):
         self.client.github.outcomes = ['competing']
         self.assertEqual(self.pr()['status'], 'STOP')
         self.assertEqual(len(self.client.github.posts), 1)
+
+    def test_maintenance_admission_is_not_an_effect_retry(self):
+        for code,kind in (('RELEASE_MAINTENANCE','WAIT_MAINTENANCE'),
+                          ('MAINTENANCE_STATE_UNKNOWN','READ_ORIGINAL_OR_STOP'),
+                          ('POLICY_DENIED','STOP_POLICY')):
+            self.client.github.outcomes=[code]
+            result=self.pr(__import__('uuid').uuid4().hex[:8]+'-1111-4111-8111-111111111111')
+            self.assertEqual(result['code'],code)
+            self.assertEqual(result['nextAction']['kind'],kind)
+            self.assertFalse(result['nextAction']['retryEffect'])
+            count=len(self.client.github.posts)
+            self.assertEqual(self.client.intent.retry(result['intentId'])['code'],code)
+            self.assertEqual(len(self.client.github.posts),count)
+
+    def test_proven_maintenance_reentry_requires_explicit_retry_and_exact_absence(self):
+        self.client.github.outcomes=['maintenance_pre_delegate','success']
+        r=self.pr(IDENT)
+        self.assertEqual(r['code'],'RELEASE_MAINTENANCE')
+        self.assertEqual(self.pr(IDENT)['code'],'RELEASE_MAINTENANCE')
+        self.assertEqual(self.client.github.posts,[IDENT])
+        result=self.client.intent.retry(r['intentId'])
+        self.assertEqual(result['status'],'DONE')
+        self.assertEqual(len(self.client.github.posts),2)
+        self.assertNotEqual(self.client.github.posts[-1],IDENT)
+
+    def test_workspace_uuid_exists_before_submit_and_claim(self):
+        from fortis_approvals.workflow.client import WorkflowClient
+        from threading import Event
+        import uuid
+        ids=[];submitted=Event()
+        def post(path,body,**kw):
+            ident=body['requestId']
+            self.assertEqual(str(uuid.UUID(ident)),ident)
+            ids.append(ident)
+            if path.endswith('/submit'):
+                submitted.set()
+                return {'requestId':ident,'state':'PENDING'}
+            submitted.wait(1)
+            return {'job':None}
+        c=WorkflowClient(gateway=SimpleNamespace(post=post),worker=None)
+        r=c.command('stage','sandbox',{},reason='fixture')
+        self.assertEqual(r['state'],'PENDING')
+        self.assertTrue(ids)
+        self.assertEqual(set(ids),{r['requestId']})
+        count=len(ids)
+        with self.assertRaisesRegex(Denied,'WORKFLOW_REQUEST_ID_INVALID'):
+            c.command('stage','sandbox',{},request_id='bad',reason='fixture')
+        self.assertEqual(len(ids),count)
+
+    def test_claim_denial_keeps_original_uuid_and_submit_failure(self):
+        from fortis_approvals.workflow.client import WorkflowClient
+        from threading import Event
+        failed=Event();ids=[]
+        def post(path,body,**kw):
+            ids.append(body['requestId'])
+            if path.endswith('/submit'):
+                failed.set()
+                raise Denied('POLICY_DENIED')
+            failed.wait(1)
+            raise Denied('RELEASE_MAINTENANCE')
+        c=WorkflowClient(gateway=SimpleNamespace(post=post),worker=None)
+        with self.assertRaisesRegex(Denied,'POLICY_DENIED') as caught:
+            c.command('commit','sandbox',{},reason='fixture')
+        self.assertEqual(set(ids),{caught.exception.request_id})
 
     def test_denied_write_not_retried(self):
         self.client.github.outcomes = ['denied']

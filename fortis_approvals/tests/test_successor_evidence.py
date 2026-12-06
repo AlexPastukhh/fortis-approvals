@@ -1744,6 +1744,16 @@ class ImpactTests(unittest.TestCase):
         if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
         self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True, linked_controller='forward', manual_edges=3)
 
+    def test_next_reviewed_handoff_epoch_stock_forward(self):
+        if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True,
+            linked_controller='next_epoch_forward',manual_edges=3)
+
+    def test_next_reviewed_handoff_epoch_stock_return(self):
+        if not os.getenv('FORTIS_EXPANDING_CONTROLLER_PWSH'):self.skipTest('explicit isolated PowerShell fixture required')
+        self._owner_portal_merge(kernel_peer=True, corrective=True, rebind_seal=True,
+            linked_controller='next_epoch_return',manual_edges=3)
+
     def _owner_portal_merge(self, *, base_race=False, partial=False, external=False,
                             kernel_peer=False, corrective=False, rebind_seal=False, preview_authority=False,
                             linked_controller=False, replay_admission=False, manual_edges=0,
@@ -1785,6 +1795,7 @@ class ImpactTests(unittest.TestCase):
         from fortis_approvals.workflow.adapters import NativeGitHubAdapter
 
         repo=REPOSITORY
+        release_target='fortis-approvals' if linked_controller in ('next_epoch_forward','next_epoch_return') else 'scope'
         profile=from_resolved_catalog(self.catalog,_resolved(self.binding,self.catalog),
             repository=repo,catalog_sha256=sha(self.catalog_text.encode()),build_pins={})
         self.verifier.repository=repo
@@ -2092,21 +2103,21 @@ class ImpactTests(unittest.TestCase):
                 generation=OLD,read_interlock=controller.read,read_holds=transport.maintenance_snapshot)
         action=('release','merge_and_register')
         recipe_digest=definition(*action).definition_digest
-        grants=(MergeContextGrant('owner-actor','scope','github','merge_pull_request',
+        grants=(MergeContextGrant('owner-actor',release_target,'github','merge_pull_request',
                      'fortis-approvals',repo,recipe_digest),
-                MergeContextGrant('owner-actor','scope','registry','register_merge',
-                     'scope',repo,recipe_digest))
+                MergeContextGrant('owner-actor',release_target,'registry','register_merge',
+                     release_target,repo,recipe_digest))
         grant_rows=sorted([g.record() for g in grants],key=sc.canonical)
         enrollment=ContextEnrollment(grants,source_digest=enrollment_source,
             expected_digest=sc.digest({'schemaVersion':1,'sourceDigest':enrollment_source,'grants':grant_rows}))
         semantic_rows=[
-            ('owner-actor',*action,'scope',{'repository':repo}),
-            ('owner-actor',*action,'scope',lineage.subjects[0]),
+            ('owner-actor',*action,release_target,{'repository':repo}),
+            ('owner-actor',*action,release_target,lineage.subjects[0]),
             ('owner-actor','github','list_pull_requests','fortis-approvals',{'repository':repo})]
         for actor in ('owner-actor',machine_actor):
-            semantic_rows.append((actor,'registry','get_component','scope',lineage.subjects[0]))
+            semantic_rows.append((actor,'registry','get_component',release_target,lineage.subjects[0]))
             for operation in ('list_components','plan_batch'):
-                semantic_rows.extend((actor,'registry',operation,'scope',subject)
+                semantic_rows.extend((actor,'registry',operation,release_target,subject)
                                      for subject in ({'repository':repo},lineage.subjects[0]))
         semantic_rows=[dict(zip(('actor','service','operation','target','subject'),r))
                        for r in semantic_rows]
@@ -2220,7 +2231,7 @@ class ImpactTests(unittest.TestCase):
             if kernel_peer:
                 from contextlib import nullcontext
                 config = {
-                    'schemaVersion':1, 'repository':repo, 'target':'scope', 'ownerPrincipal':'owner-actor',
+                    'schemaVersion':1, 'repository':repo, 'target':release_target, 'ownerPrincipal':'owner-actor',
                     'context':grant_rows, 'contextDigest':enrollment.sha,
                     'semantic':semantic_rows, 'semanticDigest':semantic.sha,
                     'successorDigest':digest, 'companionDigest':companion,
@@ -2233,7 +2244,7 @@ class ImpactTests(unittest.TestCase):
                     config.update(schemaVersion=2, retainedEnrollmentSourceDigest=enrollment_source)
                 if initial:
                     source_config = {'ownerActor':'owner-actor', 'ownerName':owner.owner,
-                        'target':'scope', 'policyAuthorityDigest':digest, 'interlockDigest':controller.pin,
+                        'target':release_target, 'policyAuthorityDigest':digest, 'interlockDigest':controller.pin,
                         'validatorRevision':self.pin, 'impactBinding':self.binding, 'buildPins':{}}
                     _, registry_config = owner_read_configuration(lineage,self.root,
                         operation=('list_components','plan_batch'),machine_actor=machine_actor,
@@ -2399,13 +2410,13 @@ class ImpactTests(unittest.TestCase):
                 return NativeMergeProvider(local_discovery,local_reader)
             composition=ReviewedRegistrySuccessor(history=history,
                 context=enrollment,
-                semantic=semantic,owner_principal='owner-actor',repository=repo,target='scope',
+                semantic=semantic,owner_principal='owner-actor',repository=repo,target=release_target,
                 build_native_provider=native_provider,transport=transport,gate=gate,
                 profile_digest=sc.digest(profile),successor_digest=digest,
                 companion_digest=companion,transition=transition,
                 provider_guard=lambda a,row,step:
                     ProviderGuard(True,a=='owner-actor','ASK' if step['ordinal']==0 else 'ALLOW','a'*64),
-                effect_guard=lambda ctx:ctx.actor=='owner-actor' and ctx.target=='scope',
+                effect_guard=lambda ctx:ctx.actor=='owner-actor' and ctx.target==release_target,
                 ready=lambda *_:True)
             core.auth=composition.owner_auth(machine,owner)
             base=RepoIntentBroker(core,actor_operations={})
@@ -2437,7 +2448,7 @@ class ImpactTests(unittest.TestCase):
             # copying the source. No provider execution or product approval.
             cookie,csrf=G2WebAuthnTest.login(self)
             for service,op,target,policy in (
-                    ('release','merge_and_register','scope','ASK'),
+                    ('release','merge_and_register',release_target,'ASK'),
                     ('github','merge_pull_request','fortis-approvals','ASK'),
                     ('github','list_pull_requests','fortis-approvals','ALLOW')):
                 coord=('owner-actor',service,op,target)
@@ -2680,6 +2691,20 @@ class ImpactTests(unittest.TestCase):
             if linked_controller:
                 from fortis_approvals.tests.test_registry_source_lineage import SourceLineageTests
                 from fortis_approvals.tests.expanding_controller_fixture import exercise
+                def replay_linked_admission(reader,incumbent_core,expected,evidence_binding):
+                    source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
+                    code=source.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
+                    env={'__name__':'linked_offline_admission_fixture'}
+                    exec(compile(code,'<linked-admission-readback>','exec'),env)
+                    nonce=reader._release_nonce
+                    with (patch.object(server,'_owner_release_unified_policy',return_value=opt_in),
+                          patch.object(server,'runtime_endpoints',return_value=(gateway_origin,gateway_host)),
+                          patch.object(env['GitHubHTTPTransport'],'request',side_effect=AssertionError('network forbidden'))):
+                        return env['compile_admission'](reader,sc.loads_strict(reader._policy_history._raw),expected,
+                            region='eu',organizations=('pilot',),project_key='pilot',github_pilot=github_config,
+                            extensions=extensions,release_nonce=nonce,publisher_profile=None,publisher_grant=None,
+                            machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner),
+                            incumbent_core=incumbent_core,evidence_binding=evidence_binding)
                 other=SourceLineageTests()
                 self.addCleanup(other.doCleanups)
                 other.setUp(owner_scope=owner_scope,instance_id=registry_instance)
@@ -2687,7 +2712,12 @@ class ImpactTests(unittest.TestCase):
                     rebind=True,postmerge=5,enrollment_edge=True,linked_driver=lambda *args:exercise(
                     self,*args,core=core,gateway_root=final_root,gateway_profile=final['gateway'],
                     old_composition=final['successor'],new_source=newsource,old_peer=socket_peer,
-                    validator=self.code,forward=linked_controller=='forward',manual_edges=manual_edges))
+                    validator=self.code,forward=linked_controller in ('forward','next_epoch_forward','next_epoch_return'),
+                    manual_edges=manual_edges,next_epoch=linked_controller if linked_controller in
+                        ('next_epoch_forward','next_epoch_return') else None,
+                    base_previous_scope=getattr(old,'_reviewed_previous_scope',None),
+                    base_predecessor=getattr(old,'_reviewed_registry_predecessor',None),
+                    compile_replay=replay_linked_admission))
                 return
             if replay_admission:
                 source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
@@ -2701,9 +2731,15 @@ class ImpactTests(unittest.TestCase):
                       patch.object(env['GitHubHTTPTransport'],'request',side_effect=AssertionError('network forbidden'))):
                     replay_reader,_,_=mount._load_sealed_registry_reader(final_root,final['gateway']['releaseNonce'],final['gateway']['gatewaySourceDigest'])
                     history=sc.loads_strict(replay_reader._policy_history._raw)
-                    result=env['compile_admission'](replay_reader,history,core.authority.sha,region='eu',organizations=('pilot',),
-                        project_key='pilot',github_pilot=github_config,extensions=extensions,release_nonce=final['gateway']['releaseNonce'],
-                        publisher_profile=None,publisher_grant=None,machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner))
+                    from fortis_approvals.tests.expanding_controller_fixture import admission_mount_fixture, rootpin
+                    from fortis_approvals.extensions import successor_source_delivery as delivery
+                    writer=delivery.SuccessorSourceDelivery
+                    with admission_mount_fixture(proof_root,replay_reader):
+                        result=env['compile_admission'](replay_reader,history,core.authority.sha,region='eu',organizations=('pilot',),
+                            project_key='pilot',github_pilot=github_config,extensions=extensions,release_nonce=final['gateway']['releaseNonce'],
+                            publisher_profile=None,publisher_grant=None,machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner),
+                            evidence_binding=rootpin(proof_root))
+                    self.assertIs(delivery.SuccessorSourceDelivery,writer)
                 self.assertEqual(sc.digest(result),core.authority.sha)
                 self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),witness)
                 return
@@ -2804,7 +2840,7 @@ class ImpactTests(unittest.TestCase):
             if startup_replay:
                 from fortis_approvals.extensions.merge_register import MergeRegisterAdapter
 
-                parent=('owner-actor','release','merge_and_register','scope')
+                parent=('owner-actor','release','merge_and_register',release_target)
                 self.assertIn(parent,core.authority.choices)
                 staged_state=self.root/'expanding-startup-state'
                 shutil.copytree(startup_options['state'],staged_state)
@@ -3095,7 +3131,7 @@ class ImpactTests(unittest.TestCase):
                 if coord in {tuple(g['child']) for g in grant_rows}:
                     self.assertEqual(row['operationKind'],'context-child')
                     self.assertEqual(row['contextParents'],[
-                        {'service':'release','operation':'merge_and_register','target':'scope'}])
+                        {'service':'release','operation':'merge_and_register','target':release_target}])
                     self.assertEqual(row['effectivePolicy'],
                         'DENY' if expected[coord]=='DENY' else 'UNKNOWN')
             if kernel_peer:
@@ -3130,7 +3166,7 @@ class ImpactTests(unittest.TestCase):
         decision={'requestId':rows[0]['requestId'],'decision':'approve'}
         def read_board():
             query={'requestId':str(uuid.uuid4()),'service':'registry','operation':'list_components',
-                   'target':'scope','reason':'Fixture board read',
+                   'target':release_target,'reason':'Fixture board read',
                    'params':{'repository':repo,'page':{'limit':10,'cursor':None}}}
             code,portal,_=self.call(PREFIX+'/read',query,cookie=cookie,csrf=csrf)
             ai_code,ai=SemanticAccessTests.http(self,'/v1/reads',query)
@@ -3226,7 +3262,7 @@ class ImpactTests(unittest.TestCase):
                 'definitionDigest':expansion['definitionDigest'],
                 'authorityDigest':pending['preview']['authorityDigest'],
                 'policyAuthorityDigest':core.authority.sha, 'fingerprint':pending['fingerprint'],
-                'policyVersion':core.policy_version, 'owner':owner.owner, 'target':'scope'}
+                'policyVersion':core.policy_version, 'owner':owner.owner, 'target':release_target}
             proof_path = proof.evidence_path(proof_root, merge)
             with self.assertRaisesRegex(Denied, 'REGISTRY_CANDIDATE_RESPONSE_DENIED'):
                 transport.register_source('owner-actor', source_context, source_request, remote_receipt)

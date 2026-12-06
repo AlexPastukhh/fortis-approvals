@@ -55,6 +55,38 @@ def observation(m):
 
 
 class TransitionBindings(unittest.TestCase):
+    def test_continuation_review_binds_exact_machine_material_digest(self):
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        instance,operation=uid(),uid()
+        cp=dict(sourceRevision=16,sourceCursor='a'*40,snapshotRevision=16,eventDigest='b'*64,
+                profileDigest='c'*64,catalogSha256='d'*64,instanceId=instance,scopeDigest='e'*64)
+        p=dict(repository='Owner/fortis-approvals',number=304,baseSha=cp['sourceCursor'],headSha='f'*40,
+               treeSha='1'*40,catalogSha256=cp['catalogSha256'],profileDigest=cp['profileDigest'],
+               bodyDigest='2'*64,impactDigest='3'*64,pathsDigest='4'*64,ciDigest='5'*64,
+               expectedSourceRevision=16,classification='no-deployment',targets=[],dependencies=[],
+               dependencyDigest=sc.digest([]))
+        prior=dict(reviewDigest='6'*64,evidenceDigest='7'*64,predecessorAuthorityDigest='8'*64,
+                   sourceReceipt=dict(schemaVersion=6,instanceId=instance,operationId=operation,
+                       sourceRevision=16,sourceCursor=cp['sourceCursor'],eventDigest='9'*64,requestDigest='a'*64,
+                       kind='OWNER_REVIEWED_ENROLLMENT_EDGE',deploymentAuthorized=False,integrityModel='LOCAL_EVENT_CHAIN_ONLY'))
+        review=dict(schemaVersion=3,checkpoint=cp,proposal=p,task='material-adoption',actionRevision='b'*40,
+                    predecessorAuthorityDigest='c'*64,successorAuthorityDigest='d'*64,contextDigest='e'*64,
+                    semanticDigest='f'*64,authorityWitnessDigest='1'*64,deliveryDigest='2'*64,
+                    ownerPrincipal='owner-actor',predecessorEdge=prior)
+        self.assertEqual(tc.enrollment_review_fields(review,proof=False),review)
+        bound={**review,'machineMaterialAdoptionDigest':'3'*64}
+        self.assertEqual(tc.enrollment_review_fields(bound,proof=False),bound)
+        self.assertNotEqual(sc.digest(bound),sc.digest(review))
+        self.assertNotEqual(sc.digest(bound),sc.digest({**bound,'machineMaterialAdoptionDigest':'4'*64}))
+        approved={**bound,'ownerReviewProofDigest':'5'*64}
+        self.assertEqual(tc.enrollment_review_fields(approved),approved)
+        for changes in ({'machineMaterialAdoptionDigest':None},{'machineMaterialAdoptionDigest':'BAD'},
+                        {'machineMaterialAdoptionDigest':True},{'schemaVersion':2},{'schemaVersion':1},
+                        {'unreviewedInput':True}):
+            with self.subTest(changes=changes), self.assertRaises(Denied):
+                tc.enrollment_review_fields({**bound,**changes},proof=False)
+
+
     def test_exact_manifest_and_observation(self):
         m = manifest()
         o = observation(m)

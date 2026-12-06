@@ -9,7 +9,7 @@ from ..integrations.registry_contracts import semantic_contract as sc
 from .release_event_journal import ReleaseEventJournal, _request, protected_params
 from .state_journal import _CommitUncertain
 from . import source_event_journal as sources
-from ..integrations.registry_contracts.maintenance_contract import paired_begin, paired_operation_id
+from ..integrations.registry_contracts.maintenance_contract import paired_begin, paired_operation_id, paired_begin_requests
 
 _ACTIONS = frozenset(('image-rebuild','config-deploy','windows-update',
                       'package-build','migration-required'))
@@ -708,12 +708,39 @@ class ReleaseDomain:
         return self._protected_pair_write(self._paired_begin_requests(value,actor),recorded_at)
 
     def _paired_begin_requests(self,value,actor):
-        pair=paired_begin(value,self.store.scope['repository'])
-        return [_request({'operationId':paired_operation_id(pair['attemptId'],role),
-            'kind':'PROTECTED_PAIRED_BEGIN','actor':actor,'assertionSource':'PROTECTED_CONTROLLER',
-            'parentRequestId':None,'profileDigest':pair['checkpoint']['profileDigest'],
-            'params':pair['items'][role],'pair':pair},self.store.scope['repository'])
-            for role in ('registry','gateway')]
+        repo=self.store.scope['repository']
+        return [_request(request,repo) for request in paired_begin_requests(value,repo,actor=actor)]
+
+    def _protected_checkpoint_prefix(self,view,checkpoint):
+        """Verify an earlier combined checkpoint in the replayed two journals.
+
+        This does not authorize an effect or establish absence by itself.
+        The source anchor must fit the exact release-event prefix; merely
+        increasing revisions or observing an empty active-hold list is not
+        continuity. A paired release operation cannot be split.
+        """
+        operations=view['operations'];rows=list(operations.values())
+        source=list(view['sourceOperations'].values())
+        index=checkpoint['sourceRevision']
+        release=checkpoint['snapshotRevision']-index
+        sc.need(0<index<=len(source) and 0<=release<=len(rows)
+                and checkpoint['snapshotRevision']<view['snapshotRevision']
+                and checkpoint['profileDigest']==view['profileDigest'],
+                'REGISTRY_PROTECTED_BEGIN_PREFIX_CHANGED')
+        req,receipt,anchor=source[index-1]
+        sc.need(anchor<=release and (index==len(source) or source[index][2]>=release)
+                and receipt['sourceRevision']==index
+                and receipt['sourceCursor']==checkpoint['sourceCursor']
+                and req['proposal']['profileDigest']==checkpoint['profileDigest'],
+                'REGISTRY_PROTECTED_BEGIN_PREFIX_CHANGED')
+        if 0<release<len(rows):
+            left,right=rows[release-1][0],rows[release][0]
+            sc.need(not (left['kind'] in ('PROTECTED_PAIRED_BEGIN','PROTECTED_PAIRED_CLOSE')
+                         and left['kind']==right['kind'] and left['pair']==right['pair']),
+                    'REGISTRY_PROTECTED_BEGIN_PREFIX_CHANGED')
+        head=sources.release_anchor(self.store,operations,release)
+        sc.need(sc.digest([head,receipt['eventDigest']])==checkpoint['eventDigest'],
+                'REGISTRY_PROTECTED_BEGIN_PREFIX_CHANGED')
 
     def protected_pair_begin_readback(self,value,*,actor):
         """Exact begin at the replay tip, or independently observed absence."""
@@ -723,6 +750,8 @@ class ReleaseDomain:
         holds=self._maintenance_snapshot(view)
         rows=[operations.get(req['operationId']) for req in reqs]
         if not any(rows):
+            if checkpoint!=pair['checkpoint']:
+                self._protected_checkpoint_prefix(view,pair['checkpoint'])
             return {'receipts':None,'checkpoint':checkpoint,'holdSnapshot':holds}
         sc.need(all(row is not None and row[0]==req for row,req in zip(rows,reqs))
                 and list(operations)[-2:]==[req['operationId'] for req in reqs]

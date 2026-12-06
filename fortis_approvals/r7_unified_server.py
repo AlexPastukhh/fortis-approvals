@@ -149,7 +149,7 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
                    bind_host='0.0.0.0', github_pilot=None, analysis_review=None, extensions=None, release_nonce=None,
                    publisher_profile=None, publisher_grant=None,
                    machine_shell=None, registry_candidate_reader=None,
-                   reviewed_registry_successor=None):
+                   reviewed_registry_successor=None, release_handoff=None):
     # This trusted Python-only source composition never grants Registry via
     # another route, even if a caller supplied a reader without the matching
     # registered image-owned extension. Refuse before creating owner state.
@@ -158,6 +158,10 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
     if extension_registry != (registry_candidate_reader is not None):
         raise RuntimeError('R7_REGISTRY_RELEASE_MOUNT_MISMATCH')
     successor_configuration = getattr(registry_candidate_reader, '_successor_config', None)
+    if release_handoff is not None:
+        from .extensions.owner_release_handoff import require_release_handoff_startup
+        require_release_handoff_startup(release_handoff,
+            reviewed=reviewed_registry_successor is not None or successor_configuration is not None)
     if (reviewed_registry_successor is None and successor_configuration is None
             and getattr(registry_candidate_reader, '_semantic_transport', None) is not None):
         raise RuntimeError('R7_REGISTRY_SUCCESSOR_REVIEWED_BINDING_REQUIRED')
@@ -210,6 +214,9 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
         reviewed_registry_successor = successor_configuration.compose(
             registry_candidate_reader, state=state, project_key=project_key,
             github_pilot=github_pilot, credential_generation=unified.credential_generation)
+        from .extensions.release_handoff_owner_mount import ProtectedReleaseMount
+        if type(release_handoff) is ProtectedReleaseMount:
+            reviewed_registry_successor.gate._context_recovery=release_handoff.context_recovery
         reviewed_registry_successor.verify_startup(registry_candidate_reader)
     _,owner_auth,portal,ingress = build_r7_unified_candidate(
         state=state,owner_origin=owner_origin,ingress_host=machine_host,
@@ -222,9 +229,20 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
         reviewed_registry_successor=reviewed_registry_successor,
         local_deny_source_opt_in=_owner_release_local_deny(
             extensions, release_nonce, grant, sonar_token),
-        unified_policy_source_opt_in=unified)
+        unified_policy_source_opt_in=unified, release_handoff=release_handoff)
     if unified is not None:
         identity.update(owner=owner_auth,runtime=portal._extension_runtime)
+    peer=getattr(portal,'_release_authority_peer',None)
+    if peer is not None:
+        from .extensions.maintenance_interlock_reader import read_context_anchor
+        record,projection=peer.gate._latest()
+        if 'contextFence' in projection:
+            import uuid
+            original=read_context_anchor(record=record,projection=projection)['context']
+            peer.check({'schemaVersion':1,'nonce':str(uuid.uuid4()),'operation':'settle',
+                        'authorization':original['checkAuthorization'],'intent':original['intent']})
+        if peer.credentials() is not True:
+            raise RuntimeError('RELEASE_HANDOFF_CREDENTIAL_EPOCH_CHANGED')
     if release_nonce is not None:
         from .extensions.staging import ReleaseGate, StagedMachine, StagedOwner
         runtime = getattr(portal, '_extension_runtime', None)
@@ -256,6 +274,9 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
                               server_class=TLSRepoServer,
                               handler_class=OwnerRequestHandler)
         machine.tls_context = context
+        if peer is not None:
+            peer.start()
+            owner.release_authority_peer=peer
     except BaseException:
         owner.server_close()
         raise
@@ -337,6 +358,8 @@ def main():
     from .powershell_owner_mount import load_machine_shell_mount
     from .r7_unified_candidate import ACTOR as PRIMARY_MACHINE_ACTOR
     machine_shell = load_machine_shell_mount(expected_actor=PRIMARY_MACHINE_ACTOR)
+    from .extensions.release_handoff_owner_mount import load_release_handoff_mount
+    release_handoff=load_release_handoff_mount()
     owner,machine=create_servers(
         state='/state/private',
         grant_path='/run/r7-grant/grant',
@@ -348,7 +371,7 @@ def main():
         extensions=extensions, release_nonce=release_nonce,
         publisher_profile=publisher_profile, publisher_grant=publisher_grant,
         machine_shell=machine_shell,
-        registry_candidate_reader=registry_candidate_reader)
+        registry_candidate_reader=registry_candidate_reader,release_handoff=release_handoff)
     try:
         Thread(target=owner.serve_forever,daemon=True,
                name='r7-owner-portal').start()
@@ -362,6 +385,8 @@ def main():
         machine.shutdown()
         owner.server_close()
         machine.server_close()
+        peer=getattr(owner,'release_authority_peer',None)
+        if peer is not None:peer.close()
 
 
 if __name__=='__main__':

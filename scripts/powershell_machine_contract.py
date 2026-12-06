@@ -18,7 +18,7 @@ class MachineShellContractError(ValueError):
 _TARGET = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 _HEX_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _PROFILE = re.compile(r"[a-z][a-z0-9_-]{0,63}\Z")
-ACCEPTED_EXECUTOR_GIT_SHA = "3a455fd34c9b442e3480729b377680a895c5399c"
+ACCEPTED_EXECUTOR_GIT_SHA = "1a8feb42d72cfc75070b9e204df0fc8bef9a42c5"
 EXECUTOR_IDENTITY = "windows-owner-nonadmin-v1"
 MAX_COMMAND_BYTES = 8192
 

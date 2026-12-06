@@ -424,6 +424,30 @@ class SourceLineageTests(LineageFixture,unittest.TestCase):
     def test_bootstrap_offline_pair_exact_check_and_lost_ack(self):
         self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False)
 
+    def test_ordinary_stock_delivery_original_readback(self):
+        import os
+        if not os.environ.get('FORTIS_ORDINARY_PREPARATION_PWSH'):
+            self.skipTest('explicit local stock readback fixture')
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False,typed_delivery='stock')
+
+    def test_ordinary_typed_delivery_original_readback(self):
+        import os
+        if os.environ.get('FORTIS_CROSS_REPO_CHECK')!='1' or not os.environ.get('FORTIS_ORDINARY_PREPARATION_PWSH'):
+            self.skipTest('explicit local cross-repository stock readback fixture')
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False,typed_delivery=True)
+
+    def test_ordinary_v2_phase_stock_normal(self):
+        import os
+        if not os.environ.get('FORTIS_ORDINARY_PREPARATION_PWSH'):
+            self.skipTest('explicit local stock readback fixture')
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False,typed_delivery='v2-stock')
+
+    def test_ordinary_v2_phase_linked_normal(self):
+        import os
+        if os.environ.get('FORTIS_CROSS_REPO_CHECK')!='1' or not os.environ.get('FORTIS_ORDINARY_PREPARATION_PWSH'):
+            self.skipTest('explicit cross-repository fixture')
+        self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=False,typed_delivery='v2-linked')
+
     def test_exceptional_pair_and_subsequent_ordinary_lifecycle(self):
         self._bootstrap_offline_pair_exact_check_and_lost_ack(exceptional=True)
 
@@ -565,7 +589,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
         self.assertIn('ORIGINAL_298_STARTUP_CONTRACT_PASS',old_run.stdout)
         return cancelled
 
-    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False,enrollment_edge=False,linked_driver=None,manual_delivery=False):
+    def _bootstrap_offline_pair_exact_check_and_lost_ack(self, *, exceptional,continuation=False,rebind=False,postmerge=False,enrollment_edge=False,linked_driver=None,manual_delivery=False,typed_delivery=False):
         import hashlib
         import os
         from contextlib import ExitStack, nullcontext
@@ -1349,6 +1373,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                             input_root=self.root/'first-material-source'
                             shutil.copytree(target,input_root)
                             cfg_edge['sourceWrite']['target']='fortis-approvals'
+                            cfg_edge['sourceWrite']['ownerActor']='owner-actor'
                             (input_root/'profile.json').write_bytes(sc.canonical(cfg_edge).encode())
                             material_root=self.root/'first-material';material_root.mkdir(mode=0o700)
                             keys=self.root/'first-material-keys';keys.mkdir(mode=0o700)
@@ -1434,7 +1459,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     'edge':{'reviewDigest':revpin,'evidenceDigest':evpin,'sourceReceipt':receipt_edge,
                             'predecessorAuthorityDigest':review_edge['predecessorAuthorityDigest']}}
                 final_config={**final_config,'semantic':{**final_config['semantic'],'enrollment':enrollment},
-                    'sourceWrite':{**final_config['sourceWrite'],'policyAuthorityDigest':enrollment['authorityDigest']}}
+                    'sourceWrite':{**final_config['sourceWrite'],'ownerActor':'owner-actor','target':'fortis-approvals','policyAuthorityDigest':enrollment['authorityDigest']}}
                 (expanded_root/'profile.json').write_bytes(sc.canonical(final_config).encode())
                 target=expanded_root
                 sealed={**sealed,'profileDigest':sc.digest(final_config)}
@@ -1508,23 +1533,104 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     'registry':material,'artifacts':{'gateway':'4'*64,'registry':'5'*64},
                     'roots':{k:{'device':path.stat().st_dev,'inode':path.stat().st_ino}
                              for k,path in roots.items()}}
-                auth={'attemptId':uid(),'recordedAt':2001,'sourceRecordDigest':'6'*64,
+                typed=None
+                source_record_digest='6'*64
+                if typed_delivery:
+                    from fortis_approvals.tests.ordinary_delivery_fixture import TypedDeliveryFixture
+                    typed=TypedDeliveryFixture(self,self.root/'typed-delivery',
+                        linked=typed_delivery is True or typed_delivery=='v2-linked',
+                        v2=typed_delivery in ('v2-stock','v2-linked'))
+                    source_record_digest=typed.source_digest
+                    if typed.v2:
+                        witness=typed.authority_pins()
+                        checked2['gateway']['companion']=witness
+                auth={'attemptId':uid(),'recordedAt':2001,'sourceRecordDigest':source_record_digest,
                     'targetGeneration':'7'*64,'targetNonce':nonce,'normalDigest':sc.digest(normal),
                     'compatibilityDigest':sc.digest(checked2)}
-                intent={'schemaVersion':1,'normal':normal,'authorization':auth,'compatibility':checked2}
+                if typed is not None and typed.v2:auth['historyPrefix']=typed.history_prefix
+                intent={'schemaVersion':2 if typed is not None and typed.v2 else 1,
+                        'normal':normal,'authorization':auth,'compatibility':checked2}
                 pair2=mc.ordinary_pair_intent(intent)
-                self.domain._protected_verify=lambda req:True
-                self.domain.protected_begin_pair(pair2,actor='owner-release-controller',recorded_at=2001)
-                rb=self.domain.protected_pair_begin_readback(pair2,actor='owner-release-controller')
-                drain=mc.paired_draining_record(normal,pair2,rb['receipts'],rb['holdSnapshot'],
-                    target_generation=auth['targetGeneration'],recorded_at=2001)
-                begin2={'result':'PROTECTED_PAIR_BEGIN_READBACK_ONLY','intentDigest':sc.digest(intent),
-                    'pair':pair2,**rb,'draining':drain,'registryDigest':sc.digest(rb['holdSnapshot'])}
-                check={'result':'FREEZE_BINDINGS_MATCH_ONLY','interlockDigest':sc.digest(drain),
-                    'registryDigest':begin2['registryDigest'],'stateReceiptDigest':sc.digest(frozen),
-                    'companionDigest':witness['companionDigest'],'workerAttestationDigest':'8'*64,
-                    'attemptId':auth['attemptId'],'restrictionDigest':drain['attempt']['restrictionDigest']}
-                check_record=seal_contract.checked_transitions(check,drain)['checked']
+                # Publish exactly the stock-produced intent. The two
+                # private inventories are disposable; emulate the mounted
+                # directory identity only, not the publication algorithm.
+                from fortis_approvals.extensions import ordinary_material_publication as publication
+                material=mc.ordinary_check_material(uid(),'a'*32,
+                    typed.controller_digest if typed is not None else 'b'*64,intent)
+                base={'schemaVersion':1,'actions':[],'current':{}}
+                release=material['gateway']['job']['releaseId']
+                base_digest=publication.preflight(base,base,release)
+                planned=publication.plan(base,base,material,base_digest)
+                self.assertFalse(planned['windowsDone'])
+                windows=planned['windows']
+                with self.assertRaises(Denied):
+                    publication.plan(planned['gateway'],base,material,base_digest)
+                with self.assertRaises(Denied):
+                    publication.plan(base,windows,material,'0'*64)
+                mount=self.root/'ordinary-material-publication';mount.mkdir(mode=0o700)
+                original=mount/'materials.json';original.write_bytes(sc.canonical(base).encode())
+                original.chmod(0o600)
+                request={'mode':'publish','windows':windows,'material':material,'baseDigest':base_digest}
+                with patch.object(publication,'_mount',side_effect=lambda path,*_:path.lstat()):
+                    # Windows has committed; first attempt loses the atomic
+                    # Gateway replacement. Retain the original temp bytes.
+                    with patch.object(publication.os,'replace',side_effect=OSError('fixture lost replace')):
+                        with self.assertRaises(OSError):publication.publish(request,root=mount)
+                    self.assertEqual(sc.loads_strict(original.read_bytes()),base)
+                    pending_file=mount/publication.PENDING
+                    self.assertTrue(pending_file.is_file())
+                    # Actual strict loader rejects interrupted mount; the
+                    # offline publication does not need a live Gateway.
+                    from fortis_approvals.extensions import release_handoff_owner_mount as owner_mount
+                    for name in owner_mount.FILES-{'materials.json'}:
+                        (mount/name).write_bytes(b'fixture')
+                        (mount/name).chmod(0o600)
+                    loader=owner_mount.ProtectedReleaseMount.__new__(owner_mount.ProtectedReleaseMount);loader.root=mount
+                    with patch.object(owner_mount,'_check_owner_readonly_mount'):
+                        with self.assertRaisesRegex(Denied,owner_mount.ERROR):loader._load()
+                    original_pending=pending_file.read_bytes()
+                    # Before any Windows mutation, deny an impossible prefix,
+                    # and preserve corrupt evidence rather than unlinking it.
+                    with self.assertRaises(Denied):
+                        publication.publish({**request,'mode':'plan','windows':base},root=mount)
+                    pending_file.write_bytes(b'wrong')
+                    with self.assertRaises(Denied):
+                        publication.publish({**request,'mode':'plan'},root=mount)
+                    self.assertEqual(pending_file.read_bytes(),b'wrong')
+                    pending_file.write_bytes(original_pending[:len(original_pending)//2])
+                    self.assertTrue(publication.publish({**request,'mode':'plan'},root=mount)['windowsDone'])
+                    self.assertTrue(publication.publish(request,root=mount)['published'])
+                    self.assertEqual(sc.loads_strict(original.read_bytes()),planned['gateway'])
+                    self.assertTrue(publication.publish(request,root=mount)['published'])
+                    self.assertFalse((mount/publication.PENDING).exists())
+                    profile={'schemaVersion':1,'owner':'fixture','actor':'fixture','port':12345,
+                             'authorityDigest':'a'*64,'credentialGeneration':'b'*64,'peerKeyDigest':'c'*64}
+                    (mount/'profile.json').write_bytes(sc.canonical(profile).encode())
+                    with patch.object(owner_mount,'_check_owner_readonly_mount'):
+                        _,(loaded,current),_=loader._load()
+                    self.assertEqual(loaded[material['gateway']['job']['actionId']],material['gateway'])
+                    self.assertEqual(current,planned['gateway']['current'])
+                self.assertEqual(material['gateway']['intent'],intent)
+
+                def original_check():
+                    handoff=typed.authorization if typed is not None and typed.v2 else None
+                    begin_at=mc.ordinary_begin_recorded_at(intent,handoff)
+                    self.domain._protected_verify=lambda req:True
+                    self.domain.protected_begin_pair(pair2,actor='owner-release-controller',recorded_at=begin_at)
+                    rb=self.domain.protected_pair_begin_readback(pair2,actor='owner-release-controller')
+                    drain=mc.paired_draining_record(normal,pair2,rb['receipts'],rb['holdSnapshot'],
+                        target_generation=auth['targetGeneration'],recorded_at=begin_at)
+                    begin2={'result':'PROTECTED_PAIR_BEGIN_READBACK_ONLY','intentDigest':sc.digest(intent),
+                        'pair':pair2,**rb,'draining':drain,'registryDigest':sc.digest(rb['holdSnapshot'])}
+                    check={'result':'FREEZE_BINDINGS_MATCH_ONLY','interlockDigest':sc.digest(drain),
+                        'registryDigest':begin2['registryDigest'],'stateReceiptDigest':sc.digest(frozen),
+                        'companionDigest':witness['companionDigest'],'workerAttestationDigest':'8'*64,
+                        'attemptId':auth['attemptId'],'restrictionDigest':drain['attempt']['restrictionDigest']}
+                    if handoff is not None:check['handoffHistory']=typed.seal
+                    check_record=seal_contract.checked_transitions(check,drain)['checked']
+                    return rb,begin2,check,check_record
+                if typed is None:rb,begin2,check,check_record=original_check()
+                else:rb,begin2,check,check_record=typed.start(material,original_check)
                 stop=seal_contract.apply_stop_plan(check_record,check,{'sourceRecordDigest':auth['sourceRecordDigest'],
                     'checkedRecordDigest':'9'*64,'targetImageId':'sha256:'+pair2['artifacts']['gateway']})
                 pub={'schema':'fortis-successor-maintenance-publication-v2','state':'Committed',
@@ -1533,12 +1639,14 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     'previousRegistryDigest':begin2['registryDigest']}
                 seed.return_value=(pub['record'],mc.latest_projection(pub['record'],committed=True,registry_digest=pub['registryDigest']))
                 ordinary={'intent':intent,'check':check,'sourceReceipt':frozen,'stop':stop}
+                begin_projection={'intent':intent,'revoked':False}
+                if typed is not None and typed.v2:begin_projection['checkAuthorization']=typed.authorization
                 held_source=self.domain.snapshot()
                 def stage_copy(verify):
                     def flags(path):
                         return SimpleNamespace(f_flag=os.ST_RDONLY if Path(path)!=stage_dir or verify else 0)
                     with patch.object(boot.os,'statvfs',side_effect=flags), \
-                         patch.object(ir,'read_controller_begin',return_value={'intent':intent,'revoked':False}):
+                         patch.object(ir,'read_controller_begin',return_value=begin_projection):
                         return boot.frozen_pair_backup(next_pin,pair=pair2,holds=rb['holdSnapshot'],
                             phase_record=stop['next'],verify_only=verify,target=stage_dir,
                             expected_target=checked2['roots']['state'],ordinary={**ordinary,'begin':begin2,'publication':pub})
@@ -1552,7 +1660,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     with patch.object(boot.os,'statvfs',side_effect=flags), \
                          patch.object(boot,'STATE_PATH',stage_path), \
                          patch.object(pt,'_retained_source_evidence',side_effect=fixture_retained), \
-                         patch.object(ir,'read_controller_begin',return_value={'intent':intent,'revoked':False}):
+                         patch.object(ir,'read_controller_begin',return_value=begin_projection):
                         return boot.seal_bootstrap_registry_material(next_pin,review_sha256=None,evidence_sha256=None,
                             source_sha=req['observation']['mergeSha'],checked=checked2,authorization=auth,
                             seed=normal,begin=begin2,publication=pub,verify_only=verify,
@@ -1584,6 +1692,26 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                                 check=check,source_receipt=frozen,stop=stop,publication=return_pub)
                         self.assertEqual(returned['record']['phase'],'RECOVERY_HOLD')
                         self.assertEqual(returned['checkpoint'],begin2['checkpoint'])
+                        from fortis_approvals.extensions.ordinary_handoff_readback import recover_original_delivery
+                        held_pub={**return_pub,'previous':return_pub['record'],
+                                  'record':returned['record'],'digest':sc.digest(returned['record'])}
+                        receipt={'phase':'RETURNED_RECOVERY_HOLD','attemptId':auth['attemptId'],
+                                 'checkDigest':'9'*64,'recordDigest':'a'*64,
+                                 'publication':held_pub,'holdSnapshot':begin2['holdSnapshot'],
+                                 'checkpoint':returned['checkpoint']}
+                        context={'intent':intent,'begin':begin2}
+                        history={'confirmed':[{'phase':'CHECK_SEALED','attemptId':auth['attemptId'],
+                                  'checkDigest':'9'*64,'recordDigest':'9'*64,
+                                  'backupDigest':None,'completion':None}],'pending':None,'returned':receipt}
+                        summary=recover_original_delivery(context,history,check_digest='9'*64,
+                                                         read_operation=lambda *_:self.fail('Return is not close'))
+                        self.assertEqual(summary['phase'],'RETURNED_RECOVERY_HOLD')
+                        self.assertFalse(summary['installed'])
+                        self.assertEqual(summary['holdDigest'],begin2['registryDigest'])
+                        with self.assertRaises(Denied):
+                            recover_original_delivery(context,{**history,'returned':{**receipt,
+                                'holdSnapshot':{**begin2['holdSnapshot'],'holds':[]}}},
+                                check_digest='9'*64,read_operation=lambda *_:None)
                         self.assertEqual(self.domain.snapshot(),held_source)
                         self.assertEqual(before,{name:(target/name).read_bytes() for name in material_names})
                     finally:seed.return_value=saved_seed
@@ -1594,32 +1722,36 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
             self.assertEqual(actual_next['handoff'],staged['final']['handoff'])
             final_config=mc.staged_registry_profile(cfg2,handoff=actual_next['handoff'],staged_record=record)
             target,sealed,reserve=dest,actual_next,reserve_dir
+            if typed is not None:typed.staged(record)
             with patch.object(boot,'STATE_PATH',stage_path):
                 record=mc.validate_transition(record,{**record,'phase':'BACKUP_FROZEN',
                     'previousDigest':sc.digest(record),'sequence':record['sequence']+1,'proofDigest':'1'*64})
                 seed.return_value=(record,mc.latest_projection(record,committed=True,registry_digest=sc.digest(holds)))
                 backup_result=backup(False)
                 self.assertEqual(backup(True),backup_result)
+                if typed is not None:typed.backed_up(record,backup_result,gateway_receipt)
                 record=mc.validate_transition(record,{**record,'phase':'PROMOTE_FROZEN',
                     'previousDigest':sc.digest(record),'sequence':record['sequence']+1,'proofDigest':'2'*64})
                 seed.return_value=(record,mc.latest_projection(record,committed=True,registry_digest=sc.digest(holds)))
                 self.assertEqual(backup(True),backup_result)
+                completed_at=mc.ordinary_begin_recorded_at(intent,typed.authorization if typed is not None and typed.v2 else None)+2
                 live={**live,'gatewayImage':'sha256:'+pair['artifacts']['gateway'],
-                    'registryImage':'sha256:'+pair['artifacts']['registry'],'observedAt':2002,
+                    'registryImage':'sha256:'+pair['artifacts']['registry'],'observedAt':completed_at-1,
                     'delivery':{'latestPin':True,'maintenancePhase':record['phase'],'generation':record['generation'],
                         'sourceDelivery':{'interlockDigest':sc.digest(record)},
                         'registryCheckpoint':{**backup_result['checkpoint'],'registryDigest':sc.digest(holds)}}}
-                proof=project(now=2003)
+                proof=project(now=completed_at,**({} if typed is None else {
+                    'apply_digest':typed.apply_digest,'backup_digest':typed.backup_digest}))
                 evidence,pending=proof['evidence'],proof['pending']
                 seed.return_value=(pending,mc.latest_projection(pending,committed=True,registry_digest=sc.digest(holds)))
-                self.assertEqual(complete(True,now=2003,recorded_at=2003)['notApplied']['result'],
+                self.assertEqual(complete(True,now=completed_at,recorded_at=completed_at)['notApplied']['result'],
                                  'PROTECTED_PAIR_COMPLETION_NOT_APPLIED')
                 with patch.object(ReleaseDomain,'protected_complete_pair',lose_close_ack):
                     with self.assertRaisesRegex(OSError,'completion ACK lost'):
-                        complete(False,now=2003,recorded_at=2003)
+                        complete(False,now=completed_at,recorded_at=completed_at)
                 with patch.object(ReleaseDomain,'protected_complete_pair',side_effect=AssertionError('replayed ordinary completion')):
-                    output=complete(True,now=2400,recorded_at=2003)
-                    self.assertEqual(complete(True,now=2400,recorded_at=2003),output)
+                    output=complete(True,now=completed_at+397,recorded_at=completed_at)
+                    self.assertEqual(complete(True,now=completed_at+397,recorded_at=completed_at),output)
                 normal2=output['normal']
                 self.assertEqual(normal2,maintenance_evidence.paired_normal_record(pending,pair,evidence,output['readback']))
                 self.assertEqual(normal2['phase'],'NORMAL')
@@ -1629,6 +1761,40 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     expected_legacy=pins['legacyWitness'],transition_digest=pins['transitionDigest'])
                 staged_domain=pt.staged_domain(staged_journal,dest,final_config['semantic'])
                 self.assertEqual(staged_domain.maintenance_snapshot()['holds'],[])
+                from fortis_approvals.extensions.ordinary_handoff_readback import recover_original_delivery
+                check_digest=sc.digest(check) if typed is None else typed.check_digest
+                ctrl=evidence['controllers']['gateway']
+                completion={'pending':pending,'evidence':evidence,'readback':output['readback'],'normal':normal2}
+                confirmed=[{'phase':phase,'attemptId':pair['attemptId'],'checkDigest':check_digest,
+                    'recordDigest':check_digest if i==0 else ctrl['applyRecordDigest'],
+                    'backupDigest':ctrl['backupRecordDigest'] if i>=2 else None,
+                    'completion':completion if i==3 else None}
+                    for i,phase in enumerate(('CHECK_SEALED','STAGED_TARGET_FROZEN','BACKUP_FROZEN','NORMAL'))]
+                operations=staged_domain.snapshot()['operations']
+                read_ids=[]
+                def read_original(subject,operation):
+                    read_ids.append(operation)
+                    receipt=operations[operation][1]
+                    self.assertEqual(receipt['subject'],subject)
+                    return {'found':True,'receipt':receipt}
+                delivery={'confirmed':confirmed,'pending':None}
+                if typed is not None:
+                    delivery=typed.completed(completion,confirmed)
+                context={'intent':intent,'begin':begin2}
+                result=recover_original_delivery(context,delivery,check_digest=check_digest,read_operation=read_original)
+                self.assertEqual(result['phase'],'NORMAL')
+                self.assertEqual(len(set(read_ids)),4)
+                if typed is not None:
+                    self.assertEqual(result['completionDigest'],typed.completion_digest)
+                    if typed.v2:
+                        typed.verify_phase_authority()
+                        print('V2_PHASE_STOCK_NORMAL_PASS',flush=True)
+                    print('LINKED_ORDINARY_TYPED_NORMAL_READBACK_PASS' if typed.linked else 'STOCK_ORDINARY_NORMAL_READBACK_PASS',sc.digest(intent),
+                          result['completionDigest'],flush=True)
+                with self.assertRaises(Denied):
+                    recover_original_delivery(context,delivery,check_digest=check_digest,
+                        read_operation=lambda *_:{'found':False,'receipt':None})
+
                 mc.latest_startup(normal2,mc.latest_projection(normal2,committed=True,registry_digest=None),
                                   staged_domain.maintenance_snapshot())
             self.assertEqual(self.domain.snapshot(),held_source)
@@ -1807,6 +1973,60 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
             self.assertEqual(actual['draining']['previousDigest'],sc.digest(normal))
             self.assertEqual(actual['registryDigest'],sc.digest(self.domain.maintenance_snapshot()))
             self.assertEqual(next_call(False),actual)
+            # Exact original card recovery from the durable stock intent:
+            # even if the peer ACK never reached the private context.
+            from fortis_approvals.extensions.ordinary_handoff_readback import recover_original_begin,launch_pins_digest
+            recovered_pair=mc.ordinary_pair_intent(intent)
+            auth=intent['authorization']
+            manifest={'schemaVersion':1,'sourceRunId':'0'*32,
+                'sourceRecordDigest':auth['sourceRecordDigest'],
+                'sourceSha':recovered_pair['items']['gateway']['source']['sourceSha'],
+                'controllerSha256':'f'*64,'normalDigest':auth['normalDigest'],
+                'targetNonce':auth['targetNonce'],'artifacts':recovered_pair['artifacts'],
+                'checkpoint':recovered_pair['checkpoint'],'items':recovered_pair['items'],
+                'gatewayProfileDigest':intent['compatibility']['gateway']['profileDigest'],
+                'registryProfileDigest':intent['compatibility']['registry']['profileDigest'],
+                'launchPinsDigest':launch_pins_digest('0'*32,intent,'f'*64)}
+            job={'schemaVersion':1,'releaseId':uid(),'actionId':uid(),'action':'CHECK',
+                'repository':tc.REPOSITORY,'sourceSha':manifest['sourceSha'],
+                'manifestDigest':sc.digest(manifest),'controllerSha256':manifest['controllerSha256'],
+                'expectedPhase':'NORMAL'}
+            context={'schema':'fortis-successor-maintenance-check-v2',
+                'sourceRecordHash':manifest['sourceRecordDigest'].upper(),
+                'targetSourceSha':job['sourceSha'],'targetNonce':auth['targetNonce'],
+                'targetImageId':'sha256:'+recovered_pair['artifacts']['gateway'],
+                'targetRegistryImage':'sha256:'+recovered_pair['artifacts']['registry'],
+                'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':sc.digest(recovered_pair),
+                'replacement':None,'begin':None,'registryDigest':None,'draining':None}
+            before_recovery=self.domain.snapshot()
+            reads=[]
+            def exact_read(subject,operation):
+                reads.append(operation)
+                return self.service.read('agent-1','get_operation',
+                    {'subject':subject,'operationId':operation})['data']
+            def recover(ctx=context,read=exact_read,run=manifest['sourceRunId']):
+                return recover_original_begin(job,manifest,ctx,observed_run_id=run,read_operation=read)
+            recovery=recover()
+            self.assertEqual(recovery['state'],'BEGIN_RECEIPTS_VERIFIED')
+            self.assertEqual(recovery['attemptId'],auth['attemptId'])
+            self.assertEqual(reads,[r['operationId'] for r in actual['receipts']])
+            self.assertEqual([r['receiptDigest'] for r in recovery['receipts']],
+                             [sc.digest(r) for r in actual['receipts']])
+            self.assertEqual(recover({**context,'begin':actual,'registryDigest':actual['registryDigest'],
+                                      'draining':actual['draining']}),recovery)
+            with self.assertRaisesRegex(Denied,'RELEASE_HANDOFF_CONTEXT_PATH_CHANGED'):
+                recover(run='1'*32)
+            with self.assertRaisesRegex(Denied,'RELEASE_HANDOFF_CONTEXT_CHANGED'):
+                recover({**context,'targetNonce':uid()})
+            with self.assertRaisesRegex(Denied,'RELEASE_HANDOFF_REPLACEMENT_REQUIRES_OWNER'):
+                recover({**context,'replacement':{'fixture':True}})
+            self.assertEqual(recover(read=lambda *_:{'found':False,'receipt':None})['state'],'UNKNOWN')
+            def changed_read(subject,operation):
+                data=exact_read(subject,operation)
+                return {**data,'receipt':{**data['receipt'],'requestDigest':'0'*64}}
+            with self.assertRaisesRegex(Denied,'RELEASE_HANDOFF_RECEIPT_CHANGED'):
+                recover(read=changed_read)
+            self.assertEqual(self.domain.snapshot(),before_recovery)
             # Revocation cannot erase a previously committed begin.
             with patch.object(os,'geteuid',return_value=0),patch('time.time',return_value=702):
                 self.assertTrue(host.successor_begin_intent({'action':'successor_begin_intent','mode':'revoke','intent':intent},
@@ -1851,6 +2071,51 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 read_holds=restarted.maintenance_snapshot,shared_reservations=writer.reservations,read_latest=phase)
             drain=gate.drain_status()
             self.assertTrue(drain['ready'])
+            # Actual passive status composition over the original paired
+            # journal, not a second request or a fabricated Installed status.
+            from io import BytesIO
+            from fortis_approvals.core import Core,Authenticator
+            from fortis_approvals.owner_portal import OwnerPortal
+            from fortis_approvals.extensions.semantic_access import SemanticAccess
+            from fortis_approvals.extensions.owner_release_handoff import (
+                PREFIX,ReleaseHandoffBinding,compose_release_owner)
+            from fortis_approvals.extensions.maintenance_ingress import RouteAdmission
+            def session(token,csrf=None):
+                sc.need(token=='fixture-owner-session')
+                return {'owner':'fixture-owner','csrf':'fixture-csrf'}
+            owner=SimpleNamespace(origin='http://localhost:18990',session=session)
+            read_coord=('agent-1','registry','get_operation','fortis-approvals')
+            local_core=Core(self.root/'handoff-fixture-core.sqlite',adapters={},
+                policies={read_coord:'ALLOW',('agent-1','release','read_handoff','fortis-approvals'):'ALLOW'},
+                authenticator=Authenticator({'fixture-secret':'agent-1'}),owner_verifier=owner)
+            base=OwnerPortal(local_core,owner)
+            access=SemanticAccess(local_core,self.service,gate,grant=lambda *_:True,
+                owner_actor=lambda name:'agent-1' if name=='fixture-owner' else None,ready=lambda *_:True)
+            row={k:recovery[k] for k in ('releaseId','actionId','jobDigest')}
+            row.update(state='DISPATCHED',approvalId=uid())
+            client=SimpleNamespace(accept=lambda *_:None,release=lambda *_:None,
+                status=lambda _:row,status_release=lambda _:row)
+            binding_for_card=ReleaseHandoffBinding(client,b'fixture-only-release-key-32-bytes',
+                lambda *_:None,lambda owner,actor,selector,ident:ident==job[selector],
+                readback=lambda *_:{'job':job,'manifest':manifest,'context':context,
+                                   'observedRunId':manifest['sourceRunId']})
+            portal=compose_release_owner(base,base,access,gate,lambda _:RouteAdmission(False),binding_for_card)
+            def card():
+                env={'HTTP_HOST':'localhost:18990','REQUEST_METHOD':'GET',
+                     'PATH_INFO':PREFIX+'/by-release/'+job['releaseId'],'QUERY_STRING':'',
+                     'CONTENT_LENGTH':'0','wsgi.input':BytesIO(b''),
+                     'HTTP_COOKIE':'fortis_owner=fixture-owner-session'}
+                codes=[]
+                result=sc.loads_strict(b''.join(portal(env,lambda status,h:codes.append(int(status[:3])))))
+                self.assertEqual(codes,[200])
+                return result
+            core_bytes=local_core.path.read_bytes()
+            registry_before_card=self.domain.snapshot()
+            self.assertEqual(card()['controllerOutcome'],recovery)
+            local_core.policies[read_coord]='ASK'
+            self.assertEqual(card()['controllerOutcome'],{'state':'UNKNOWN'})
+            self.assertEqual(local_core.path.read_bytes(),core_bytes)
+            self.assertEqual(self.domain.snapshot(),registry_before_card)
             state={'sha256':{'approvals.sqlite':'a'*64},'summary':{
                 'requestStates':{},'uncertainRequestIds':[],'approvedRequestIds':[],
                 'native':{'jobStates':{},'preservedClaimedIds':[]}}}

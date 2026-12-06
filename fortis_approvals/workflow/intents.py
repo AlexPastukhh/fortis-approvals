@@ -17,6 +17,7 @@ import uuid
 
 from ..core import Denied, canonical
 from ..clients.retries import RetryPolicy, transient
+from ..clients.gateway_transport import ADMISSION_FAILURES,admission_guidance
 from .common import require, secure_dir, repository_lock
 from .artifact_diagnostics import ARTIFACT_FAILURE_CODES, ARTIFACT_VALIDATION_PHASES
 from ..integrations.github.publisher_evidence import own_label_evidence, allow_intent_details, check_own_record
@@ -48,7 +49,7 @@ def _call_failure(exc, request_id, elapsed_ms):
     code = exc.args[0] if len(exc.args) == 1 else None
     allowed = {'FORTIS_HTTP_' + str(n) for n in (400, 401, 403, 409, 422, 429, 500, 502, 503, 504)}
     allowed |= {'FORTIS_UPSTREAM_UNAVAILABLE_OR_INVALID', 'FORTIS_PRE_CORE_VALIDATION_REJECTED',
-                'WORKFLOW_WORKER_WAIT_TIMEOUT'}
+                'WORKFLOW_WORKER_WAIT_TIMEOUT'} | ADMISSION_FAILURES
     if isinstance(exc, TimeoutError): evidence['code'] = 'TRANSPORT_TIMEOUT'
     elif isinstance(exc, ConnectionError): evidence['code'] = 'TRANSPORT_CONNECTION_FAILED'
     elif type(code) is str and code in allowed: evidence['code'] = code
@@ -62,6 +63,9 @@ def _call_failure(exc, request_id, elapsed_ms):
             for phase in ARTIFACT_VALIDATION_PHASES:
                 if tail.endswith('_' + phase) and tail[:-len(phase)-1] in ARTIFACT_FAILURE_CODES:
                     evidence.update(code=code, stage=stage, phase=phase)
+    if (evidence['code']=='RELEASE_MAINTENANCE' and
+            getattr(exc,'maintenance_pre_delegate',False) is True):
+        evidence['preDelegate']=True
     return evidence
 
 
@@ -319,6 +323,9 @@ class IntentClient:
                      'WAIT_OWNER' if response and response.get('state') == 'PENDING' else
                      'WAIT_EXISTING_REQUEST' if status == 'WAITING' else 'FIX_PRECONDITION')
         answer['nextAction'] = {'kind': next_kind, 'intentId': record['intentId']}
+        guidance=admission_guidance(code,request_id)
+        if guidance is not None:
+            answer['nextAction'].update(guidance)
         if attempts and attempts[-1].get('failureEvidence'):
             answer['failureEvidence'] = attempts[-1]['failureEvidence']
         if record['intent']['kind'] == 'visual':
@@ -402,9 +409,11 @@ class IntentClient:
             code = exc.args[0] if len(exc.args) == 1 else None
             if type(code) is str and code in ('INTENT_RECEIPT_BINDING_INVALID', 'INTENT_RESULT_BINDING_INVALID', 'INTENT_STATE_INVALID'):
                 return self._answer(record, 'STOP', code)
-            safe = code if type(code) is str and re.fullmatch(r'FORTIS_[A-Z0-9_]{1,100}', code) else 'INTENT_READ_UNAVAILABLE'
+            safe = code if type(code) is str and (code in ADMISSION_FAILURES or re.fullmatch(r'FORTIS_[A-Z0-9_]{1,100}', code)) else 'INTENT_READ_UNAVAILABLE'
             answer = self._answer(record, 'WAITING', 'INTENT_EXECUTED_DETAILS_UNAVAILABLE')
             answer['verification'] = {'state': 'UNAVAILABLE', 'code': safe}
+            if safe in ADMISSION_FAILURES:
+                answer['nextAction'].update(admission_guidance(safe,attempt['requestId']))
             return answer
         except (OSError, ValueError, KeyError, TypeError, TimeoutError):
             answer = self._answer(record, 'WAITING', 'INTENT_EXECUTED_DETAILS_UNAVAILABLE')
@@ -523,8 +532,18 @@ class IntentClient:
                     return self._answer(record, 'RETRY_EXHAUSTED', 'INTENT_RETRY_BUDGET_EXHAUSTED', target=target)
                 if record['attempts']:
                     last = record['attempts'][-1]
-                    if (last.get('permanentFailure') and
-                            record.get('manualRetryAfterAttempt') != last['requestId']):
+                    # Only explicit continuation of a positively rejected
+                    # submit, with fresh exact NOT_FOUND for every original
+                    # UUID, can allocate another attempt after maintenance.
+                    # Unknown, policy denial, and claim-side 403 stay STOP.
+                    maintenance_reentry=(manual_retry
+                        and record.get('manualRetryAfterAttempt')==last['requestId']
+                        and last.get('permanentFailure')=='RELEASE_MAINTENANCE'
+                        and last.get('callFailureEvidence',{}).get('preDelegate') is True
+                        and all(state=='NOT_FOUND' for state,_,_ in observations))
+                    if (last.get('permanentFailure') and not maintenance_reentry and
+                            (last['permanentFailure'] in ADMISSION_FAILURES
+                             or record.get('manualRetryAfterAttempt') != last['requestId'])):
                         return self._answer(record, 'STOP', last['permanentFailure'], target=target)
                     delay = max(0, last.get('notBefore', 0) - self.policy.clock())
                     if waited + delay > self.policy.max_wait:
@@ -535,6 +554,8 @@ class IntentClient:
                         self.policy.sleep(delay); waited += delay
                     # Re-read after waiting before allocating a fresh attempt.
                     refreshed = self._observations(record) if delay > 0 else observations
+                    if maintenance_reentry and any(s != 'NOT_FOUND' for s, _, _ in refreshed):
+                        return self._answer(record, 'STOP', 'RELEASE_MAINTENANCE', target=target)
                     if any(s in _ACTIVE or w in ('CLAIMED', 'QUEUED') for s, w, _ in refreshed):
                         return self._answer(record, 'WAITING', 'INTENT_AWAITING_EXISTING_REQUEST')
                     if any(s in _FINAL_DENIAL for s, _, _ in refreshed):
@@ -578,7 +599,8 @@ class IntentClient:
                     attempt['delay'] = self.policy.delay(exc, len(record['attempts']) - 1)
                     attempt['notBefore'] = self.policy.clock() + attempt['delay']
                     if not transient(exc):
-                        attempt['permanentFailure'] = 'INTENT_NONTRANSIENT_FAILURE'
+                        code=attempt['callFailureEvidence']['code']
+                        attempt['permanentFailure'] = code if code in ADMISSION_FAILURES else 'INTENT_NONTRANSIENT_FAILURE'
                     self.journal.save(record)
             except Denied as exc:
                 code = exc.args[0] if len(exc.args) == 1 else None

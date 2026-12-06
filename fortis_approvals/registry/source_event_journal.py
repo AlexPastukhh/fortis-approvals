@@ -91,17 +91,25 @@ def request(value,store):
         detail=value['transition']
         sc.need(type(detail) is dict,'SOURCE_ENROLLMENT_EDGE_SCOPE')
         version=detail.get('schemaVersion')
-        batch=version==2
+        batch=version in (2,3)
         terminal=value['kind']==ENROLLMENT_EDGE
         fields=('schemaVersion','predecessorOperationId','predecessorEventDigest','reviewDigest')
         if terminal:fields+=('predecessorAuthorityDigest','successorAuthorityDigest')
         if batch:fields+=('batchSize','batchIndex')
+        if version==3:fields+=('epochPredecessor',)
         sc.fields(detail,fields)
+        if version==3:
+            from ..integrations.registry_contracts.transition_contract import enrollment_edge_pin
+            receipt=enrollment_edge_pin(detail['epochPredecessor'])
+            sc.need(type(detail['batchIndex']) is int,'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+            sc.need(receipt['kind']==ENROLLMENT_EDGE and receipt['instanceId']==store.instance_id
+                    and receipt['sourceRevision']<=p['expectedSourceRevision']-detail['batchIndex'],
+                    'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
         sc.uuid_id(detail['predecessorOperationId'])
         for k in fields:
             if k.endswith('Digest'):sc.hex_id(detail[k],64)
-        sc.need(type(version) is int and (version==2 or (version==1 and terminal))
-                and value['parentRequestId'] is None and p['number']>298
+        sc.need(type(version) is int and (batch or (version==1 and terminal))
+                and value['parentRequestId'] is None and (version==3 or p['number']>298)
                 and (not terminal or detail['predecessorAuthorityDigest']!=detail['successorAuthorityDigest']),
                 'SOURCE_ENROLLMENT_EDGE_SCOPE')
         if batch:
@@ -109,8 +117,8 @@ def request(value,store):
             sc.need(type(count) is int and type(index) is int
                     and 1<=count<=MAX_MANUAL_ENROLLMENT_EDGES and 0<=index<count
                     and terminal==(index==count-1)
-                    and p['expectedSourceRevision']==_ENROLLMENT_REVISION+index
-                    and (index!=0 or p['baseSha']==_ENROLLMENT_BASE)
+                    and (version==3 or (p['expectedSourceRevision']==_ENROLLMENT_REVISION+index
+                         and (index!=0 or p['baseSha']==_ENROLLMENT_BASE)))
                     and value['operationId']==manual_edge_id(detail['predecessorOperationId'],
                         value['kind'],value['observation']['mergeSha']),
                     'SOURCE_MANUAL_ENROLLMENT_SCOPE')
@@ -324,9 +332,9 @@ def _replay(store,db,seen,*,pending_recovery=False):
         if manual_pending is not None:
             detail=req['transition']
             sc.need(req['kind'] in (MANUAL_MERGE,ENROLLMENT_EDGE)
-                    and type(detail) is dict and detail.get('schemaVersion')==2
+                    and type(detail) is dict and detail.get('schemaVersion') in (2,3)
                     and (detail['batchSize'],detail['batchIndex'],detail['reviewDigest'],
-                         req['evidenceDigest'],anchor)==manual_pending,
+                         req['evidenceDigest'],anchor,detail['schemaVersion'],detail.get('epochPredecessor'))==manual_pending,
                     'SOURCE_MANUAL_ENROLLMENT_PAIR_REQUIRED')
             manual_pending=None
         if pending is not None:
@@ -349,10 +357,13 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 detail=req['transition']
                 index=detail.get('batchIndex',0)
                 if index==0:
-                    sc.need(prior[0]['proposal']['number']==298
-                            and prior[1]['sourceRevision']==_ENROLLMENT_REVISION
-                            and prior[1]['sourceCursor']==_ENROLLMENT_BASE,
-                            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+                    if detail['schemaVersion']==3:
+                        verify_epoch_predecessor(events,detail['epochPredecessor'])
+                    else:
+                        sc.need(prior[0]['proposal']['number']==298
+                                and prior[1]['sourceRevision']==_ENROLLMENT_REVISION
+                                and prior[1]['sourceCursor']==_ENROLLMENT_BASE,
+                                'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
                 else:
                     old=prior[0]['transition']
                     sc.need(prior[0]['kind']==MANUAL_MERGE and prior[2]==anchor
@@ -363,9 +374,13 @@ def _replay(store,db,seen,*,pending_recovery=False):
                 sc.need(detail['predecessorOperationId']==prior[1]['operationId']
                         and detail['predecessorEventDigest']==prior[1]['eventDigest'],
                         'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+                if detail['schemaVersion']==3 and req['kind']==ENROLLMENT_EDGE:
+                    old_epoch=verify_epoch_predecessor(events,detail['epochPredecessor'])
+                    sc.need(old_epoch[0]['transition']['successorAuthorityDigest']==detail['predecessorAuthorityDigest'],
+                            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
                 if req['kind']==MANUAL_MERGE:
                     manual_pending=(detail['batchSize'],index+1,detail['reviewDigest'],
-                                    req['evidenceDigest'],anchor)
+                                    req['evidenceDigest'],anchor,detail['schemaVersion'],detail.get('epochPredecessor'))
             elif req['kind'] == DELIVERY_REPAIR:
                 _, predecessor, _ = delivery_repair_predecessor(events, rev-1)
                 sc.need(anchor == 0 and req['transition'] == {
@@ -536,18 +551,36 @@ def append_bootstrap_postmerge(store,db,edges,seen,*,prepare_digest,evidence_dig
 
 def source_receipt(store, req, *, previous, revision, anchor, anchor_digest):
     event=sc.digest([previous,revision,anchor,anchor_digest,sc.digest(req)])
-    manual=req['kind'] in (MANUAL_MERGE,ENROLLMENT_EDGE) and req['transition']['schemaVersion']==2
-    return {'schemaVersion':5 if manual else 4,'instanceId':store.instance_id,'operationId':req['operationId'],
+    version=req['transition']['schemaVersion'] if req['kind'] in (MANUAL_MERGE,ENROLLMENT_EDGE) else 1
+    return {'schemaVersion':{1:4,2:5,3:6}[version],'instanceId':store.instance_id,'operationId':req['operationId'],
             'sourceRevision':revision,'sourceCursor':req['observation']['mergeSha'],'eventDigest':event,
             'requestDigest':sc.digest(req),'kind':req['kind'],'deploymentAuthorized':False,
             'integrityModel':'LOCAL_EVENT_CHAIN_ONLY'}
 
 
+def verify_epoch_predecessor(events, pin):
+    # The latest actual enrollment edge, not any caller-supplied historical
+    # authority, must be the predecessor. Ordinary source events may follow.
+    rows=[r for r in events.values() if r[0]['kind']==ENROLLMENT_EDGE]
+    sc.need(bool(rows),'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    row=rows[-1];detail=row[0]['transition']
+    sc.need(pin=={'reviewDigest':detail['reviewDigest'],'evidenceDigest':row[0]['evidenceDigest'],
+                  'sourceReceipt':row[1],'predecessorAuthorityDigest':detail['predecessorAuthorityDigest']},
+            'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    return row
+
+
 def manual_enrollment_requests(store, view, edges, *, review_digest, evidence_digest, review):
     """Derive the whole immutable batch using the same receipt formula as append."""
+    version=review['schemaVersion']
     sc.need(type(edges) is list and 1<=len(edges)<=MAX_MANUAL_ENROLLMENT_EDGES
-            and view['sourceRevision']==_ENROLLMENT_REVISION and view['sourceCursor']==_ENROLLMENT_BASE,
+            and version in (2,3)
+            and (version==3 or (view['sourceRevision']==_ENROLLMENT_REVISION and view['sourceCursor']==_ENROLLMENT_BASE)),
             'SOURCE_MANUAL_ENROLLMENT_SCOPE')
+    if version==3:
+        old=verify_epoch_predecessor(view['sourceOperations'],review['predecessorEdge'])
+        sc.need(old[0]['transition']['successorAuthorityDigest']==review['predecessorAuthorityDigest'],
+                'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
     prior=list(view['sourceOperations'].values())[-1][1]
     seen=view['operations'];anchor=len(seen);ad=release_anchor(store,seen,anchor)
     requests=[]
@@ -555,9 +588,10 @@ def manual_enrollment_requests(store, view, edges, *, review_digest, evidence_di
         p,o=edge['proposal'],edge['observation']
         terminal=index==len(edges)-1
         kind=ENROLLMENT_EDGE if terminal else MANUAL_MERGE
-        detail={'schemaVersion':2,'batchSize':len(edges),'batchIndex':index,
+        detail={'schemaVersion':version,'batchSize':len(edges),'batchIndex':index,
                 'predecessorOperationId':prior['operationId'],'predecessorEventDigest':prior['eventDigest'],
                 'reviewDigest':review_digest}
+        if version==3:detail['epochPredecessor']=review['predecessorEdge']
         if terminal:
             detail.update({k:review[k] for k in ('predecessorAuthorityDigest','successorAuthorityDigest')})
         req=request({'operationId':manual_edge_id(prior['operationId'],kind,o['mergeSha']),
@@ -575,7 +609,7 @@ def append_manual_enrollment(store,db,requests,seen):
             and 1<=len(requests)<=MAX_MANUAL_ENROLLMENT_EDGES
             and all(r['kind']==MANUAL_MERGE for r in requests[:-1])
             and requests[-1]['kind']==ENROLLMENT_EDGE
-            and all(r['transition'].get('schemaVersion')==2 and r['transition']['batchSize']==len(requests)
+            and all(r['transition'].get('schemaVersion') in (2,3) and r['transition']['schemaVersion']==requests[-1]['transition']['schemaVersion'] and r['transition']['batchSize']==len(requests)
                     and r['transition']['batchIndex']==i for i,r in enumerate(requests)),
             'SOURCE_MANUAL_ENROLLMENT_SCOPE')
     out=[]

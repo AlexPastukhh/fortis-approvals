@@ -24,9 +24,27 @@ def enrollment_receipt_revision(receipt):
     version=receipt['schemaVersion'];rev=receipt['sourceRevision']
     need(type(version) is int and type(rev) is int and
          ((version==4 and rev==ENROLLMENT_REVISION+1) or
-          (version==5 and ENROLLMENT_REVISION<rev<=ENROLLMENT_REVISION+MAX_MANUAL_ENROLLMENT_EDGES)),
+          (version==5 and ENROLLMENT_REVISION<rev<=ENROLLMENT_REVISION+MAX_MANUAL_ENROLLMENT_EDGES) or
+          (version==6 and ENROLLMENT_REVISION+1<rev)),
          'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+    revision(rev)
     return rev
+
+
+def enrollment_edge_pin(edge):
+    from .semantic_contract import uuid_id
+    fields(edge,('reviewDigest','evidenceDigest','sourceReceipt','predecessorAuthorityDigest'))
+    for k in ('reviewDigest','evidenceDigest','predecessorAuthorityDigest'):hex_id(edge[k],64)
+    receipt=edge['sourceReceipt']
+    fields(receipt,('schemaVersion','instanceId','operationId','sourceRevision','sourceCursor',
+                    'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
+    enrollment_receipt_revision(receipt)
+    uuid_id(receipt['instanceId']);uuid_id(receipt['operationId']);hex_id(receipt['sourceCursor'],40)
+    for k in ('eventDigest','requestDigest'):hex_id(receipt[k],64)
+    need(receipt['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE'
+         and receipt['deploymentAuthorized'] is False
+         and receipt['integrityModel']=='LOCAL_EVENT_CHAIN_ONLY','SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+    return receipt
 
 
 def enrollment_review_fields(value, *, proof=True):
@@ -37,8 +55,15 @@ def enrollment_review_fields(value, *, proof=True):
           'predecessorAuthorityDigest','successorAuthorityDigest','contextDigest',
           'semanticDigest','authorityWitnessDigest')
     version=value.get('schemaVersion')
-    need(type(version) is int and version in (1,2),'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
-    fields(value,keys+(('deliveryDigest',) if version==2 else ())+
+    need(type(version) is int and version in (1,2,3),'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+    # Only the existing continuation review may carry this one immutable
+    # controller material digest. Historical v1/v2/v3 without it replay unchanged.
+    if 'machineMaterialAdoptionDigest' in value:
+        need(version==3,'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+        hex_id(value['machineMaterialAdoptionDigest'],64)
+        keys+=('machineMaterialAdoptionDigest',)
+    fields(value,keys+(('deliveryDigest',) if version>=2 else ())
+           +( ('ownerPrincipal','predecessorEdge') if version==3 else ()) +
            (('ownerReviewProofDigest',) if proof else ()))
     if version==1:
         need(value['task']=='registry-ordinary-release-ready-20261130',
@@ -47,6 +72,27 @@ def enrollment_review_fields(value, *, proof=True):
         need(type(value['task']) is str and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}',value['task']),
              'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
         hex_id(value['deliveryDigest'],64)
+    if version==3:
+        from .semantic_contract import name
+        name(value['ownerPrincipal'])
+        receipt=enrollment_edge_pin(value['predecessorEdge'])
+        from .semantic_contract import uuid_id
+        cp=value['checkpoint']
+        fields(cp,('sourceRevision','sourceCursor','snapshotRevision','eventDigest',
+                   'profileDigest','catalogSha256','instanceId','scopeDigest'))
+        revision(cp['sourceRevision']);revision(cp['snapshotRevision'])
+        uuid_id(cp['instanceId']);hex_id(cp['sourceCursor'],40)
+        for k in ('eventDigest','profileDigest','catalogSha256','scopeDigest'):hex_id(cp[k],64)
+        need(receipt['instanceId']==cp['instanceId']
+             and receipt['sourceRevision']<=cp['sourceRevision']<=cp['snapshotRevision']
+             and cp['sourceRevision']<=value['proposal']['expectedSourceRevision']
+                 <cp['sourceRevision']+MAX_MANUAL_ENROLLMENT_EDGES
+             and (receipt['sourceRevision']!=cp['sourceRevision'] or receipt['sourceCursor']==cp['sourceCursor'])
+             and (value['proposal']['expectedSourceRevision']!=cp['sourceRevision'] or
+                  value['proposal']['baseSha']==cp['sourceCursor'])
+             and value['proposal']['catalogSha256']==cp['catalogSha256']
+             and value['proposal']['profileDigest']==cp['profileDigest'],
+             'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
     proposal(value['proposal'])
     for key in keys:
         if key.endswith('Digest'):hex_id(value[key],64)

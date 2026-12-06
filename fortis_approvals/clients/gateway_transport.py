@@ -33,6 +33,23 @@ _STATUS_PATH = re.compile(
     r"/v1/requests/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 )
 _POST_PATHS = frozenset({"/v1/reads", "/v1/actions", "/v1/github/visual-review/stage"})
+
+# Only these closed server-owned admission envelopes are surfaced. A 403
+# with another/malformed body remains an unclassified HTTP denial.
+ADMISSION_FAILURES=frozenset({'RELEASE_MAINTENANCE','MAINTENANCE_STATE_UNKNOWN','POLICY_DENIED'})
+
+
+def admission_guidance(code,request_id=None):
+    if code not in ADMISSION_FAILURES:return None
+    kind={'RELEASE_MAINTENANCE':'WAIT_MAINTENANCE',
+          'MAINTENANCE_STATE_UNKNOWN':'READ_ORIGINAL_OR_STOP',
+          'POLICY_DENIED':'STOP_POLICY'}[code]
+    # Do not disclose hidden hold subjects or auto-submit a semantic READ
+    # (which could itself be ASK). The existing scoped READ is optional.
+    return {'kind':kind,'requestId':request_id,'retryEffect':False,
+            'continueIndependentWork':code=='RELEASE_MAINTENANCE',
+            'statusOperation':'registry.get_maintenance_status' if code!='POLICY_DENIED' else None}
+
 class _NoRedirectHandler(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -250,7 +267,32 @@ class GatewayTransport:
                             artifact_phase=phase
                 except (AttributeError,TypeError,ValueError):
                     pass
+            admission_failure=None
+            if (compatible_version and status==403 and not pre_core_rejected
+                    and artifact_failure is None):
+                try:
+                    raw=exc.read(1025)
+                    if len(raw)<=1024:
+                        data=json.loads(raw,parse_constant=_reject_nonfinite,
+                            parse_float=_parse_finite_float,object_pairs_hook=_unique_json_pairs)
+                        if (type(data) is dict and set(data)=={'error'}
+                                and type(data['error']) is str and data['error'] in ADMISSION_FAILURES):
+                            admission_failure=data['error']
+                except (OSError,UnicodeError,ValueError,TypeError,RecursionError):
+                    pass
             exc.close()
+            if admission_failure is not None:
+                problem=failure(admission_failure)
+                ident=payload.get('requestId') if type(payload) is dict else path.rsplit('/',1)[-1]
+                if type(ident) is not str or not _STATUS_PATH.fullmatch('/v1/requests/'+ident):
+                    ident=None
+                problem.next_action=admission_guidance(admission_failure,ident)
+                if (admission_failure=='RELEASE_MAINTENANCE' and ident is not None
+                        and method=='POST' and path in ('/v1/actions','/v1/workspace/submit')
+                        and exc.headers is not None
+                        and exc.headers.get('X-Fortis-Admission')=='MAINTENANCE_PRE_DELEGATE'):
+                    problem.maintenance_pre_delegate=True
+                raise problem from None
             if artifact_failure is not None:
                 suffix=('_'+artifact_phase if artifact_phase is not None else '')
                 kind="FORTIS_ARTIFACT_" if path=="/v1/git/artifact" else "FORTIS_FETCH_"

@@ -40,6 +40,33 @@ class ReleaseValidationRunnerTests(unittest.TestCase):
         self.assertIn("required milestones absent", reason)
         self.assertTrue(all(row["status"] == "NOT RUN" for row in milestones))
 
+    def test_protected_cases_are_required_on_exact_source(self):
+        cases={key:name for key,_,name in runner.CASES}
+        expected={'handoff_epoch_forward','handoff_epoch_return','protected_gateway_startup',
+                  'protected_registration','protected_check_effects','protected_pending',
+                  'ordinary_resource_candidate','ordinary_resource_roots','ordinary_portal_phase',
+                  'ordinary_preparation_retirement','ordinary_invalid_phase_stop',
+                  'ordinary_preparing_append_only','ordinary_delayed_effect','ordinary_drift_prefix','ordinary_accepted_drift','ordinary_effect_expiry','ordinary_phase_renewal','ordinary_v2_unused_recovery','ordinary_v2_pending',
+                  'ordinary_stock_delivery','ordinary_v2_phase_stock','ordinary_wait_source_exact'}
+        self.assertTrue(expected<=set(cases))
+        for key in expected:
+            suite=unittest.defaultTestLoader.loadTestsFromName(runner.TEST_PREFIX+cases[key])
+            self.assertEqual(suite.countTestCases(),1)
+            while isinstance(suite,unittest.TestSuite):suite=next(iter(suite))
+            self.assertNotEqual(type(suite).__name__,'_FailedTest')
+        self.assertIn('test_owner_release_handoff.py',(ROOT/'scripts/test-source.sh').read_text())
+        self.assertNotIn('  test_protected_check_composition.py\n',(ROOT/'scripts/test-source.sh').read_text())
+        self.assertIn('PROTECTED_CHECK_STOCK_COPY_PASS',str(runner.MILESTONES['protected_check_effects']))
+        self.assertIn('STOCK_PENDING_ORIGINAL_SETTLED_ONCE_PASS',str(runner.MILESTONES['protected_pending']))
+        self.assertIn('STOCK_ORDINARY_NORMAL_READBACK_PASS',str(runner.MILESTONES['ordinary_stock_delivery']))
+        self.assertIn('V2_PHASE_STOCK_NORMAL_PASS',str(runner.MILESTONES['ordinary_v2_phase_stock']))
+        self.assertIn('ACCEPTED_DRIFT_COMPOSITE_HISTORY_PUBLICATION_PASS',str(runner.MILESTONES['ordinary_accepted_drift']))
+        self.assertIn('MIXED_CONTEXT_PREDECESSOR_PROOF_PASS',str(runner.MILESTONES['ordinary_accepted_drift']))
+        self.assertIn('MIXED_SAME_CHECKPOINT_SETTLEMENT_PROOF_PASS',str(runner.MILESTONES['ordinary_accepted_drift']))
+        self.assertIn('STOCK_WAIT_SOURCE_EXACT_RESUME_PASS',str(runner.MILESTONES['ordinary_wait_source_exact']))
+        self.assertNotIn('test_ordinary_typed_delivery_original_readback',str(runner.CASES))
+
+
     def test_existing_ci_requires_release_validation(self):
         path = ROOT / ".github/workflows/source-ci.yml"
         self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), WORKFLOW_SHA)

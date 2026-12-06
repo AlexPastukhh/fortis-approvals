@@ -59,6 +59,7 @@ tests=(
   test_powershell_machine_client.py
   test_owner_shell_release.py
   test_owner_shell_release_source.py
+  test_owner_release_handoff.py
   test_powershell_executor_extraction.py
   test_powershell_machine_contract.py
   test_runtime.py

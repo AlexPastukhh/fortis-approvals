@@ -1284,18 +1284,28 @@ def _manual_delivery(config, domain, delivery, bundle, *, action_revision):
             and hashlib.sha256(bundle).hexdigest()==delivery['bundleSha256'],
             'SOURCE_MANUAL_DELIVERY_CHANGED')
     cp=enrollment_checkpoint(domain,domain.snapshot())
-    sc.need(cp['sourceCursor']==sources._ENROLLMENT_BASE
-            and cp['sourceRevision']==sources._ENROLLMENT_REVISION,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
-    base=cp['sourceCursor'];last_time=0;last_number=298
+    existing=config['semantic'].get('enrollment')
+    if existing is None:
+        sc.need(cp['sourceCursor']==sources._ENROLLMENT_BASE
+                and cp['sourceRevision']==sources._ENROLLMENT_REVISION,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+        last_number=298
+    else:
+        view=domain.snapshot()
+        epoch=sources.verify_epoch_predecessor(view['sourceOperations'],existing['edge'])
+        sc.need(epoch[0]['transition']['successorAuthorityDigest']==existing['authorityDigest']
+                ==config['sourceWrite']['policyAuthorityDigest'],'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+        last_number=None
+    base=cp['sourceCursor'];last_time=0
     writer=config['sourceWrite']
-    checked=[]
+    checked=[];numbers=set() if existing is None else {r[0]['proposal']['number'] for r in view['sourceOperations'].values()}
     for index,edge in enumerate(edges):
         sc.fields(edge,('proposal','observation','ci','body','task','ownerMergeBase64','mergedAt'))
         p=lineage.proposal(edge['proposal']);o=lineage.observation(edge['observation'],p)
         sc.need(p['baseSha']==base and p['expectedSourceRevision']==cp['sourceRevision']+index
                 and p['repository']==domain.store.scope['repository']
                 and p['catalogSha256']==cp['catalogSha256'] and p['profileDigest']==cp['profileDigest']
-                and p['number']>last_number and type(edge['mergedAt']) is int and edge['mergedAt']>=last_time
+                and p['number'] not in numbers and (existing is not None or p['number']>last_number)
+                and type(edge['mergedAt']) is int and edge['mergedAt']>=last_time
                 and edge['mergedAt']>0 and type(edge['task']) is str
                 and re.fullmatch(r'[a-z0-9][a-z0-9-]{0,63}',edge['task']),
                 'SOURCE_MANUAL_DELIVERY_CHAIN_CHANGED')
@@ -1305,7 +1315,7 @@ def _manual_delivery(config, domain, delivery, bundle, *, action_revision):
         sc.need(all(c.get('appId')==15368 and c.get('appSlug')=='github-actions'
                     for c in edge['ci']['checks']),'SOURCE_ENROLLMENT_EDGE_CI_CHANGED')
         checked.append((p,o,edge,workflows))
-        base=o['mergeSha'];last_number=p['number'];last_time=edge['mergedAt']
+        numbers.add(p['number']);base=o['mergeSha'];last_number=p['number'];last_time=edge['mergedAt']
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
     impacted={sc.canonical(row['subject']):row['actions'] for row in checked[-1][0]['targets']}
     sc.need(all('image-rebuild' in impacted.get(sc.canonical(subject),[])
@@ -1344,7 +1354,8 @@ def _enrollment_owner_decision(review,evidence,proof):
 
 def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle,
                               action_revision, predecessor_authority, successor_authority,
-                              context_digest, semantic_digest, authority_witness_digest, delivery=None):
+                              context_digest, semantic_digest, authority_witness_digest, delivery=None,
+                              machine_material_adoption_digest=None):
     """Produce exact review content BEFORE merge, never an approval or a merge fact.
 
     The caller must independently read the live incumbent and owner/provider facts.
@@ -1367,14 +1378,22 @@ def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle
         edges=_manual_delivery(config,domain,delivery,head_bundle,action_revision=action_revision)
         final=edges[-1]
         sc.need(p==final['proposal'] and ci==final['ci'] and body==final['body'],'SOURCE_MANUAL_DELIVERY_CHANGED')
-        content={'schemaVersion':2,'checkpoint':checkpoint,'proposal':p,'task':final['task'],
+        existing=config['semantic'].get('enrollment')
+        content={'schemaVersion':3 if existing is not None else 2,'checkpoint':checkpoint,'proposal':p,'task':final['task'],
                  'actionRevision':action_revision,'deliveryDigest':sc.digest(delivery),
                  'predecessorAuthorityDigest':predecessor_authority,'successorAuthorityDigest':successor_authority,
                  'contextDigest':context_digest,'semanticDigest':semantic_digest,
                  'authorityWitnessDigest':authority_witness_digest}
+        if existing is not None:
+            content.update(ownerPrincipal=writer['ownerActor'],predecessorEdge=existing['edge'])
+        if machine_material_adoption_digest is not None:
+            sc.need(existing is not None,'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
+            sc.hex_id(machine_material_adoption_digest,64)
+            content['machineMaterialAdoptionDigest']=machine_material_adoption_digest
         transition.enrollment_review_fields(content,proof=False)
         return {'result':'ENROLLMENT_REVIEW_CONTENT_ONLY','reviewContent':content,
                 'reviewContentDigest':sc.digest(content),'deploymentAuthorized':False}
+    sc.need(machine_material_adoption_digest is None,'SOURCE_ENROLLMENT_EDGE_REVIEW_CHANGED')
     sc.need(config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
             and checkpoint['sourceCursor']==p['baseSha']==sources._ENROLLMENT_BASE
             and checkpoint['sourceRevision']==p['expectedSourceRevision']==sources._ENROLLMENT_REVISION
@@ -1434,10 +1453,16 @@ def reviewed_enrollment_edge(root, config, domain, *, review_digest, evidence_di
     _check_owner_readonly_mount(root)
     review=_pinned_bootstrap_material(root,'enrollment-review.json',review_digest)
     evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',evidence_digest)
-    if review.get('schemaVersion')==2:
+    if review.get('schemaVersion') in (2,3):
         transition.enrollment_review_fields(review)
+        existing=config['semantic'].get('enrollment')
+        version=review['schemaVersion']
+        sc.need((existing is not None)==(version==3),'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+        if version==3:
+            sc.need(review['predecessorEdge']==existing['edge'] and review['ownerPrincipal']==config['sourceWrite']['ownerActor'],
+                    'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
         sc.fields(evidence,('schemaVersion','reviewDigest','delivery'))
-        sc.need(evidence['schemaVersion']==2 and evidence['reviewDigest']==review_digest
+        sc.need(evidence['schemaVersion']==version and evidence['reviewDigest']==review_digest
                 and sc.digest(evidence['delivery'])==review['deliveryDigest']
                 and review['checkpoint']==enrollment_checkpoint(domain,domain.snapshot())
                 and config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
@@ -1574,7 +1599,7 @@ def account_enrollment_clone(journal, root, config, *, target, evidence_root,
                             'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                     sc.need(enrollment_checkpoint(domain,view)==expected,'SOURCE_ENROLLMENT_EDGE_CLONE_CHANGED')
                     result=(sources.append_manual_enrollment(clone,db,requests,view['operations'])[-1]
-                            if request['transition']['schemaVersion']==2 else sources._append(clone,db,request,view['operations']))
+                            if request['transition']['schemaVersion'] in (2,3) else sources._append(clone,db,request,view['operations']))
                     domain._project(db)
                 else:
                     sc.need(all(view['sourceOperations'].get(k,(None,))[0]==r for k,r in expected_requests.items()),
@@ -1601,8 +1626,16 @@ def account_enrollment_clone(journal, root, config, *, target, evidence_root,
         return {'result':'UNKNOWN_OUTCOME','operationId':request['operationId']}
 
 
-def verify_registry_enrollment_edge(enrollment, view, *, root):
-    """Pin the exact first expanding source event, even after later merges."""
+def enrollment_material_names(edge):
+    # v1/v2 keep their exact installed filenames. v3 uses its reviewed
+    # digest namespace, so the first epoch's files are never overwritten.
+    prefix='enrollment-'+edge['reviewDigest'] if edge['sourceReceipt']['schemaVersion']==6 else 'enrollment'
+    return {f'{prefix}-{suffix}':f'enrollment-{suffix}' for suffix in
+            ('review.json','evidence.json','owner-review.json','main.bundle')}
+
+
+def verify_registry_enrollment_edge(enrollment, view, *, root, incoming=False):
+    """Pin the exact reviewed source edge and retain its earlier evidence."""
     edge=enrollment['edge'];receipt=edge['sourceReceipt']
     row=view['sourceOperations'].get(receipt['operationId'])
     sc.need(row is not None and row[1]==receipt and row[0]['kind']==receipt['kind']
@@ -1612,22 +1645,26 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
             and row[0]['transition']['predecessorAuthorityDigest']==edge['predecessorAuthorityDigest']
             and row[0]['transition']['successorAuthorityDigest']==enrollment['authorityDigest'],
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
-    review=_pinned_bootstrap_material(root,'enrollment-review.json',edge['reviewDigest'])
-    evidence=_pinned_bootstrap_material(root,'enrollment-evidence.json',edge['evidenceDigest'])
+    names=enrollment_material_names(edge)
+    by_original={v:k for k,v in names.items()}
+    def material(name,pin):
+        return _pinned_bootstrap_material(root,name if incoming else by_original[name],pin)
+    review=material('enrollment-review.json',edge['reviewDigest'])
+    evidence=material('enrollment-evidence.json',edge['evidenceDigest'])
     # Select the retained contract from the already replayed journal, not
     # an optional field of the historical review material. New batches must
     # carry an explicit v2 review and receipt; legacy material stays unchanged.
     version=row[0]['transition']['schemaVersion']
-    sc.need(type(version) is int and version in (1,2)
-            and receipt['schemaVersion']==(5 if version==2 else 4)
+    sc.need(type(version) is int and version in (1,2,3)
+            and receipt['schemaVersion']=={1:4,2:5,3:6}[version]
             and review.get('schemaVersion',1)==version
             and evidence.get('schemaVersion',1)==version,
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
-    if version==2:
+    if version in (2,3):
         transition.enrollment_review_fields(review)
         sc.fields(evidence,('schemaVersion','reviewDigest','delivery'))
         delivery=evidence['delivery']
-        sc.need(evidence['schemaVersion']==2 and sc.digest(delivery)==review['deliveryDigest'],
+        sc.need(evidence['schemaVersion']==version and sc.digest(delivery)==review['deliveryDigest'],
                 'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
         edges=delivery['edges']
         matching=sorted((v[0] for v in view['sourceOperations'].values()
@@ -1649,8 +1686,8 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
             and evidence['reviewDigest']==edge['reviewDigest']
             and observation==row[0]['observation'],
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
-    proof=_pinned_bootstrap_material(root,'enrollment-owner-review.json',review['ownerReviewProofDigest'])
-    if version==2:
+    proof=material('enrollment-owner-review.json',review['ownerReviewProofDigest'])
+    if version in (2,3):
         _enrollment_owner_decision(review,evidence,proof)
     else:
         sc.need(proof['schema']=='fortis-registry-enrollment-edge-v1'
@@ -1659,10 +1696,30 @@ def verify_registry_enrollment_edge(enrollment, view, *, root):
                 and type(proof['reviewedAt']) is int and type(evidence['mergedAt']) is int
                 and 0<proof['reviewedAt']<evidence['mergedAt'],'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     sc.hex_id(bundle_pin,64)
-    return {'enrollment-review.json':edge['reviewDigest'],
-            'enrollment-evidence.json':edge['evidenceDigest'],
-            'enrollment-owner-review.json':review['ownerReviewProofDigest'],
-            'enrollment-main.bundle':bundle_pin}
+    pins={by_original[k]:v for k,v in {
+        'enrollment-review.json':edge['reviewDigest'],
+        'enrollment-evidence.json':edge['evidenceDigest'],
+        'enrollment-owner-review.json':review['ownerReviewProofDigest'],
+        'enrollment-main.bundle':bundle_pin}.items()}
+    if version==3:
+        prior=review['predecessorEdge']
+        sc.need(row[0]['transition']['epochPredecessor']==prior,'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+        prefix={k:v for k,v in view['sourceOperations'].items()
+                if v[1]['sourceRevision']<=review['checkpoint']['sourceRevision']}
+        old=sources.verify_epoch_predecessor(prefix,prior)
+        sc.need(old[0]['transition']['successorAuthorityDigest']==review['predecessorAuthorityDigest'],
+                'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+        if not incoming:
+            old_names=enrollment_material_names(prior)
+            old_review=_pinned_bootstrap_material(root,next(k for k,v in old_names.items()
+                if v=='enrollment-review.json'),prior['reviewDigest'])
+            old_pins=verify_registry_enrollment_edge({'edge':prior,
+                'authorityDigest':review['predecessorAuthorityDigest'],
+                'contextDigest':old_review['contextDigest'],'semanticDigest':old_review['semanticDigest']},
+                view,root=root)
+            sc.need(not set(old_pins)&set(pins),'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
+            pins.update(old_pins)
+    return pins
 
 
 def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
@@ -1717,6 +1774,9 @@ def prepare_expanding_pair(journal, root, config, *, target, evidence_root,
             baseline=before.snapshot()
             cp=enrollment_checkpoint(before,baseline)
             review=_pinned_bootstrap_material(evidence_root,'enrollment-review.json',authorization['reviewDigest'])
+            sc.need((review['schemaVersion']==3)==(authorization['schemaVersion']==3)
+                    and (review['schemaVersion']!=3 or review['predecessorEdge']==authorization['predecessorEdge']),
+                    'SOURCE_EXPANDING_PAIR_ORIGINAL_CHANGED')
             sc.need(cp==authorization['originalCheckpoint']==review['checkpoint']
                     and all(authorization[k]==review[k] for k in (
                         'predecessorAuthorityDigest','successorAuthorityDigest','authorityWitnessDigest')),

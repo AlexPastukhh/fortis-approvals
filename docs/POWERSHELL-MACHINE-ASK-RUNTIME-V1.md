@@ -34,9 +34,8 @@ a separately reviewed Gateway source update.
 It is a trusted configuration **role label**, not an authenticated SID,
 process fingerprint or evidence that the live Executor has that identity.
 A different label fails closed; a matching label alone establishes nothing
-about the installed Windows service. The fixed role and Git pin are bound
-into the owner ASK preview; the contract digest changes to invalidate
-pre-change previews.
+about the installed Windows service. The fixed role and Git pin are bound into the owner ASK preview. The v1
+contract digest is unchanged; stored preview equality denies pre-change dispatch.
 
 Before first activation the owner must **independently** confirm on Windows:
 clean reviewed Executor `main` at this exact SHA, the actual running
@@ -93,3 +92,37 @@ same receipt DB and negative tests in a separate owner-controlled window.
 6. Rollback uses the **same CURRENT receipt DB** with preserved historical and machine UUIDs. Never restore an older DB, retry uncertain effects or run two listeners on 10443.
 
 **V2+ only:** owner-editable command restrictions and optional ASK/ALLOW for narrowly reviewable actions. V1's default for every execution is ASK, including diagnostics.
+
+### Stage 1.3 reviewed-source successor (local candidate; not installed)
+
+The successor image pins exact E main `1a8feb42d72cfc75070b9e204df0fc8bef9a42c5`; the earlier `3a455fd34c9b442e3480729b377680a895c5399c` pin above is historical. The predecessor image/volume/digest remain intact for original Return. The one explicit owner-private adoption input binds the exact incumbent record, proposal base/HEAD, reviewed image/source, successor nonce and digest into existing Preview/Check/Apply. Each image independently validates its pair; a private offline comparison requires five unchanged files and only executorGitSha changed. The new volume is derived from machineMaterialNonce, mounted at the same fixed path RO/volume-nocopy; subsequent releases inherit this nonce/digest without following the new Registry nonce. No grant change, additional actor, credential rotation or dual live SHA. Actual old/new shell admission, phase/probe compatibility, process identity, original receipt DB and rollback remain separate mandatory gates. This source alone authorizes no provisioning or deployment.
+
+#### Stage 1.3 shared phase admission (source candidate)
+
+The protected host's existing owner and machine effect callback reaches
+ProbeOrdinaryShellAdmission under the inherited host lifetime lease and
+stock controller lock. It requires the exact Complete current/primary
+records, running healthy promoted Gateway, matching Registry receiver,
+successor machine binding, actual RO/no-copy mount, and private machine
+digest through the exact current image. The same existing offline peer
+helper matches the protected host owner/actor to the RO handoff profile
+and enrolled Registry authority, binds its mounted interlock digest to
+the current host NORMAL publication and reads effective holds. Changed,
+absent, legacy, staged, mixed, held or unknown scope is denied, including
+restart/Return. This does not claim release-worker quiescence or run full
+release admission. The read-only staged/Return capability probe derives
+oneShot from the verified protected profile, not directory presence or
+the remote response. Ordinary mode can report true while effects are
+denied. Before changing the old executable, source or protected root,
+positive actual old-ingress/launcher/restart exclusion and original
+writer/receipt drain remain required; source or NORMAL alone cannot
+prove this. No automatic fallback to the legacy listener.
+
+The existing continuation-v3 enrollment review includes the exact
+machineMaterialAdoptionDigest (SHA256 of the original private input)
+when this one-time material successor is proposed. Historical reviews
+without the field replay unchanged; v1/v2 cannot use it. Check compares
+the independently verified review to the same input; the existing
+exact Check hash owner GO and full Check equality protect Apply, and
+the frozen readback retains the original pins for resume/Return.
+No new owner ceremony, registry authority, live SHA flexibility or DB.
