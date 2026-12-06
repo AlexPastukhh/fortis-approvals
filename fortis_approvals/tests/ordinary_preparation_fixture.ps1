@@ -175,8 +175,23 @@ if(($script:Calls -join ',') -cne 'registry:inspect,gateway:inspect'){throw 'ALI
 
 # Exercise the actual protected RO controller function up to its Python-Code
 # boundary. All owner/host observations and the response are synthetic.
-$node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Read-EnrollmentAdmission'},$true)
-. ([scriptblock]::Create($node.Extent.Text))
+foreach($Function in @('Parse-PreservedUncertainRequests','Read-PreservedUncertainRequests',
+                       'Read-FreshEnrollmentReceipt','Read-EnrollmentAdmission')){
+    $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Function},$true)
+    if(-not $node){throw 'FIXTURE_FUNCTION_MISSING'}
+    . ([scriptblock]::Create($node.Extent.Text))
+}
+$Source.runtime.preserveUncertainRequests='11111111-1111-4111-8111-111111111111'
+$script:AdmissionReceiptCalls=0
+function Receipt {
+    param($Volume,[switch]$Exact,[switch]$ExactClaimed,[switch]$ExactApproved)
+    $script:AdmissionReceiptCalls++
+    if($Volume -cne $Source.runtime.stateVolume -or -not $ExactClaimed -or -not $ExactApproved){throw 'ADMISSION_RECEIPT_GUARDS_CHANGED'}
+    if($script:AdmissionReceiptCalls -eq 1){
+        if($Exact -or $script:PreserveUncertainRequests -cne $Source.runtime.preserveUncertainRequests){throw 'ADMISSION_RECEIPT_BOUND_CHANGED'}
+    }elseif(-not $Exact -or $script:PreserveUncertainRequests -cne ''){throw 'ADMISSION_RECEIPT_EXACT_EMPTY_CHANGED'}
+    @{digest='receipt';summary=@{uncertainRequestIds=@()}}
+}
 $Source.runtime.image='sha256:944cdd191e92b34828be81a68b92f2003056bd98e5f31503c36eb52aa56d8be4'
 $Source.runtime.vaultVolume='fixture-vault'
 $script:CP=@{sourceRevision=11;sourceCursor='a15358777a5a240ebe570baab43e26e31d6f3a46'}
@@ -201,8 +216,13 @@ function Python-Code {
 foreach($Publisher in @('','fortis-r7-publisher-activation')){
     foreach($Machine in @('','fortis-r7-machine-powershell')){
         $script:Publisher=$Publisher;$script:Machine=$Machine;$script:AdmissionArgs=@()
+        $script:PreserveUncertainRequests=$Source.runtime.preserveUncertainRequests
+        $script:PreserveUncertainExact=$false;$script:AdmissionReceiptCalls=0
         $R=Read-EnrollmentAdmission $Source
         if($R.deploymentAuthorized -ne $false -or -not $script:AdmissionArgs.Count){throw 'ADMISSION_HELPER_NOT_EXERCISED'}
+        if($script:AdmissionReceiptCalls -ne 3 -or -not $script:PreserveUncertainExact -or $script:PreserveUncertainRequests -cne ''){
+            throw 'ADMISSION_EXACT_EMPTY_RECEIPTS_NOT_BRACKETED'
+        }
         'ADMISSION_MOUNT_ARGUMENTS '+(ConvertTo-Json @{publisher=[bool]$Publisher;machine=[bool]$Machine;arguments=$script:AdmissionArgs} -Compress -Depth 6)
     }
 }
