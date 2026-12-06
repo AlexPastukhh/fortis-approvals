@@ -6461,6 +6461,7 @@ function Read-EnrollmentAdmission {
     $Mounts=[ordered]@{
         '/incumbent'=$P.stateVolume;'/run/r7-registry-reader'=$P.registryReaderVolume
         '/run/fortis-secrets'=$P.vaultVolume
+        '/run/fortis-registry-source-evidence'=('fortis-registry-source-evidence-'+$P.registryReleaseNonce.Replace('-',''))
         '/run/r7-maintenance'='fortis-r7-maintenance-interlock-v3';'/run/r7-maintenance-anchor'='fortis-r7-maintenance-anchor-v3'
     }
     # Source admission already checked the exact protected mount digests.
@@ -6491,6 +6492,30 @@ from fortis_approvals.integrations.registry_contracts.maintenance_seal import re
 from fortis_approvals.integrations.github.gateway.functional_review_runtime import initialize_functional_state
 from fortis_approvals.integrations.github.gateway.transport import GitHubHTTPTransport
 from fortis_approvals.r7_unified_candidate import _fresh_r7_state
+from fortis_approvals.extensions import successor_source_delivery as delivery_module
+from fortis_approvals.integrations.registry_contracts import merge_evidence
+
+def replay_delivery_type(reader, expected_binding):
+    # This is only the scratch, networkless admission compiler. The actual
+    # delivery writer retains its original constructor/check/operations.
+    sc.fields(expected_binding,('device','inode'))
+    sc.need(all(type(expected_binding[k]) is int and expected_binding[k]>0 for k in ('device','inode')),
+            'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED')
+    identity=dict(uid=reader._reader[0],gid=reader._registry[2])
+    original=delivery_module.SuccessorSourceDelivery
+    class ReadOnlyAdmissionDelivery(original):
+        def check_mount(self):
+            sc.need(self._root==merge_evidence.MOUNT and self._identity==identity,
+                    'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED')
+            actual=merge_evidence.mount_binding(self._root,readonly=True,**identity)
+            sc.need(actual==expected_binding,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED')
+        def review(self,*args,**kwargs):
+            raise RuntimeError('ADMISSION_REPLAY_DELIVERY_EFFECT_DENIED')
+        def merged(self,*args,**kwargs):
+            raise RuntimeError('ADMISSION_REPLAY_DELIVERY_EFFECT_DENIED')
+        def _fetch(self,*args,**kwargs):
+            raise RuntimeError('ADMISSION_REPLAY_DELIVERY_EFFECT_DENIED')
+    return ReadOnlyAdmissionDelivery
 
 def forbid(*args,**kwargs):
     raise RuntimeError('ADMISSION_REPLAY_NETWORK_DENIED')
@@ -6518,7 +6543,7 @@ def project(current,context,semantic,history,expected):
 
 class ReplayComplete(Exception):pass
 
-def compile_admission(reader,history,expected,*,region,organizations,project_key,github_pilot,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,owner_ready,incumbent_core=Path('/incumbent/private/approvals.sqlite')):
+def compile_admission(reader,history,expected,*,region,organizations,project_key,github_pilot,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,owner_ready,evidence_binding,incumbent_core=Path('/incumbent/private/approvals.sqlite')):
     result={}
     def capture(self,*,core,portal,incumbent_choices,incumbent_scope,**kwargs):
         owner_ready(portal.auth.owner)
@@ -6572,7 +6597,12 @@ def compile_admission(reader,history,expected,*,region,organizations,project_key
         raise ReplayComplete()
     original_startup=ReviewedRegistrySuccessor.verify_startup
     original_install=ReviewedRegistrySuccessor.install
+    original_delivery=delivery_module.SuccessorSourceDelivery
+    replay_delivery=replay_delivery_type(reader,evidence_binding)
     try:
+        # Use the real native provider composition against the exact RO mount,
+        # without requiring or granting a writer in the scratch process.
+        delivery_module.SuccessorSourceDelivery=replay_delivery
         ReviewedRegistrySuccessor.verify_startup=lambda *a,**k:None
         ReviewedRegistrySuccessor.install=capture
         with tempfile.TemporaryDirectory(prefix='admission-replay-') as directory:
@@ -6592,6 +6622,7 @@ def compile_admission(reader,history,expected,*,region,organizations,project_key
     finally:
         ReviewedRegistrySuccessor.verify_startup=original_startup
         ReviewedRegistrySuccessor.install=original_install
+        delivery_module.SuccessorSourceDelivery=original_delivery
     sc.need('admission' in result,'ADMISSION_REPLAY_COMPILE_INCOMPLETE')
     return result['admission']
 
@@ -6615,6 +6646,14 @@ def main():
                   and source=='a4063674e5ec10ad35fa8345e81a4d527901762dd59502aaf030fbea49b6d8d9'
                   and expected=='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a')),
             'ADMISSION_REPLAY_SCOPE_CHANGED')
+    binding=p['sourceDelivery']
+    sc.fields(binding,('device','inode','policyAuthorityDigest','interlockDigest'))
+    sc.need(binding['policyAuthorityDigest']==expected and binding['interlockDigest']==sc.digest(p['normal']),
+            'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED')
+    evidence_binding={k:binding[k] for k in ('device','inode')}
+    def evidence_mount():
+        actual=merge_evidence.mount_binding(merge_evidence.MOUNT,uid=reader._reader[0],gid=reader._registry[2],readonly=True)
+        sc.need(actual==evidence_binding,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED')
     env=p['environment']
     sc.need(type(env) is dict and len(env)<=60 and all(k.startswith('FORTIS_') and type(v) is str and len(v)<=65536 for k,v in env.items()),'ADMISSION_REPLAY_ENV_CHANGED')
     for k in list(os.environ):
@@ -6640,7 +6679,7 @@ def main():
         sc.need(registry_candidate_reader is reader and release_nonce==p['nonce'] and analysis_review is None and github_pilot is not None and github_pilot.ci_reads and github_pilot.native_worktree and (publisher_profile is not None)==p['publisherMounted'] and (machine_shell is not None)==p['machineMounted'],'ADMISSION_REPLAY_RUNTIME_CHANGED')
         result['incumbentAdmission']=compile_admission(reader,history,expected,region=region,organizations=organizations,
             project_key=project_key,github_pilot=github_pilot,extensions=extensions,release_nonce=release_nonce,
-            publisher_profile=publisher_profile,publisher_grant=publisher_grant,machine_shell=machine_shell,owner_ready=owner_ready)
+            publisher_profile=publisher_profile,publisher_grant=publisher_grant,machine_shell=machine_shell,owner_ready=owner_ready,evidence_binding=evidence_binding)
         raise ReplayComplete()
     # These overrides exist only in this disposable networkless process.
     # Independent protected host peer readback remains mandatory.
@@ -6651,13 +6690,13 @@ def main():
         if event in ('socket.connect','socket.bind','socket.getaddrinfo'):forbid()
     sys.addaudithook(audit)
     with InterlockReservations().exclusive() as exclusive:
-        sc.need(exclusive,'ADMISSION_REPLAY_BUSY');phase();before=stored()
+        sc.need(exclusive,'ADMISSION_REPLAY_BUSY');phase();evidence_mount();before=stored()
         mounts.load_owner_registry_reader=load
         server.create_servers=replay;sys.argv=['r7_unified_server']
         try:server.main()
         except ReplayComplete:pass
         sc.need(bool(result) and stored()==before,'ADMISSION_REPLAY_STORAGE_CHANGED')
-        phase()
+        evidence_mount();phase()
     result.update(result='INCUMBENT_ADMISSION_READ_ONLY',authorityWitness={**before[0],'choicesDigest':sc.digest(result['incumbentAdmission']['choices'])},companionDigest=before[1],deploymentAuthorized=False)
     print(sc.canonical(result))
 if __name__=='__main__':main()
@@ -6665,7 +6704,7 @@ if __name__=='__main__':main()
     $Read=(Python-Code $Args $Code (ConvertTo-BoundedReleaseJson @{nonce=$P.registryReleaseNonce
         profileDigest=$P.registryProfileDigest;normal=$Publication.record;environment=$Environment
         sourceDigest=(Image-Registry-Source-Digest -ImageId $P.image);authorityDigest=$Live.sourceDelivery.policyAuthorityDigest
-        publisherMounted=[bool]$PublisherVolume;machineMounted=[bool]$MachineVolume}))|ConvertFrom-Json
+        publisherMounted=[bool]$PublisherVolume;machineMounted=[bool]$MachineVolume;sourceDelivery=$Live.sourceDelivery}))|ConvertFrom-Json
     $After=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
     if($Read.result -cne 'INCUMBENT_ADMISSION_READ_ONLY' -or $Read.deploymentAuthorized -ne $false -or
        $Read.authorityWitness.policy.authorityDigest -cne $Live.sourceDelivery.policyAuthorityDigest -or

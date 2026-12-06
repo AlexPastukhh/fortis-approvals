@@ -47,6 +47,36 @@ def put(path,value,mode=0o600):
 def rootpin(path):return dict(device=path.stat().st_dev,inode=path.stat().st_ino)
 def read(path):return json.loads(path.read_text())
 
+# Capture the owning checker before the outer linked fixture patches it.
+from fortis_approvals.integrations.registry_contracts import merge_evidence as _evidence_module
+from fortis_approvals.extensions import successor_source_delivery as _delivery_module
+_real_evidence_check=_evidence_module.check_directory
+
+def admission_mount_fixture(root,reader):
+    """Only synthetic OS mount and UID observations; real directory checker."""
+    root.chmod(0o2750)
+    real_lstat=Path.lstat;real_read=Path.read_bytes;real_statvfs=os.statvfs
+    def fixture_lstat(path):
+        s=real_lstat(path)
+        if path==root:
+            return SimpleNamespace(st_mode=s.st_mode,st_uid=reader._reader[0],
+                                   st_gid=reader._registry[2],st_dev=s.st_dev,st_ino=s.st_ino)
+        return s
+    def fixture_read(path):
+        if path==Path('/proc/self/mountinfo'):
+            return b'1 2 0:42 / '+os.fsencode(root)+b' ro - ext4 /dev/fixture rw\n'
+        return real_read(path)
+    def fixture_statvfs(path):
+        if Path(path)==root:return SimpleNamespace(f_flag=os.ST_RDONLY)
+        return real_statvfs(path)
+    stack=ExitStack()
+    stack.enter_context(patch.object(_evidence_module,'MOUNT',root))
+    stack.enter_context(patch.object(_evidence_module,'check_directory',_real_evidence_check))
+    stack.enter_context(patch.object(Path,'lstat',fixture_lstat))
+    stack.enter_context(patch.object(Path,'read_bytes',fixture_read))
+    stack.enter_context(patch.object(os,'statvfs',fixture_statvfs))
+    return stack
+
 def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
              *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False,manual_edges=0,next_epoch=None,prior_run=None,base_previous_scope=None,base_predecessor=None,compile_replay=None):
     root=lin.root/('linked-v3' if prior_run else 'linked');root.mkdir(mode=0o700)
@@ -339,7 +369,11 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         st.enter_context(patch.object(server,'_installed_policy_source_digest',return_value=new_source))
         if prior_run:
             linked_reader,_,_=mount._load_sealed_registry_reader(old_g,old_nonce,gp['gatewaySourceDigest'])
-            replayed=compile_replay(linked_reader,gs/'private/approvals.sqlite',core.authority.sha)
+            writer=_delivery_module.SuccessorSourceDelivery
+            with admission_mount_fixture(old_delivery,linked_reader):
+                replayed=compile_replay(linked_reader,gs/'private/approvals.sqlite',core.authority.sha,rootpin(old_delivery))
+            test.assertIs(_delivery_module.SuccessorSourceDelivery,writer)
+            print('LINKED_V3_STOCK_RO_EVIDENCE_MOUNT_PASS',flush=True)
             test.assertEqual(replayed,admission)
             print('LINKED_V3_STOCK_INCUMBENT_ADMISSION_REPLAY_PASS',flush=True)
             projected=mount.preview_expanding_gateway_authority(incumbent_nonce=old_nonce,

@@ -289,7 +289,11 @@ use the incumbent's historical UNCERTAIN allowlist only as an upper bound.
 The stock receipt must prove a subset, then the exact current set (including
 empty) and full unchanged receipt. The replay is bracketed by full exact
 receipts. Apply reads the sealed Check's exact scope, not a fresh subset;
-existing attempts and Return are not rebound. New IDs, drift or unknown
+existing attempts and Return are not rebound. Admission scratch replay uses
+the incumbent evidence volume read-only, with exact authenticated device/inode
+and identity checks before/after replay. Its local delivery adapter denies all
+source review/fetch/merge publication effects; the live writer is unchanged.
+New IDs, drift or unknown
 effects stop; the existing CLAIMED/APPROVED guards remain in force.
 
 Actual owner-installed identity/ACL/mounts, mTLS credentials, configured and

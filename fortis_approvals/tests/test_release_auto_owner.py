@@ -2,6 +2,14 @@
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
+import pathlib
+import tempfile
+import types
+from unittest.mock import patch
+from fortis_approvals.core import Denied
+from fortis_approvals.integrations.registry_contracts import merge_evidence as me
+from fortis_approvals.extensions import successor_source_delivery as module
 from pathlib import Path
 import unittest
 
@@ -148,6 +156,7 @@ Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
         from fortis_approvals import powershell_owner_mount as machine
         from fortis_approvals.integrations.github import publisher_owner_mount as publisher
         from fortis_approvals import r7_registry_reader_mount as reader
+        from fortis_approvals.integrations.registry_contracts import merge_evidence
         from fortis_approvals.extensions import maintenance_interlock_reader as maintenance
         from inspect import signature
         from tempfile import TemporaryDirectory
@@ -166,6 +175,7 @@ Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
             with self.subTest(publisher=row['publisher'],machine=row['machine']):
                 expected={'/incumbent':'incumbent-state',str(reader.MOUNT):'incumbent-reader',
                           '/run/fortis-secrets':'fixture-vault',
+                          str(merge_evidence.MOUNT):'fortis-registry-source-evidence-87654321123442348234123456789abc',
                           str(maintenance.MOUNT):'fortis-r7-maintenance-interlock-v3',
                           str(maintenance.LATEST_MOUNT):'fortis-r7-maintenance-anchor-v3'}
                 if row['publisher']:expected[publisher_path]='fortis-r7-publisher-activation'
@@ -503,6 +513,64 @@ Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
         for token in ('@($Snapshot.pending).Count','@($Snapshot.dispatched).Count',
                       '@($Snapshot.approved).Count'):
             self.assertIn(token,SOURCE)
+
+
+class AdmissionReplayMountTests(unittest.TestCase):
+    def setUp(self):
+        code=SOURCE.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
+        self.scope={'__name__':'fixture_admission'}
+        exec(compile(code,'<stock-admission-mount>','exec'),self.scope)
+        self.original=module.SuccessorSourceDelivery
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)/'evidence';self.root.mkdir(mode=0o750);self.root.chmod(0o2750)
+        self.uid,self.gid=os.getuid(),os.getgid()
+        self.reader=types.SimpleNamespace(_reader=(self.uid,99999),_registry=(0,99998,self.gid))
+        self.enterContext(patch.object(me,'MOUNT',self.root))
+        self.mount_mode=b'ro';self.fs_flags=os.ST_RDONLY
+        real_read=pathlib.Path.read_bytes;real_statvfs=os.statvfs
+        def read(path):
+            if path==pathlib.Path('/proc/self/mountinfo'):
+                return b'1 2 0:42 / '+os.fsencode(self.root)+b' '+self.mount_mode+b' - ext4 /dev/fixture rw\n'
+            return real_read(path)
+        def flags(path):
+            if pathlib.Path(path)==self.root:return types.SimpleNamespace(f_flag=self.fs_flags)
+            return real_statvfs(path)
+        self.enterContext(patch.object(pathlib.Path,'read_bytes',read))
+        self.enterContext(patch.object(os,'statvfs',flags))
+        s=self.root.stat();self.pin={'device':s.st_dev,'inode':s.st_ino}
+    def construct(self,cls,**kwargs):
+        return cls(backend=None,repository='AlexPastukhh/fortis-approvals',state_root=self.root.parent,producer_uid=kwargs.get('uid',self.uid),registry_gid=kwargs.get('gid',self.gid))
+    def readonly(self,**changes):
+        return self.construct(self.scope['replay_delivery_type'](self.reader,{**self.pin,**changes}))
+    def test_actual_constructor_missing_mount_and_rw_mode(self):
+        self.root.rmdir()
+        with self.assertRaises(FileNotFoundError):self.construct(self.original)
+        self.root.mkdir();self.root.chmod(0o2750)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.construct(self.original)
+        self.mount_mode=b'rw';self.fs_flags=0
+        self.assertIs(type(self.construct(self.original)),self.original)
+    def test_exact_ro_and_no_effects(self):
+        replay=self.readonly();replay.check_mount()
+        for method in ('review','merged','_fetch'):
+            with self.assertRaisesRegex(RuntimeError,'ADMISSION_REPLAY_DELIVERY_EFFECT_DENIED'):getattr(replay,method)()
+        self.assertIs(module.SuccessorSourceDelivery,self.original)
+    def test_bad_inode_or_device(self):
+        for key in ('inode','device'):
+            with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED'):self.readonly(**{key:self.pin[key]+1})
+    def test_writable_or_inconsistent_mount(self):
+        for mode,flags in ((b'rw',0),(b'ro',0),(b'rw',os.ST_RDONLY)):
+            self.mount_mode,self.fs_flags=mode,flags
+            with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
+    def test_bad_owner_mode_or_missing(self):
+        replay_type=self.scope['replay_delivery_type'](self.reader,self.pin)
+        with self.assertRaisesRegex(Denied,'ADMISSION_REPLAY_EVIDENCE_BINDING_CHANGED'):self.construct(replay_type,uid=self.uid+1)
+        self.root.chmod(0o750)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
+        self.root.rmdir()
+        with self.assertRaises(FileNotFoundError):self.readonly()
+    def test_symlink(self):
+        moved=self.root.with_name('moved');self.root.rename(moved);self.root.symlink_to(moved)
+        with self.assertRaisesRegex(Denied,'SOURCE_EVIDENCE_MOUNT_DENIED'):self.readonly()
 
 
 if __name__=='__main__':

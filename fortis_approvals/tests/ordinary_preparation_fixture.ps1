@@ -197,7 +197,7 @@ $Source.runtime.vaultVolume='fixture-vault'
 $script:CP=@{sourceRevision=11;sourceCursor='a15358777a5a240ebe570baab43e26e31d6f3a46'}
 $script:Authority='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'
 function Read-OrdinarySuccessorSource { @{gateway=@{Config=@{Env=@('FORTIS_FIXTURE=synthetic','OTHER=ignored')}}} }
-function Image-RegistrySuccessor-Preflight {param($ImageId,$ReleaseNonce,$InterlockDigest,[switch]$LatestPin) @{registryCheckpoint=$script:CP;sourceDelivery=@{policyAuthorityDigest=$script:Authority}}}
+function Image-RegistrySuccessor-Preflight {param($ImageId,$ReleaseNonce,$InterlockDigest,[switch]$LatestPin) @{registryCheckpoint=$script:CP;sourceDelivery=@{policyAuthorityDigest=$script:Authority;device=7;inode=11;interlockDigest=$InterlockDigest}}}
 function Read-PublisherActivationVolume {param($P) $script:Publisher}
 function Read-MachinePowerShellVolume {param($P) $script:Machine}
 function Python-Code {
@@ -206,7 +206,12 @@ function Python-Code {
     if($Arguments[-1] -cne $Source.runtime.image -or -not $Code.Contains('server.main()') -or
         $D.nonce -cne $Source.runtime.registryReleaseNonce -or $D.profileDigest -cne $Source.runtime.registryProfileDigest -or
         $D.publisherMounted -ne [bool]$script:Publisher -or $D.machineMounted -ne [bool]$script:Machine -or
-        $D.environment.FORTIS_FIXTURE -cne 'synthetic' -or $D.environment.PSObject.Properties['OTHER']){
+        $D.environment.FORTIS_FIXTURE -cne 'synthetic' -or $D.environment.PSObject.Properties['OTHER'] -or
+        $D.sourceDelivery.device -ne 7 -or $D.sourceDelivery.inode -ne 11 -or
+        $D.sourceDelivery.policyAuthorityDigest -cne $script:Authority -or
+        @($Arguments|Where-Object{$_ -like '*target=/run/fortis-registry-source-evidence*'}).Count -ne 1 -or
+        $Arguments -cnotcontains ('type=volume,source=fortis-registry-source-evidence-'+$Source.runtime.registryReleaseNonce.Replace('-','')+',target=/run/fortis-registry-source-evidence,readonly,volume-nocopy')){
+
         throw 'ADMISSION_HELPER_INPUT_CHANGED'
     }
     $script:AdmissionArgs=@($Arguments)

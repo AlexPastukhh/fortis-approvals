@@ -2691,7 +2691,7 @@ class ImpactTests(unittest.TestCase):
             if linked_controller:
                 from fortis_approvals.tests.test_registry_source_lineage import SourceLineageTests
                 from fortis_approvals.tests.expanding_controller_fixture import exercise
-                def replay_linked_admission(reader,incumbent_core,expected):
+                def replay_linked_admission(reader,incumbent_core,expected,evidence_binding):
                     source=(Path(__file__).resolve().parents[1]/'deploy/Manage-Integrations.ps1').read_text()
                     code=source.split('function Read-EnrollmentAdmission {',1)[1].split("$Code=@'\n",1)[1].split("\n'@",1)[0]
                     env={'__name__':'linked_offline_admission_fixture'}
@@ -2704,7 +2704,7 @@ class ImpactTests(unittest.TestCase):
                             region='eu',organizations=('pilot',),project_key='pilot',github_pilot=github_config,
                             extensions=extensions,release_nonce=nonce,publisher_profile=None,publisher_grant=None,
                             machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner),
-                            incumbent_core=incumbent_core)
+                            incumbent_core=incumbent_core,evidence_binding=evidence_binding)
                 other=SourceLineageTests()
                 self.addCleanup(other.doCleanups)
                 other.setUp(owner_scope=owner_scope,instance_id=registry_instance)
@@ -2731,9 +2731,15 @@ class ImpactTests(unittest.TestCase):
                       patch.object(env['GitHubHTTPTransport'],'request',side_effect=AssertionError('network forbidden'))):
                     replay_reader,_,_=mount._load_sealed_registry_reader(final_root,final['gateway']['releaseNonce'],final['gateway']['gatewaySourceDigest'])
                     history=sc.loads_strict(replay_reader._policy_history._raw)
-                    result=env['compile_admission'](replay_reader,history,core.authority.sha,region='eu',organizations=('pilot',),
-                        project_key='pilot',github_pilot=github_config,extensions=extensions,release_nonce=final['gateway']['releaseNonce'],
-                        publisher_profile=None,publisher_grant=None,machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner))
+                    from fortis_approvals.tests.expanding_controller_fixture import admission_mount_fixture, rootpin
+                    from fortis_approvals.extensions import successor_source_delivery as delivery
+                    writer=delivery.SuccessorSourceDelivery
+                    with admission_mount_fixture(proof_root,replay_reader):
+                        result=env['compile_admission'](replay_reader,history,core.authority.sha,region='eu',organizations=('pilot',),
+                            project_key='pilot',github_pilot=github_config,extensions=extensions,release_nonce=final['gateway']['releaseNonce'],
+                            publisher_profile=None,publisher_grant=None,machine_shell=None,owner_ready=lambda name:self.assertEqual(name,owner.owner),
+                            evidence_binding=rootpin(proof_root))
+                    self.assertIs(delivery.SuccessorSourceDelivery,writer)
                 self.assertEqual(sc.digest(result),core.authority.sha)
                 self.assertEqual(snapshot(core,lambda db:authority_witness(core,db)),witness)
                 return
