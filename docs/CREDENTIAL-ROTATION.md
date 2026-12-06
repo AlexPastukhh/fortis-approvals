@@ -5,7 +5,7 @@
 сохранён. Этот runbook создан до переключения и **owner-run credential rotation
 после него отдельно не подтверждён**. Перед исполнением проверить текущий
 controller, защищённые records, точные IDs/volumes/список планируемых restart
-(`FORTIS_CREDENTIAL_TARGET`) и отсутствие незавершённых ASK/effects. Не
+(`FORTIS_CREDENTIAL_TARGET`) и точный owner restart scope. Не
 перезапускать Legacy вручную и не считать прежнюю схему двух running runtime
 актуальной. [Текущее состояние](guides/FORTIS-APPROVALS-SECURE-DEVELOPMENT.md) ·
 [cutover evidence](../fortis_approvals/evidence/FORTIS-PRIMARY-CUTOVER-LIVE-20261107.md).
@@ -29,7 +29,11 @@ controller; provider README владеет upstream permissions, current state �
 ## GitHub / Sonar: одна команда
 
 Один раз получить принятый source в чистый Windows `fortis-approvals/main`
-обычным [Git/Windows workflow](https://github.com/AlexPastukhh/docke-windows-mirror/blob/main/docs/WORKFLOW.md).
+обычным [Git/Windows workflow](https://github.com/AlexPastukhh/docke-windows-mirror/blob/main/docs/WORKFLOW.md). Если
+неработающий credential делает штатный Mirror/native sync недоступным, владелец
+может отдельно разрешить собственный independently authenticated Windows
+fast-forward к точному принятому merge SHA. Это не расширяет machine grants и
+не разрешает альтернативный machine credential.
 Далее из `%USERPROFILE%\Repos\fortis-approvals` запустить нужную команду:
 
 ```powershell
@@ -59,17 +63,27 @@ records, проверяет его admission, остановленный Legacy 
 Неизвестный активный consumer или writer блокирует действие. Retained containers
 не запускаются и не удаляются; общий credential volume при этом получает новый токен.
 
-Перед stop новый токен проверяется фиксированным authentication GET внутри
-Gateway: GitHub `/user`, Sonar EU `/api/authentication/validate`. Затем обычный
-клиент проверяет операции после рестарта. Sonar этого legacy controller ограничен
-принятым EU profile; другая region требует отдельного согласованного пути.
+Ротация — recovery operation владельца; доступность старого Gateway/provider API,
+health, история approvals и состояние очереди не являются предпосылками.
+Допущенный текущий Primary может быть unhealthy или уже остановлен (для Sonar
+с работающим Legacy смешанное состояние consumers не поддерживается). Только для
+ротации используется exact Docker admission без live Registry peer; локальная
+защищённая запись активной maintenance-фазы остаётся обязательной границей.
+Другие release admission checks не изменяются.
 
-До stop и повторно после stop проверяется Core. Неистёкшие PENDING/APPROVED,
-DISPATCHED/UNCERTAIN и неизвестные состояния в затрагиваемых runtime блокируют
-ротацию. Сначала завершить/отклонить либо reconcile эти заявки штатным клиентом/
-Owner Portal; controller не переписывает approvals и не подтверждает их за владельца.
-Старые approvals в retained остановленных state не получают новых гарантий:
-их возврат требует отдельного review, не автоматического запуска после ротации.
+Controller останавливает только точные consumers (`docker stop --time 30`),
+повторно проверяет весь mount inventory, writers, точные ID/конфигурацию и
+`exited` каждого target до записи. Если остановка не доказана — STOP без замены.
+Владелец принимает прерывание текущих запросов при restart; внешние эффекты могут
+остаться неопределёнными. Controller не читает и не переписывает approvals,
+не повторяет операции и не выдаёт подтверждение их результатов. Никакой очистки
+истории или ручного закрытия ASK/инцидентов для ротации не требуется.
+
+Формат нового значения проверяется до записи. После замены и запуска того же
+Gateway выполняется фиксированный authentication GET: GitHub `/user`,
+Sonar EU `/api/authentication/validate`, затем штатный readback. До этого момента
+проверки нового токена нет; ошибочный токен может уже быть записан, старое
+значение не восстанавливается. Sonar ограничен принятым EU profile.
 
 Файл заменяется атомарно с проверкой прежнего поколения metadata, UID/GID 10001
 и mode 0600. Прежнее значение не читается и не копируется в backup. После запуска
@@ -83,7 +97,9 @@ Owner Portal; controller не переписывает approvals и не под�
 ## Ошибка и повтор
 
 Защищённый record хранится в `%LOCALAPPDATA%\Fortis\GatewayReleases\credential-<id>\record.json`.
-При ошибке controller запускает те же остановленные контейнеры обратно, но
+При ошибке controller восстанавливает ранее работающие контейнеры по exact ID,
+не требует health для повторной recovery попытки и не запускает изначально
+остановленный Primary до успешной замены. Controller
 **не возвращает старое значение токена**. Ошибка после попытки записи может означать,
 что значение уже заменено; PASS не выдаётся, старый token пока не отзывать.
 Проверить record/код ошибки и повторить ту же команду с корректным токеном.

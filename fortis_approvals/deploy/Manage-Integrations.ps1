@@ -8933,7 +8933,13 @@ function Assert-Registry288RecoveredProfileSelfTest {
 function Admit {
     param($C,$P,[switch]$AllowUnhealthy,[switch]$AllowPendingIngress,
           [string]$MountPreflightImageId='', [string]$VerifiedPromoteRescueImage='',
-          [switch]$RegistryReturnSource,[switch]$BootstrapRetained,[switch]$RetainedMaintenance)
+          [switch]$RegistryReturnSource,[switch]$BootstrapRetained,[switch]$RetainedMaintenance,
+          [switch]$CredentialRecovery)
+    if($CredentialRecovery -and ($Action -cne 'Credential' -or $Service -cnotin @('github','sonarcloud') -or
+       -not $Rotate -or -not $AllowUnhealthy -or $RegistryReturnSource -or $BootstrapRetained -or
+       $RetainedMaintenance -or $AllowPendingIngress -or $MountPreflightImageId -or $VerifiedPromoteRescueImage)){
+        throw 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    }
     # Staged/legacy DTOs intentionally omit restartPolicy. Only the exact
     # promoted-primary value satisfies the retained-role policy requirement.
     $PrimaryRestart=if($P -is [Collections.IDictionary]){
@@ -9056,6 +9062,19 @@ function Admit {
         $Pinned=Read-MachinePowerShellDigest $P
         $Observed=Image-MachinePowerShell-Preflight -ImageId $MountImage
         if($Observed -cne $Pinned){throw 'RELEASE_MACHINE_POWERSHELL_CONTENT_CHANGED'}
+    }
+    if($CredentialRecovery){
+        # Credential recovery retains the exact container/image/config/mount
+        # admission above. No live peer or service health is required. A
+        # locally committed non-NORMAL maintenance handover is NOT recoverable
+        # through this route: the existing owner controller owns that effect.
+        if($Delivery -and (Test-SuccessorLatestDelivery $Delivery)){
+            $Publication=Read-SuccessorRuntimePublication $P
+            if($Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL'){
+                throw 'CREDENTIAL_MAINTENANCE_ACTIVE'
+            }
+        }
+        return
     }
     if($RegistryProtected.readerVolume -and -not $RegistryReturnSource){
         # At each existing source/candidate/rollback admission boundary,
