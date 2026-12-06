@@ -78,6 +78,32 @@ class CredentialTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'CREDENTIAL_UNEXPECTED_TOKEN_'):
                     HELPER.plan(value)
 
+    def test_inventory_preserves_unrelated_containers_and_retained_token_aliases(self):
+        for state in ('running', 'exited', 'created'):
+            with self.subTest(state=state):
+                value=self.fixture()
+                value['containers'].append({'Id':'unrelated','State':{'Status':state},
+                    'Mounts':[{'Type':'bind','Source':'/srv/proxy','Destination':'/proxy','RW':True}]})
+                self.assertEqual([x['role'] for x in HELPER.plan(value)['targets']],['review'])
+        for suffix in ('parent','root','subpath','name'):
+            for state,rw in (('running',False),('exited',True),('created',True),('exited',False)):
+                with self.subTest(suffix=suffix,state=state,rw=rw):
+                    value=self.fixture()
+                    root='/var/lib/docker/volumes/'+value['tokenVolume']+'/_data'
+                    source={'parent':'/var/lib/docker/volumes','root':root,
+                            'subpath':root+'/token','name':'/other'}[suffix]
+                    mount={'Type':'bind','Source':source,'Destination':'/alias','RW':rw}
+                    if suffix=='name':mount['Name']=value['tokenVolume']
+                    value['containers'].append({'Id':'other','State':{'Status':state},'Mounts':[mount]})
+                    if rw:
+                        with self.assertRaisesRegex(RuntimeError,'CREDENTIAL_UNEXPECTED_TOKEN_WRITER'):
+                            HELPER.plan(value)
+                    elif state=='running':
+                        with self.assertRaisesRegex(RuntimeError,'CREDENTIAL_UNEXPECTED_TOKEN_CONSUMER'):
+                            HELPER.plan(value)
+                    else:
+                        self.assertEqual([x['role'] for x in HELPER.plan(value)['targets']],['review'])
+
     def test_wrong_volume_mount_readonly_state_missing_target_or_paused_denied(self):
         for variant in ('volume','mount','state','missing','paused'):
             with self.subTest(variant=variant):
