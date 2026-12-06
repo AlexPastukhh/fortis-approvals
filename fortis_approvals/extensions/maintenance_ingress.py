@@ -26,17 +26,28 @@ class RouteAdmission:
 
 class _ReservedBody:
     """Release reservation even if the server closes before first iteration."""
-    def __init__(self,response,reservation):
+    def __init__(self,response,reservation,after_success=None):
         self.response,self.reservation=response,reservation
         self.iterator=iter(response)
         self.closed=False
+        self.after_success=after_success
 
     def __iter__(self):
         return self
 
     def __next__(self):
+        if self.closed:
+            raise StopIteration
         try:
             return next(self.iterator)
+        except StopIteration:
+            # Release the real reservation first. A failed close, iterator
+            # error or early server close must not trigger the handoff.
+            callback=self.after_success
+            self.close()
+            if callback is not None:
+                callback()
+            raise
         except BaseException:
             self.close()
             raise
@@ -44,6 +55,7 @@ class _ReservedBody:
     def close(self):
         if not self.closed:
             self.closed=True
+            self.after_success=None
             try:
                 close=getattr(self.response,'close',None)
                 if callable(close):
@@ -53,10 +65,12 @@ class _ReservedBody:
 
 
 class MaintenanceIngress:
-    def __init__(self, delegate, gate, *, classify):
-        if type(gate) is not MaintenanceGate or not callable(classify):
+    def __init__(self, delegate, gate, *, classify, after_response=None):
+        if (type(gate) is not MaintenanceGate or not callable(classify)
+                or (after_response is not None and not callable(after_response))):
             raise Denied('MAINTENANCE_COMPOSITION_INVALID')
         self.delegate,self.gate,self.classify=delegate,gate,classify
+        self.after_response=after_response
 
     def __call__(self, env, start):
         try:
@@ -74,14 +88,19 @@ class MaintenanceIngress:
             code=str(exc)
             if code not in ('RELEASE_MAINTENANCE','MAINTENANCE_STATE_UNKNOWN'):
                 code='MAINTENANCE_STATE_UNKNOWN'
-            return RepoIngress._reply(start,403,{'error':code})
+            # The reserve failed before the delegate was invoked. This
+            # evidence is about THIS HTTP attempt only, never prior UUIDs.
+            def denied_start(status,headers,*args):
+                return start(status,headers+[('X-Fortis-Admission','MAINTENANCE_PRE_DELEGATE')],*args)
+            return RepoIngress._reply(denied_start,403,{'error':code})
         try:
             response=self.delegate(env,start)
         except BaseException:
             reservation.__exit__(None,None,None)
             raise
         try:
-            return _ReservedBody(response,reservation)
+            callback=self.after_response(env) if self.after_response is not None else None
+            return _ReservedBody(response,reservation,callback)
         except BaseException:
             reservation.__exit__(None,None,None)
             raise

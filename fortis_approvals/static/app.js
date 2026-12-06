@@ -231,7 +231,9 @@ function show(row){
  else if(row.state==='APPROVED')detailFeedback(
   'Решение принято, выполнение ещё не подтверждено.');
  else if(row.state==='PENDING'){
-  if(row.approvalAllowed===false)detailFeedback('Подтверждение недоступно; можно только отклонить.',true);
+  if(row.request.service==='release-check-authorization')detailFeedback(
+   'Техническое разрешение CHECK подтверждается только в исходной карточке выпуска.',true);
+  else if(row.approvalAllowed===false)detailFeedback('Подтверждение недоступно; можно только отклонить.',true);
   else if(row.requiresStrongProof)detailFeedback('Для подтверждения потребуется ключ безопасности.');
  }
  else if(row.state==='CLOSED_UNCONFIRMED')detailFeedback(
@@ -255,9 +257,192 @@ function show(row){
  if(row.result){const p=document.createElement('pre');p.textContent=
   'Результат: '+JSON.stringify(row.result,null,2);area.append(p);}
  if(row.failure)area.append(line('Причина остановки',row.failure));
+ if(row.request.service==='release'&&row.request.operation==='merge_and_register'&&row.state==='EXECUTED'){
+  if(row.request.params?.classification==='no-deployment'){
+   area.append(line('Релиз','Зарегистрирован без развёртывания. Windows CHECK не требуется.'));
+  }else if(row.request.target==='fortis-approvals'&&row.request.params?.repository==='AlexPastukhh/fortis-approvals'){
+   ordinaryCheckCard(area,row);
+  }
+ }
+}
+function ordinaryCheckCard(area,row){
+ const prefix='/v1/owner/release-handoff',releaseId=row.requestId;
+ const panel=document.createElement('section'),title=document.createElement('h3');
+ title.textContent='Ordinary CHECK';panel.append(title);
+ const detail=document.createElement('p');detail.setAttribute('role','status');
+ const refreshButton=document.createElement('button');refreshButton.type='button';refreshButton.textContent='Проверить готовность и исходную попытку';
+ const checkButton=document.createElement('button');checkButton.type='button';checkButton.textContent='Подтвердить CHECK';checkButton.disabled=true;
+ const recoverButton=document.createElement('button');recoverButton.type='button';
+ recoverButton.textContent='Уточнить исходное задание без повторного запуска';recoverButton.disabled=true;
+ panel.append(detail,refreshButton,checkButton,recoverButton);area.append(panel);
+ let revision=0,job=null,recovery=null,busy=false,uncertain=false,phase=null,heldContinuation=null;
+ const current=n=>selected===row&&panel.isConnected&&n===revision;
+ function offerPhase(ready){
+    if(ready.phaseApproval&&ready.phaseApproval.state!=='AUTHORIZED'){
+     const decision=ready.phaseApproval;phase=decision.nextPhase;
+     detail.textContent+=' · Отдельное условное решение '+phase+' только после '+decision.condition?.predecessor+' · Attempt '+decision.condition?.attemptId;
+     checkButton.textContent='Разрешить '+phase+' при выполнении условий';
+     checkButton.disabled=busy||!['REQUIRED','PENDING'].includes(decision.state)||!['Apply','Backup','Promote'].includes(phase);
+    }
+ }
+ async function read(){
+  const n=++revision;checkButton.disabled=true;checkButton.textContent='Подтвердить CHECK';recoverButton.disabled=true;job=null;recovery=null;phase=null;heldContinuation=null;
+  try{
+   const saved=await api(prefix+'/by-release/'+releaseId);
+   if(!current(n))return;
+   if(saved.state!=='NOT_FOUND'&&saved.state!=='HELD'){
+    detail.textContent=saved.state+' · '+(saved.controllerOutcome?.state||saved.stopReason||'')+
+      (saved.controllerOutcome?.attemptId?' · '+saved.controllerOutcome.attemptId:'');
+    if(saved.state==='DISPATCHED'&&saved.controllerOutcome?.state==='BEGIN_RECEIPTS_VERIFIED'){
+     detail.textContent+=' · Продолжить только исходную попытку штатным recovery.';
+    }else if(['UNKNOWN','DISPATCHED','RECOVERY_REQUIRED','CLAIMED'].includes(saved.state)){
+     detail.textContent+=' · Не запускать повторно; требуется защищённый readback.';
+     if(saved.actionId)detail.textContent+=' · Action '+saved.actionId;
+     if(['UNKNOWN','DISPATCHED','RECOVERY_REQUIRED'].includes(saved.state)&&saved.actionId&&saved.approvalId){
+      recovery={releaseId,actionId:saved.actionId,approvalId:saved.approvalId};
+      recoverButton.disabled=busy;
+      if(saved.recoveryRequested)detail.textContent+=' · Уточнение запрошено; при необходимости повторить только readback.';
+     }
+    }else if(saved.state==='RELEASED'&&saved.actionId&&saved.approvalId){
+     // The durable RELEASED receipt is independent of the readiness probe.
+     // A normal occupied host or a failed second read is not a new outcome.
+     let ready;
+     try{ready=await api(prefix+'/readiness/'+releaseId);}
+     catch(e){
+      if(current(n))detail.textContent+=' · Дополнительный readback недоступен: '+e.message+' · Обновить исходный статус; не повторять CHECK.';
+      return;
+     }
+     if(!current(n))return;
+     if(ready.state==='STOP'&&ready.reason==='RELEASE_ACTION_WAIT'){
+      detail.textContent+=' · WAIT: исходное действие ожидает штатного выполнения; обновить статус.';
+     }else if(ready.state==='STOP'&&['REGISTRY_CHECKPOINT_CHANGED','RELEASE_CHECK_HISTORY_CHANGED','RELEASE_PHASE_APPROVAL_EXPIRED'].includes(ready.reason)){
+      detail.textContent+=' · '+ready.reason+' · Только уточнение исходного действия; не повторять CHECK.';
+      recovery={releaseId,actionId:saved.actionId,approvalId:saved.approvalId};recoverButton.disabled=busy;
+     }else{
+      detail.textContent+=' · '+(ready.reason||ready.state)+' · Исходное действие сохраняется; обновить статус, не повторять CHECK.';
+     }
+    }else if(saved.state==='CHECK_SEALED'){
+     const delivery=saved.deliveryOutcome;
+     if(delivery?.phase==='NORMAL'&&delivery.completionDigest){
+      detail.textContent='NORMAL · Исходная доставка и Registry receipts подтверждены.';
+     }else if(delivery?.phase==='RETURNED_RECOVERY_HOLD'){
+      detail.textContent='RETURNED · Исходный runtime восстановлен; RECOVERY_HOLD сохранён. Не Installed, требуется разрешение удержаний.';
+     }else if(delivery?.unused){
+      detail.textContent+=' · '+delivery.unused+' — исходный допуск эффекта не использован; можно продолжить исходную попытку.';
+     }else if(delivery?.declined){
+      detail.textContent+=' · '+delivery.declined+' — отказ владельца до эффекта подтверждён; продолжение только исходной попытки.';
+     }else if(delivery?.pending){
+      detail.textContent+=' · '+delivery.phase+' · '+delivery.pending+' — ожидание решения или исходного readback; не повторять эффект.';
+      const recoveryReason={
+       WAIT_HOST_BUSY:'WAIT: исходный процесс ещё удерживает исключение; обновить статус после его освобождения.',
+       ORIGINAL_READBACK_REQUIRED:'STOP: исходный исход неизвестен; требуется защищённый readback.',
+       PREDECESSOR_READBACK_REQUIRED:'WAIT: требуется свежая сверка исходного predecessor.',
+       ORIGINAL_RECOVERY_RECORD_UNCONFIRMED:'STOP: исходная recovery-запись не подтверждена; отсутствие записи не разрешает повтор.',
+       ORIGINAL_RECOVERY_AVAILABLE:'Исходная recovery-запись подтверждена; допустим только штатный recovery при отдельном действующем допуске.'
+      }[saved.deliveryRecovery];
+      if(recoveryReason)detail.textContent+=' · '+recoveryReason+' · Action '+saved.actionId;
+     }else if(delivery){
+      detail.textContent+=' · '+delivery.phase+' · продолжение исходной попытки требует решения владельца.';
+     }else{
+      detail.textContent+=' · CHECK завершён; продолжить исходную попытку, не создавать новую.';
+     }
+    }else if(saved.state==='STOP_BEFORE_EFFECT'){
+     detail.textContent+=' · Исходное задание завершено без begin; новый допустимый шаг требует отдельного точного допуска.';
+     if(['WORKER_INTERRUPTED_BEFORE_LAUNCH','APPROVAL_EXPIRED_UNUSED','ADMISSION_DENIED','PINS_OR_ADMISSION_CHANGED'].includes(saved.stopReason)){
+      detail.textContent+=' · До нового ASK необходимо защищённое подтверждение отсутствия begin.';
+      recovery={releaseId,actionId:saved.actionId,approvalId:saved.approvalId};
+      recoverButton.disabled=busy;
+     }else if(saved.stopReason==='PROTECTED_UNUSED'){
+      const ready=await api(prefix+'/readiness/'+releaseId);
+      if(!current(n))return;
+      if(ready.state==='READY_FOR_CHECK'&&ready.job?.releaseId===releaseId&&ready.job.actionId!==saved.actionId){
+       job=ready.job;checkButton.textContent='Подтвердить новое задание CHECK';checkButton.disabled=busy;offerPhase(ready);
+      }else detail.textContent+=' · Требуется свежий кандидат по сохранённому доказательству.';
+     }
+    }
+    return;
+   }
+   if(saved.state==='NOT_FOUND'&&uncertain){
+    detail.textContent='UNKNOWN · отсутствие квитанции не доказывает отсутствие эффекта.';return;
+   }
+   const ready=await api(prefix+'/readiness/'+releaseId);
+   if(!current(n))return;
+   detail.textContent=ready.state+(ready.reason?' · '+ready.reason:'');
+   if(ready.reason==='CHECK_MATERIAL_NOT_PRODUCED')detail.textContent+=' · Нет подтверждённого материала. Исходная подготовка может быть восстановлена при текущем допуске владельца; новый выпуск ожидает штатной подготовки при действующих отдельных разрешениях. Не собирать материал вручную и не повторять неизвестный эффект.';
+   const preparationReason={
+    PREPARATION_WAIT_HOST_BUSY:'WAIT: конфликтующее исключение занято; штатное продолжение после освобождения.',
+    PREPARATION_WAIT_MAINTENANCE:'WAIT: требуется подтверждённый NORMAL.',
+    PREPARATION_WAIT_SHELL:'STOP: не подтверждено прекращение конфликтующего PowerShell.',
+    PREPARATION_WAIT_RELEASE:'WAIT: завершить исходный выпуск; не создавать другой.',
+    PREPARATION_ORIGINAL_READBACK_REQUIRED:'STOP: уточнить только исходную подготовку; не создавать новую. Исключительное восстановление выбирает сохранённую подготовку.',
+    PREPARATION_PUBLICATION_READBACK_REQUIRED:'STOP: сверить исходную публикацию материала.',
+    PREPARATION_STATUS_UNKNOWN:'STOP: статус исходной подготовки недоступен.',
+    PREPARATION_SUPERSEDED:'Исходный ресурсный префикс закрыт; подготовка актуального Desired отдельная.',
+    RELEASE_CHECK_HISTORY_CHANGED:'STOP: изменился точный witness исходной подготовки. Нужна сверка исходного действия; не повторять ASK.',
+    RELEASE_PHASE_APPROVAL_EXPIRED:'STOP: условное решение истекло. Не продлевать TTL и не повторять исходное действие.',
+    RELEASE_PHASE_APPROVAL_UNAVAILABLE:'STOP: условное разрешение недоступно. Нужна сверка полномочий и исходного действия.'
+   }[ready.reason];
+   if(ready.sourceWait){
+    const w=ready.sourceWait;
+    detail.textContent+=' · WAIT: Windows source '+w.condition+' · требуется '+w.requiredSha+
+      ' · наблюдалось '+(w.observedSha??'UNKNOWN')+
+      ' · Штатный Mirror Windows: Preview для требуемого main, явное подтверждение владельца и исходный Pull / проверка результата. UNKNOWN не повторять. При dirty/origin/drift сначала устраните причину. Fortis автоматически перепроверит clean main, origin и точный SHA исходного выпуска.';
+   }
+   if(ready.shellConflict){
+    const c=ready.shellConflict;
+    detail.textContent+=' · STOP: '+c.reason+(c.requestId?' · Shell '+c.requestId:'')+
+      (c.active?.length?' · PID '+c.active.map(p=>p.pid).join(', '):'')+
+      ' · Сверить исходную квитанцию и прекращение конфликтующего эффекта.';
+   }
+   if(preparationReason)detail.textContent+=' · '+preparationReason+' · Release '+releaseId;
+   if(ready.state==='READY_FOR_PREPARE')detail.textContent+=' · Ожидается отдельная разрешённая штатная подготовка.';
+   if(saved.state==='HELD'&&ready.state==='STOP'&&saved.actionId&&saved.approvalId){
+    recovery={releaseId,actionId:saved.actionId,approvalId:saved.approvalId};recoverButton.disabled=busy;
+    detail.textContent+=' · Только защищённое уточнение исходного HELD, без нового ASK.';
+   }
+   if(ready.state==='READY_FOR_CHECK'&&ready.job?.releaseId===releaseId&&
+      (saved.state==='NOT_FOUND'||saved.actionId===ready.job.actionId)){
+    job=ready.job;checkButton.disabled=busy;
+    offerPhase(ready);
+    if(saved.state==='HELD'){
+     if(!phase&&ready.heldContinuation?.approvalId===saved.approvalId&&saved.approvalId){
+      heldContinuation=saved.approvalId;
+      checkButton.textContent='Продолжить ранее одобренный CHECK';
+      detail.textContent+=' · Исходное решение ещё действительно; продолжение только по вашему действию.';
+     }else detail.textContent+=' · Исходное задание HELD; требуется проверка действительности решения.';
+    }
+   }
+  }catch(e){if(current(n))detail.textContent='Статус недоступен / UNKNOWN: '+e.message;}
+ }
+ refreshButton.onclick=action(async()=>{if(!busy)await read();});
+ recoverButton.onclick=action(async()=>{
+  if(busy||!recovery)return;
+  const n=++revision,exact=recovery;busy=true;checkButton.disabled=true;recoverButton.disabled=true;refreshButton.disabled=true;
+  try{await api(prefix+'/recover',exact,true);}
+  catch(e){if(current(n))detail.textContent='Уточнение не подтверждено: '+e.message;}
+  finally{busy=false;refreshButton.disabled=false;if(current(n))await read();}
+ });
+ checkButton.onclick=action(async()=>{
+  if(busy||!job)return;
+  const n=++revision,exact=job,decisionPhase=phase,held=heldContinuation;busy=true;checkButton.disabled=true;refreshButton.disabled=true;
+  const decision=decisionPhase?{phase:decisionPhase}:{};
+  try{
+   if(held){await api(prefix+'/continue',{job:exact,approvalId:held},true);return;}
+   const begin=await api(prefix+'/begin',{job:exact,...decision},true);
+   if(!current(n))return;
+   const response=await ceremony(begin);
+   if(!current(n))return;
+   if(!decisionPhase)uncertain=true;
+   await api(prefix+'/finish',{job:exact,...decision,approvalId:begin.approvalId,
+       fingerprint:begin.fingerprint,ceremonyId:begin.ceremonyId,response},true);
+  }catch(e){if(current(n))detail.textContent='Ответ не подтверждён: '+e.message;}
+  finally{busy=false;refreshButton.disabled=false;if(current(n))await read();}
+ });
 }
 function decisionMessage(result){
  const id=result.requestId;
+ if(result.state==='EXECUTED'&&result.request?.service==='release-check-authorization')
+  return 'Условное разрешение '+(result.request.params?.condition?.phase||'CHECK')+' записано. Это не результат контроллера.';
  if(result.state==='EXECUTED')return 'Заявка '+id+': выполнение подтверждено.';
  if(result.state==='REJECTED')return 'Заявка '+id+': отклонена. Действие не отправлялось.';
  if(result.state==='UNCERTAIN')return 'Заявка '+id+': результат неизвестен. Не повторяйте действие.';
@@ -1236,7 +1421,7 @@ function resetSemanticRegistry(){
  semanticEpoch++;semanticHistoryEpoch++;semanticPlanVisible=false;semanticCaps=null;semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPendingReads.clear();semanticCatalog=null;semanticPagePin=null;semanticListed=false;closeSemanticDraft();semanticSummary();
  $('semantic-registry-tab').hidden=true;$('semantic-registry-rows').replaceChildren();
  $('semantic-registry-result').textContent='';$('semantic-report-form').hidden=true;
- $('semantic-discovery-status').replaceChildren();$('semantic-discovery-status').hidden=true;
+ resetDiscoveryPresentation();
  semanticControls();
 }
 function semanticControls(){
@@ -1258,22 +1443,35 @@ function semanticControls(){
 function semanticRequest(operation,params,service='registry'){
  return {requestId:crypto.randomUUID(),service,operation,target:semanticCaps.target,params,reason:'Owner Portal'};
 }
+function resetDiscoveryPresentation(){
+ $('semantic-discovery-status').replaceChildren();$('semantic-discovery-count').textContent='';
+ $('semantic-discovery-panel').hidden=true;
+ $('semantic-discovery-error').textContent='';$('semantic-discovery-error').hidden=true;
+}
+function discoveryPresentationError(message){
+ resetDiscoveryPresentation();
+ const error=$('semantic-discovery-error');error.textContent=message;error.hidden=false;
+}
 function showDiscoveryStatus(rows,repository){
- const box=$('semantic-discovery-status');box.replaceChildren();box.hidden=true;
- if(!Array.isArray(rows)||!/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(repository))return;
+ resetDiscoveryPresentation();
+ const box=$('semantic-discovery-status');
+ if(!Array.isArray(rows)||!/^[-A-Za-z0-9_.]+\/[-A-Za-z0-9_.]+$/.test(repository)){
+  discoveryPresentationError('Обнаружение PR · UNKNOWN');return;
+ }
  const labels={CI_NOT_READY:'CI не подтверждён',DRAFT:'Черновик',BASE_NOT_MAIN:'Целевая ветка не main',
   BASE_CHANGED:'Изменён base',DIFF_UNVERIFIED:'Diff не подтверждён',IMPACT_INVALID:'Release Impact не подтверждён',
   DEPENDENCY_UNVERIFIED:'Зависимости не подтверждены',REVIEW_CHANGED:'Данные изменились после проверки',
   PROPOSAL_UNAVAILABLE:'Создание заявки недоступно',
   EXTERNAL_MERGE:'Слито в GitHub. Запись в Registry требует отдельной проверки'};
  for(const row of rows){
-  if(row.state!=='BLOCKED'||!Number.isInteger(row.number)||row.number<1||row.number>1000000)continue;
+  if(!row||row.state!=='BLOCKED'||!Number.isInteger(row.number)||row.number<1||row.number>1000000)continue;
   const line=document.createElement('p'),link=document.createElement('a');
   link.href='https://github.com/'+repository+'/pull/'+row.number;link.target='_blank';link.rel='noopener noreferrer';
   link.textContent='PR #'+row.number;line.append(link,document.createTextNode(' — '+(labels[row.reason]??'Предложение заблокировано')));
   box.append(line);
  }
- box.hidden=!box.childElementCount;
+ $('semantic-discovery-count').textContent=box.childElementCount?' · '+box.childElementCount:'';
+ $('semantic-discovery-panel').hidden=!box.childElementCount;
 }
 function semanticUnavailable(message){
  resetSemanticRegistry();$('semantic-registry-tab').hidden=false;
@@ -1290,14 +1488,14 @@ async function loadSemanticRegistry(){
   semanticCaps=caps;$('semantic-registry-tab').hidden=false;
   if(!semanticListed)$('semantic-registry-status').textContent='Данные не загружены.';semanticControls();
   if(caps.discoveryConfigured){
-   $('semantic-discovery-status').replaceChildren();$('semantic-discovery-status').hidden=true;
+   resetDiscoveryPresentation();
    try{const rows=await api(semanticPrefix+'/discover',{},true);
     if(csrf!==session||epoch!==semanticEpoch)return;
     showDiscoveryStatus(rows,caps.repository);await refresh();}
    catch(err){if(csrf===session&&epoch===semanticEpoch){
-    const box=$('semantic-discovery-status');box.textContent='Обнаружение PR недоступно: '+err.message;box.hidden=false;
+    discoveryPresentationError('Обнаружение PR недоступно: '+err.message);
    }}
-  }
+  }else resetDiscoveryPresentation();
  }catch(err){if(csrf===session&&epoch===semanticEpoch)semanticUnavailable(
   err.httpStatus===403&&err.message==='POLICY_DENIED'?'Registry · DENY (POLICY_DENIED)':'Registry недоступен · UNKNOWN');}
 }

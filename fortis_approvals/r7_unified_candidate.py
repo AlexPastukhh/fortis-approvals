@@ -78,12 +78,15 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
                               machine_shell=None, local_deny_source_opt_in=None,
                               unified_policy_source_opt_in=None,
                               registry_candidate_reader=None,
-                              reviewed_registry_successor=None):
+                              reviewed_registry_successor=None, release_handoff=None):
     """Return (core, owner, portal, ingress), no listeners or token provisioning.
 
     Restricted machine actor is authorized for four READ + one ASK proposal;
     the same actor NEVER receives owner decisions, raw service token or POST.
     """
+    if release_handoff is not None:
+        from .extensions.owner_release_handoff import require_release_handoff_startup
+        require_release_handoff_startup(release_handoff,reviewed=reviewed_registry_successor is not None)
     if (reviewed_registry_successor is None and
             getattr(registry_candidate_reader,'_semantic_transport',None) is not None):
         raise Denied('R7_REGISTRY_SUCCESSOR_REVIEWED_BINDING_REQUIRED')
@@ -362,7 +365,8 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
                 core=core,portal=portal,ingress=ingress,machine_base=machine_base,
                 native=native,reader=registry_candidate_reader,incumbent_choices=choices,
                 incumbent_scope=scope_binding,opt_in=unified_policy_source_opt_in,
-                registry_predecessor=predecessor,release_active=release_active)
+                registry_predecessor=predecessor,release_active=release_active,
+                release_handoff=release_handoff)
             return core,owner,portal,ingress
         core.install_policy_authority(
             choices, scope_binding=scope_binding,

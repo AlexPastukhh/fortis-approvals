@@ -3,6 +3,7 @@
 Pins and evidence must come from the independently protected controller;
 this module validates structure, identity and transitions, not provenance.
 """
+import re
 from . import semantic_contract as sc
 
 PHASES = ('NORMAL','DRAINING','FROZEN_BEFORE_CHECK','CHECK_SEALED',
@@ -65,6 +66,21 @@ def paired_begin(value, repository):
     for k in ('controllerReceiptDigest','compatibilityReadbackDigest'):sc.hex_id(value[k],64)
     sc.need(value['controllerReceiptDigest']!=value['compatibilityReadbackDigest'])
     return sc.loads_strict(sc.canonical(value))
+
+
+def paired_begin_requests(value, repository, *, actor):
+    """Canonical requests whose digests identify the two original receipts.
+
+    Shared by Registry writer and exact recovery verifier; not a write or an
+    authority grant. The caller still validates actor/host admission.
+    """
+    pair=paired_begin(value,repository)
+    return [{'operationId':paired_operation_id(pair['attemptId'],role),
+             'kind':'PROTECTED_PAIRED_BEGIN','actor':actor,
+             'assertionSource':'PROTECTED_CONTROLLER','parentRequestId':None,
+             'profileDigest':pair['checkpoint']['profileDigest'],
+             'params':pair['items'][role],'pair':pair}
+            for role in ('registry','gateway')]
 
 
 def validate_record(value):
@@ -145,6 +161,30 @@ def latest_projection(record, *, committed, registry_digest):
             'instanceId':rec['registryInstanceId'],'scopeDigest':rec['scopeDigest'],
             'sequence':rec['sequence'],'generation':rec['generation'],
             'phase':rec['phase'],'interlockDigest':sc.digest(rec),'registryDigest':registry_digest}
+
+
+def context_fence_projection(record, fence):
+    """Durable pre-context exclusion, not a maintenance phase or begin intent.
+
+    Reuse the independent latest-pin record. Older readers reject Pending;
+    only explicit passive readers may inspect this exact NORMAL fence.
+    """
+    rec=validate_record(record)
+    sc.need(rec['phase']=='NORMAL','MAINTENANCE_CONTEXT_FENCE_PHASE')
+    sc.fields(fence,('schemaVersion','releaseId','actionId','approvalId','jobDigest',
+                    'admissionDigest','decisionDigest','owner','actor','intentDigest',
+                    'pairDigest','contextDigest','issuedAt','expiresAt'))
+    sc.need(type(fence['schemaVersion']) is int and fence['schemaVersion'] in (1,2)
+            and type(fence['issuedAt']) is int and type(fence['expiresAt']) is int
+            and 0<fence['expiresAt']-fence['issuedAt']<=(300 if fence['schemaVersion']==2 else 60)
+            and type(fence['owner']) is str and 0<len(fence['owner'])<=128,
+            'MAINTENANCE_CONTEXT_FENCE_INVALID')
+    sc.name(fence['actor'])
+    for k in ('releaseId','actionId','approvalId'):sc.uuid_id(fence[k])
+    for k in ('jobDigest','admissionDigest','decisionDigest','intentDigest',
+              'pairDigest','contextDigest'):sc.hex_id(fence[k],64)
+    return {**latest_projection(rec,committed=False,registry_digest=None),
+            'contextFence':sc.loads_strict(sc.canonical(fence))}
 
 
 def bind_latest_projection(value, record):
@@ -361,10 +401,14 @@ def ordinary_pair_intent(value):
     Only the protected owner mount may supply this intent to the live writer.
     """
     sc.fields(value,('schemaVersion','normal','authorization','compatibility'))
-    sc.need(type(value['schemaVersion']) is int and value['schemaVersion']==1)
+    sc.need(type(value['schemaVersion']) is int and value['schemaVersion'] in (1,2))
     normal=validate_record(value['normal']);auth=value['authorization'];checked=value['compatibility']
     sc.fields(auth,('attemptId','sourceRecordDigest','targetGeneration','targetNonce',
-                    'recordedAt','normalDigest','compatibilityDigest'))
+                    'recordedAt','normalDigest','compatibilityDigest')+
+              (('historyPrefix',) if value['schemaVersion']==2 else ()))
+    if value['schemaVersion']==2:
+        prefix=auth['historyPrefix'];sc.fields(prefix,('requestRowid','eventSeq'))
+        for pin in prefix.values():sc.revision(pin)
     sc.uuid_id(auth['attemptId']);sc.uuid_id(auth['targetNonce']);sc.revision(auth['recordedAt'])
     for k in ('sourceRecordDigest','targetGeneration','normalDigest','compatibilityDigest'):
         sc.hex_id(auth[k],64)
@@ -413,17 +457,105 @@ def ordinary_pair_intent(value):
         r['items']['gateway']['subject']['repository'])
 
 
+def ordinary_effect_window(intent, authorization=None):
+    """Stable material identity and separate bounded CHECK effect permit.
+
+    The transport proof is historical once RELEASED is durable. The owning
+    Executor signs one effect permit for its exact DISPATCHED mapping;
+    the live authority peer independently checks both MACs, the current
+    decision and policy at every owning effect. Recovery never issues GO.
+    """
+    ordinary_pair_intent(intent)
+    created=intent['authorization']['recordedAt']
+    if intent['schemaVersion']==1:return created,created+301
+    sc.need(authorization is not None,'MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+    sc.fields(authorization,('job','manifest','owner','actor','approvalId','admissionDigest','decisionDigest','handoffProof')+
+              (('effectProof',) if 'effectProof' in authorization else ()))
+    resolve_launch_context(authorization['job'],authorization['manifest'],intent)
+    def checked(proof,stages,limit):
+        sc.fields(proof,('claims','mac'));claims=proof['claims']
+        sc.fields(claims,('schemaVersion','audience','stage','jobDigest','owner','actor','approvalId',
+                         'admissionDigest','decisionDigest','issuedAt','expiresAt'))
+        sc.hex_id(proof['mac'],64)
+        sc.need(type(claims['schemaVersion']) is int and claims['schemaVersion']==1
+                and claims['audience']=='fortis-windows-release:handoff:v1'
+                and claims['stage'] in stages and claims['jobDigest']==sc.digest(authorization['job'])
+                and all(claims[k]==authorization[k] for k in ('owner','actor','approvalId','admissionDigest','decisionDigest'))
+                and type(claims['issuedAt']) is int and type(claims['expiresAt']) is int
+                and created<=claims['issuedAt']<claims['expiresAt']
+                and claims['expiresAt']-claims['issuedAt']<=limit,'MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+        return claims
+    claims=checked(authorization['handoffProof'],('accept','recover'),60)
+    effect=authorization.get('effectProof')
+    if effect is None:
+        sc.need(claims['stage']=='recover','MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+        return None
+    permit=checked(effect,('effect',),300)
+    sc.need(permit['issuedAt']>=claims['issuedAt'] if claims['stage']=='accept' else permit['issuedAt']<=claims['issuedAt'],
+            'MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+    return permit['issuedAt'],permit['expiresAt']
+
+
+def ordinary_begin_recorded_at(intent, authorization=None):
+    window=ordinary_effect_window(intent,authorization)
+    sc.need(window is not None and (intent['schemaVersion']==1 or
+            authorization['handoffProof']['claims']['stage']=='accept'),'MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+    return window[0]
+
+
 def controller_begin_projection(value):
     """Fixed owner anchor: revocation forbids new effects, never readback."""
-    sc.fields(value,('intent','revoked'))
+    sc.fields(value,('intent','revoked')+(('checkAuthorization',) if 'checkAuthorization' in value else ()))
     sc.need(type(value['revoked']) is bool,'MAINTENANCE_CONTROLLER_BEGIN_CHANGED')
     ordinary_pair_intent(value['intent'])
+    if 'checkAuthorization' in value:
+        auth=value['checkAuthorization']
+        sc.fields(auth,('job','manifest','owner','actor','approvalId','admissionDigest','decisionDigest','handoffProof')+
+                  (('effectProof',) if 'effectProof' in auth else ()))
+        resolve_launch_context(auth['job'],auth['manifest'],value['intent'])
+    if value['intent']['schemaVersion']==2:
+        window=ordinary_effect_window(value['intent'],value.get('checkAuthorization'))
+        sc.need(value['revoked'] or (window is not None and value['checkAuthorization']['handoffProof']['claims']['stage']=='accept'),
+                'MAINTENANCE_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
     return value
 
 
-def begin_replacement(previous,absence,next_intent):
+def protected_unused_absence(absence,intent):
+    # Only callers with owning journal replay or authenticated terminal
+    # ledger proof may use this shape. It does not authenticate absence.
+    pair=ordinary_pair_intent(intent);old=pair['checkpoint']
+    sc.fields(absence,('result','intentDigest','exactPredecessor','receipts','checkpoint',
+                      'holdSnapshot','revoked','expired'))
+    cp=absence['checkpoint'];sc.fields(cp,old)
+    sc.revision(cp['sourceRevision']);sc.revision(cp['snapshotRevision'])
+    sc.hex_id(cp['sourceCursor'],40);sc.hex_id(cp['eventDigest'],64)
+    holds=hold_snapshot(absence['holdSnapshot']);original=intent['compatibility']['registry']['holdSnapshot']
+    sc.need(absence['result']=='PROTECTED_PAIR_BEGIN_NOT_APPLIED'
+            and absence['intentDigest']==sc.digest(intent)
+            and absence['revoked'] is True and absence['expired'] is True
+            and absence['receipts'] is None and type(absence['exactPredecessor']) is bool
+            and cp['profileDigest']==old['profileDigest']
+            and holds['instanceId']==original['instanceId'] and holds['scopeDigest']==original['scopeDigest']
+            and holds['snapshotRevision']==cp['snapshotRevision'] and holds['eventDigest']==cp['eventDigest']
+            and holds['holds']==[], 'MAINTENANCE_PROTECTED_UNUSED_CHANGED')
+    if absence['exactPredecessor']:
+        sc.need(cp==old and holds==original,'MAINTENANCE_PROTECTED_UNUSED_CHANGED')
+    else:
+        sc.need(cp['snapshotRevision']>old['snapshotRevision'] and cp['sourceRevision']>=old['sourceRevision']
+                and cp['snapshotRevision']-cp['sourceRevision']>=old['snapshotRevision']-old['sourceRevision']
+                and cp['eventDigest']!=old['eventDigest'],'MAINTENANCE_PROTECTED_UNUSED_CHANGED')
+    return absence
+
+
+def begin_replacement(previous,absence,next_intent,*,historical_only=False):
     """Only a revoked, independently read back no-effect intent can be replaced."""
-    previous=controller_begin_projection(previous)
+    if historical_only:
+        # Used only by the already verified retained archive/ledger
+        # reader; never by the live projection or effect writer.
+        sc.fields(previous,('intent','revoked'))
+        ordinary_pair_intent(previous['intent'])
+        sc.need(previous['revoked'] is True,'MAINTENANCE_CONTROLLER_BEGIN_REPLACEMENT_CHANGED')
+    else:previous=controller_begin_projection(previous)
     old=previous['intent'];new=ordinary_pair_intent(next_intent)
     sc.fields(absence,('result','intentDigest','exactPredecessor','receipts','checkpoint',
                       'holdSnapshot','revoked','expired'))
@@ -587,9 +719,10 @@ def expanding_pair(normal, authorization, checkpoint, items, artifacts):
                     'targetNonce','recordedAt','normalDigest','originalCheckpoint',
                     'gatewayReceiptDigest','reviewDigest','evidenceDigest',
                     'authorityWitnessDigest','predecessorAuthorityDigest','successorAuthorityDigest',
-                    'edgeReceipt')+(('deliveryWitnessDigest',) if auth.get('schemaVersion')==2 else ()))
-    sc.need(type(auth['schemaVersion']) is int and auth['schemaVersion'] in (1,2))
-    if auth['schemaVersion']==2:sc.hex_id(auth['deliveryWitnessDigest'],64)
+                    'edgeReceipt')+(('deliveryWitnessDigest',) if auth.get('schemaVersion') in (2,3) else ())
+                    +( ('predecessorEdge',) if auth.get('schemaVersion')==3 else ()))
+    sc.need(type(auth['schemaVersion']) is int and auth['schemaVersion'] in (1,2,3))
+    if auth['schemaVersion']>=2:sc.hex_id(auth['deliveryWitnessDigest'],64)
     sc.uuid_id(auth['attemptId']);sc.uuid_id(auth['targetNonce']);sc.revision(auth['recordedAt'])
     for k in ('sourceRecordDigest','targetGeneration','normalDigest','gatewayReceiptDigest',
               'reviewDigest','evidenceDigest','authorityWitnessDigest',
@@ -598,19 +731,29 @@ def expanding_pair(normal, authorization, checkpoint, items, artifacts):
     cp=auth['originalCheckpoint']
     sc.fields(cp,('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest',
                   'catalogSha256','instanceId','scopeDigest'))
-    sc.revision(cp['snapshotRevision'])
+    sc.revision(cp['snapshotRevision']);sc.revision(cp['sourceRevision']);sc.hex_id(cp['sourceCursor'],40)
     for k in ('eventDigest','profileDigest','catalogSha256','scopeDigest'):sc.hex_id(cp[k],64)
     receipt=auth['edgeReceipt']
     sc.fields(receipt,('schemaVersion','instanceId','operationId','sourceRevision','sourceCursor',
                        'eventDigest','requestDigest','kind','deploymentAuthorized','integrityModel'))
     enrollment_receipt_revision(receipt)
+    if auth['schemaVersion']==3:
+        from .transition_contract import enrollment_edge_pin
+        old=enrollment_edge_pin(auth['predecessorEdge'])
+        sc.need(old['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE'
+                and old['instanceId']==cp['instanceId'] and old['sourceRevision']<=cp['sourceRevision']
+                and 0<receipt['sourceRevision']-cp['sourceRevision']<=8 and receipt['schemaVersion']==6,
+                'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
+    else:
+        sc.need(receipt['schemaVersion'] in (4,5),
+                'MAINTENANCE_EXPANDING_SOURCE_CHANGED')
     sc.uuid_id(receipt['operationId']);sc.hex_id(receipt['sourceCursor'],40)
     for k in ('eventDigest','requestDigest'):sc.hex_id(receipt[k],64)
     sc.need(normal['phase']=='NORMAL' and auth['normalDigest']==sc.digest(normal)
             and auth['targetGeneration']!=normal['generation']
             and (normal['attempt'] is None or normal['attempt']['attemptId']!=auth['attemptId'])
             and auth['predecessorAuthorityDigest']!=auth['successorAuthorityDigest']
-            and cp['sourceRevision']==ENROLLMENT_REVISION and cp['sourceCursor']==ENROLLMENT_BASE
+            and (auth['schemaVersion']==3 or (cp['sourceRevision']==ENROLLMENT_REVISION and cp['sourceCursor']==ENROLLMENT_BASE))
             and cp['snapshotRevision']>=cp['sourceRevision']
             and cp['instanceId']==receipt['instanceId']==normal['registryInstanceId']
             and cp['scopeDigest']==normal['scopeDigest']
@@ -683,8 +826,8 @@ def expanding_cancel_record(previous, proof):
             'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
     gateway=rb['gateway']
     sc.fields(gateway,('originalReceiptDigest','targetReceiptDigest','authorityWitnessDigest','targetAuthorityDigest')
-              +( ('deliveryWitnessDigest',) if auth['schemaVersion']==2 else ()))
-    if auth['schemaVersion']==2:
+              +( ('deliveryWitnessDigest',) if auth['schemaVersion']>=2 else ()))
+    if auth['schemaVersion']>=2:
         sc.need(gateway['deliveryWitnessDigest']==auth['deliveryWitnessDigest'],'MAINTENANCE_EXPANDING_CANCEL_STATE_CHANGED')
     for k in ('originalReceiptDigest','authorityWitnessDigest'):sc.hex_id(gateway[k],64)
     sc.need(gateway['originalReceiptDigest']==auth['gatewayReceiptDigest']
@@ -732,3 +875,122 @@ def expanding_cancel_record(previous, proof):
     return validate_record({**previous,'phase':'NORMAL','generation':proof['normal']['generation'],
              'sequence':previous['sequence']+1,'previousDigest':sc.digest(previous),
              'proofDigest':sc.digest({'kind':'FIRST_ENROLLMENT_CANCELLED_BEFORE_ACTIVATION','proof':proof})})
+
+
+# Shared exact ordinary CHECK material validation; no portal dependency.
+UUID=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z')
+JOB_FIELDS=('schemaVersion','releaseId','actionId','action','repository',
+            'sourceSha','manifestDigest','controllerSha256','expectedPhase')
+
+def job_checked(job):
+    sc.fields(job,JOB_FIELDS)
+    sc.need(type(job['schemaVersion']) is int and job['schemaVersion']==1
+            and job['action']=='CHECK' and job['expectedPhase']=='NORMAL'
+            and job['repository']=='AlexPastukhh/fortis-approvals'
+            and all(type(job[k]) is str and UUID.fullmatch(job[k])
+                    for k in ('releaseId','actionId')),'RELEASE_HANDOFF_INVALID')
+    sc.hex_id(job['sourceSha'],40)
+    sc.hex_id(job['manifestDigest'],64)
+    sc.hex_id(job['controllerSha256'],64)
+    return dict(job)
+
+# A narrow pre-host-action retirement witness. It is not a CHECK receipt,
+# stock unused-begin proof, owner decision, or permission to launch.
+PREPARATION_RETIRE_DOMAIN=b'fortis:ordinary-preparation-never-dispatched:v1\n'
+PREPARATION_RETIRE_REASONS=('SOURCE_CHECKPOINT_CHANGED','CORE_HISTORY_CHANGED',
+                           'PHASE_APPROVAL_EXPIRED','PHASE_APPROVAL_UNAVAILABLE')
+
+def preparation_retirement(marker,job,*,key=None,now=None):
+    import hashlib,hmac
+    job=job_checked(job)
+    sc.fields(marker,('proof','reason','witnessDigest'))
+    sc.need(marker['reason'] in PREPARATION_RETIRE_REASONS,'RELEASE_PREPARATION_RETIREMENT_CHANGED')
+    sc.hex_id(marker['witnessDigest'],64)
+    proof=marker['proof'];sc.fields(proof,('claims','mac'))
+    claims=proof['claims']
+    sc.fields(claims,('schemaVersion','releaseId','actionId','jobDigest','ledgerPinDigest','issuedAt','expiresAt'))
+    sc.need(type(claims['schemaVersion']) is int and claims['schemaVersion']==1
+            and claims['releaseId']==job['releaseId'] and claims['actionId']==job['actionId']
+            and claims['jobDigest']==sc.digest(job)
+            and type(claims['issuedAt']) is int and type(claims['expiresAt']) is int
+            and 0<claims['expiresAt']-claims['issuedAt']<=60,'RELEASE_PREPARATION_RETIREMENT_CHANGED')
+    sc.hex_id(claims['ledgerPinDigest'],64);sc.hex_id(proof['mac'],64)
+    if key is not None:
+        sc.need(type(key) is bytes and 32<=len(key)<=4096 and
+                hmac.compare_digest(proof['mac'],hmac.new(key,PREPARATION_RETIRE_DOMAIN+
+                    sc.canonical(claims).encode(),hashlib.sha256).hexdigest()),'RELEASE_PREPARATION_RETIREMENT_CHANGED')
+    if now is not None:
+        sc.need(claims['issuedAt']<=now<claims['expiresAt'],'RELEASE_PREPARATION_RETIREMENT_EXPIRED')
+    return marker
+
+
+MANIFEST_FIELDS=('schemaVersion','sourceRunId','sourceRecordDigest','sourceSha',
+    'controllerSha256','normalDigest','targetNonce','artifacts','checkpoint',
+    'items','gatewayProfileDigest','registryProfileDigest','launchPinsDigest')
+
+
+def launch_pins_digest(source_run_id,intent,controller_sha256):
+    sc.hex_id(source_run_id,32);sc.hex_id(controller_sha256,64)
+    pair=ordinary_pair_intent(intent)
+    return sc.digest({'kind':'ORDINARY_CHECK_LAUNCH_V1','sourceRunId':source_run_id,
+                      'controllerSha256':controller_sha256,'intentDigest':sc.digest(intent),
+                      'pairDigest':sc.digest(pair)})
+
+
+def resolve_launch_context(job,manifest,intent):
+    """Validate exact owner-approved launch pins, before dispatch/readback.
+
+    Trusted host composition still supplies file provenance and current
+    observations; the manifest is not a bearer authorization.
+    """
+    job=job_checked(job);sc.fields(manifest,MANIFEST_FIELDS)
+    pair=ordinary_pair_intent(intent);auth=intent['authorization'];checked=intent['compatibility']
+    sc.need(type(manifest['schemaVersion']) is int and manifest['schemaVersion']==1
+            and sc.digest(manifest)==job['manifestDigest']
+            and manifest['controllerSha256']==job['controllerSha256']
+            and manifest['sourceSha']==job['sourceSha']
+            and manifest['sourceRecordDigest']==auth['sourceRecordDigest']
+            and manifest['normalDigest']==auth['normalDigest']
+            and manifest['targetNonce']==auth['targetNonce']
+            and manifest['checkpoint']==pair['checkpoint'] and manifest['items']==pair['items']
+            and manifest['artifacts']==pair['artifacts']
+            and all(item['source']['sourceSha']==job['sourceSha']
+                    and item['subject']['repository']==job['repository'] for item in pair['items'].values())
+            and manifest['gatewayProfileDigest']==checked['gateway']['profileDigest']
+            and manifest['registryProfileDigest']==checked['registry']['profileDigest']
+            and manifest['launchPinsDigest']==launch_pins_digest(manifest['sourceRunId'],intent,job['controllerSha256']),
+            'RELEASE_HANDOFF_LAUNCH_PINS_CHANGED')
+    return {'sourceRunId':manifest['sourceRunId'],'sourceRecordDigest':auth['sourceRecordDigest'],
+            'targetNonce':auth['targetNonce'],'attemptId':pair['attemptId'],
+            'intentDigest':sc.digest(intent),'pairDigest':sc.digest(pair),'manifestDigest':sc.digest(manifest)}
+
+def ordinary_check_material(release_id,source_run_id,controller_sha256,intent):
+    """Project the stock prepared intent; never build a second intent or grant.
+
+    The caller retains the original stock intent. Stable action identity for
+    that exact release and intent avoids minting another action on export.
+    The protected Gateway separately verifies the original registered parent,
+    and all owning effects still perform fresh admission.
+    """
+    import uuid
+    sc.uuid_id(release_id)
+    pair=ordinary_pair_intent(intent)
+    auth=intent['authorization'];checked=intent['compatibility']
+    source=pair['items']['gateway']['source']['sourceSha']
+    manifest={'schemaVersion':1,'sourceRunId':source_run_id,
+        'sourceRecordDigest':auth['sourceRecordDigest'],'sourceSha':source,
+        'controllerSha256':controller_sha256,'normalDigest':auth['normalDigest'],
+        'targetNonce':auth['targetNonce'],'artifacts':pair['artifacts'],
+        'checkpoint':pair['checkpoint'],'items':pair['items'],
+        'gatewayProfileDigest':checked['gateway']['profileDigest'],
+        'registryProfileDigest':checked['registry']['profileDigest'],
+        'launchPinsDigest':launch_pins_digest(source_run_id,intent,controller_sha256)}
+    action=str(uuid.uuid5(uuid.UUID(release_id),'fortis:ordinary-check:'+sc.digest(intent)))
+    sc.need(action not in (release_id,auth['attemptId']),'RELEASE_HANDOFF_IDENTITY_COLLISION')
+    job=job_checked({'schemaVersion':1,'releaseId':release_id,'actionId':action,
+        'action':'CHECK','repository':pair['items']['gateway']['subject']['repository'],
+        'sourceSha':source,'manifestDigest':sc.digest(manifest),
+        'controllerSha256':controller_sha256,'expectedPhase':'NORMAL'})
+    binding=resolve_launch_context(job,manifest,intent)
+    gateway={'job':job,'manifest':manifest,'intent':intent}
+    return {'gateway':gateway,'executor':{**gateway,'contextBinding':binding}}

@@ -4,6 +4,7 @@ Frame key is separately provisioned by trusted owner composition and
 distinct from the peer challenge key. No legacy fallback, no caller key,
 no arbitrary method/path/actor selection from public DTOs.
 """
+import time
 import hashlib
 import hmac
 import re
@@ -366,6 +367,25 @@ class ContextEnrollment:
         return row
 
 
+HANDOFF_CHOICES={
+    ('release','check_ordinary'):frozenset(('DENY','ASK')),
+    ('release','read_handoff'):frozenset(('DENY','ALLOW')),
+    ('release','prepare_ordinary'):frozenset(('DENY','ALLOW')),
+    ('release','prepare_ordinary_resources'):frozenset(('DENY','ALLOW')),
+    ('release','apply_ordinary'):frozenset(('DENY','ASK')),
+    ('release','backup_ordinary'):frozenset(('DENY','ASK')),
+    ('release','promote_ordinary'):frozenset(('DENY','ASK')),
+}
+CHECK_HANDOFF_ACTIONS=frozenset({('release','check_ordinary'),('release','read_handoff')})
+PREPARE_HANDOFF_ACTIONS=CHECK_HANDOFF_ACTIONS|{('release','prepare_ordinary')}
+PHASE_HANDOFF_ACTIONS=frozenset(HANDOFF_CHOICES)-{('release','prepare_ordinary_resources')}
+HANDOFF_EPOCHS=(CHECK_HANDOFF_ACTIONS,PREPARE_HANDOFF_ACTIONS,PHASE_HANDOFF_ACTIONS,frozenset(HANDOFF_CHOICES))
+
+def enrollment_choices(coordinate):
+    # One rule for review, compiled install and historical replay.
+    return HANDOFF_CHOICES.get(tuple(coordinate[1:3]),frozenset(('DENY','ASK','ALLOW')))
+
+
 class SemanticEnrollment:
     def __init__(self,rows,*,source_digest,expected_digest):
         sc.hex_id(source_digest,64);sc.hex_id(expected_digest,64)
@@ -375,12 +395,15 @@ class SemanticEnrollment:
             sc.fields(row,('actor','service','operation','target','subject'))
             coord=_coordinate(tuple(row[k] for k in ('actor','service','operation','target')))
             action=coord[1:3]
-            sc.need(action in _READ|_WRITE|{('github','list_pull_requests')})
+            sc.need(action in _READ|_WRITE|set(HANDOFF_CHOICES)|{('github','list_pull_requests')})
             subject=row['subject']
             if set(subject)=={'repository'}:
                 sc.repository(subject['repository'])
             else:
                 sc.subject(subject)
+            if action in HANDOFF_CHOICES:
+                sc.need(subject=={'repository':'AlexPastukhh/fortis-approvals'}
+                        and coord[3]=='fortis-approvals','SEMANTIC_HANDOFF_SCOPE_CHANGED')
             if action==('github','list_pull_requests'):
                 sc.need(set(subject)=={'repository'} and coord[3]==subject['repository'].split('/')[1])
             clean.append(sc.loads_strict(sc.canonical(row)))
@@ -403,7 +426,7 @@ class SemanticEnrollment:
         return sc.canonical(value) in self._keys
 
 
-def registry_enrollment(value, *, authority, repository, target, internal_actor):
+def registry_enrollment(value, *, authority, repository, target, internal_actor, owner_actor=None):
     """Exact protected projection of the SAME enrolled authority, not policy.
     The private peer authenticates the Gateway; the Gateway owns current
     Core approval/credential checks. Registry independently enforces scope.
@@ -441,4 +464,54 @@ def registry_enrollment(value, *, authority, repository, target, internal_actor)
             and edge['predecessorAuthorityDigest']!=authority,
             'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     sc.uuid_id(receipt['operationId'])
+    handoff={k for k in semantic.coordinates() if k[1:3] in HANDOFF_CHOICES}
+    if handoff:
+        sc.need(owner_actor is not None and receipt['schemaVersion']==6
+                and handoff in tuple({(owner_actor,*a,target) for a in epoch} for epoch in HANDOFF_EPOCHS),
+                'SEMANTIC_HANDOFF_SCOPE_CHANGED')
     return semantic,context
+
+
+def canonical_frame(connection, limit=4096):
+    previous = connection.gettimeout()
+    try:
+        deadline = time.monotonic() + 2.0
+        connection.settimeout(2.0)
+        collected = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            need(remaining > 0, 'REGISTRY_PRIVATE_READ_FRAME2.0')
+            connection.settimeout(remaining)
+            data = connection.recv(min(4096, limit + 2 - len(collected)))
+            need(bool(data) and len(collected) + len(data) <= limit + 1,
+                  'REGISTRY_PRIVATE_READ_FRAME_DENIED')
+            collected.extend(data)
+            if b'\n' in data:
+                need(collected[-1:] == b'\n'
+                      and collected.count(b'\n') == 1,
+                      'REGISTRY_PRIVATE_READ_FRAME_DENIED')
+                break
+        # Client must half-close; no request pipelining or trailing junk.
+        remaining = deadline - time.monotonic()
+        need(remaining > 0, 'REGISTRY_PRIVATE_READ_FRAME2.0')
+        connection.settimeout(remaining)
+        need(connection.recv(1) == b'',
+              'REGISTRY_PRIVATE_READ_TRAILING_REQUEST')
+        raw = bytes(collected[:-1])
+        need(0 < len(raw) <= limit,
+              'REGISTRY_PRIVATE_READ_FRAME_DENIED')
+        try:
+            value = loads_strict(raw)
+            need(canonical(value).encode('utf-8') == raw,
+                  'REGISTRY_PRIVATE_READ_NONCANONICAL')
+        except (TypeError, ValueError, UnicodeError, OverflowError,
+                RecursionError):
+            raise Denied('REGISTRY_PRIVATE_READ_FRAME_DENIED') from None
+        return value
+    except (OSError, TimeoutError):
+        raise Denied('REGISTRY_PRIVATE_READ_TRANSPORT_UNAVAILABLE') from None
+    finally:
+        try:
+            connection.settimeout(previous)
+        except OSError:
+            pass

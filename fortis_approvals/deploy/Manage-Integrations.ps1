@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1. Owner-only review controller; tokens never enter argv.
 [CmdletBinding()]
 param(
-    [ValidateSet('Apply','Credential','Check','Return','Backup','Promote','SelfTest','RegistrySourceDigest','ReadEnrollmentAdmission','PreviewEnrollment','PrepareOrdinary','BackupCleanup','ReleaseStateCleanup')][string]$Action='Check',
+    [ValidateSet('Apply','Credential','Check','Return','Backup','Promote','SelfTest','RegistrySourceDigest','ReadEnrollmentAdmission','PreviewEnrollment','PrepareOrdinary','PrepareRegisteredOrdinary','ResumeOrdinaryPreparation','ProbeOrdinaryShellAdmission','SettleOrdinaryMaterial','BackupCleanup','ReleaseStateCleanup')][string]$Action='Check',
     [string]$Config='', [string]$Image='', [string]$SourceSha='', [string]$CheckedImageRecord='', [string]$CurrentRecord='',
     [string]$AttemptRecord='', [string]$CredentialName='', [switch]$Rotate,
     [string]$EmergencyRescueImage='', [string]$EmergencyRescueArchiveSha256='',
@@ -19,15 +19,22 @@ param(
     [string]$BootstrapReviewSha256='', [string]$BootstrapEvidenceSha256='', [string]$BootstrapReviewProofRecord='',
     [string]$SuccessorRegistryImage='', [string]$SuccessorRegistryProfileSha256='', [string]$ExpandingEnrollmentRecord='',
     [string]$EnrollmentPreviewRecord='', [string]$EnrollmentPreviewSha256='',
-    [string]$OrdinaryPeerKeySha256='', [string]$OrdinaryFrameKeySha256='',
-    [string]$IncumbentAdmissionRecord='', [string]$IncumbentAdmissionSha256=''
+    [string]$MachineMaterialAdoptionRecord='', [string]$MachineMaterialAdoptionSha256='',
+    [string]$OrdinaryPeerKeySha256='', [string]$OrdinaryFrameKeySha256='', [string]$OrdinaryReleaseId='',
+    [string]$IncumbentAdmissionRecord='', [string]$IncumbentAdmissionSha256='',
+    [ValidateSet('','Probe','Check','Recover','Resume','Evidence','Settle','DeliveryEvidence','MaterialSettlement','Apply','Backup','Promote')][string]$HandoffMode='', [string]$HandoffActionId='', [string]$HandoffDeliveryId='', [switch]$EnableReleaseHandoff
 )
 $script:ReleaseClock=[Diagnostics.Stopwatch]::StartNew()
 $script:RegistryDelivery=$null
 $script:CorrectivePair=$null
+$script:MachineMaterialNonce=''
 $script:BootstrapPair=$null
 $script:ExpandingCheck=$null
 $script:ExpandingReceipt=$null
+$script:TypedHandoff=$null
+$script:TypedPreparation=$false
+$script:TypedDeliveryApproval=$null
+$script:TypedDeliveryGate=$null
 $ForwardParameters=@{}+ $PSBoundParameters
 . (Join-Path $PSScriptRoot 'Run-GitHub-Pilot-E2E.ps1') -Mode Functions
 # Windows PowerShell 5.1 only. Strict JSON DTO for Gateway release records.
@@ -888,21 +895,96 @@ print('OWNER_SHELL_MATERIAL_PREFLIGHT_PASS')
         throw 'RELEASE_OWNER_SHELL_MATERIAL_PREFLIGHT_FAILED'
     }
 }
+function Read-ProtectedShellProfile {
+    param([string]$ControllerPath)
+    # This is the existing protected host profile, not a phase authorization.
+    # E validates the same private profile at startup and manual admission.
+    $Root=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    $Path=Join-Path $Root 'profile.json'
+    Assert-DirectoryAcl $Root
+    $Before=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    $P=Read-Private $Path
+    $Required=@('schemaVersion','controller','controllerSha256','owner','actor','settings',
+        'shellReceiptDb','legacyWritersQuiescent','legacyQuiescenceEvidenceDigest','executorRoot','ledgerPins')
+    $Optional=@('phaseMode','shellMode','preparationMode')
+    $Names=@($P.PSObject.Properties.Name)
+    if(@($Required|Where-Object{$Names -cnotcontains $_}).Count -or
+       @($Names|Where-Object{$_ -cnotin ($Required+$Optional)}).Count -or
+       ($P.schemaVersion -isnot [int] -and $P.schemaVersion -isnot [long]) -or $P.schemaVersion -ne 2 -or
+       $P.controller -isnot [string] -or $P.controller -ine $ControllerPath -or
+       $P.controllerSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+       (Get-FileHash -LiteralPath $ControllerPath -Algorithm SHA256).Hash -ine $P.controllerSha256 -or
+       $P.owner -isnot [string] -or -not $P.owner -or $P.owner.Length -gt 128 -or
+       $P.actor -isnot [string] -or $P.actor -cnotmatch '^[a-z][a-z0-9-]{0,63}$' -or
+       $P.legacyWritersQuiescent -isnot [bool] -or -not $P.legacyWritersQuiescent -or
+       $P.legacyQuiescenceEvidenceDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $P.executorRoot -isnot [string] -or -not [IO.Path]::IsPathRooted($P.executorRoot) -or
+       $P.shellReceiptDb -isnot [string] -or -not [IO.Path]::IsPathRooted($P.shellReceiptDb) -or
+       @($P.ledgerPins.PSObject.Properties.Name).Count -ne 2 -or
+       -not $P.ledgerPins.PSObject.Properties['legacy'] -or -not $P.ledgerPins.PSObject.Properties['release']){
+        throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'
+    }
+    $Settings=@('config','configSha256','probes','probesSha256','vaultVolume',
+        'enableDynamicGitHubRepositories','enableOwnerShell','enableActionCoreNetwork',
+        'enableObservatoryNetwork','ciControlRepositories','preserveUncertainRequests','preserveClaimedJobs')
+    if(@(Compare-Object @($P.settings.PSObject.Properties.Name|Sort-Object) @($Settings|Sort-Object) -CaseSensitive).Count){
+        throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'
+    }
+    foreach($Key in @('enableDynamicGitHubRepositories','enableOwnerShell','enableActionCoreNetwork','enableObservatoryNetwork')){
+        if($P.settings.$Key -isnot [bool]){throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'}
+    }
+    foreach($Key in @('config','probes')){
+        $Hash=$P.settings.($Key+'Sha256')
+        if($P.settings.$Key -isnot [string] -or -not [IO.Path]::IsPathRooted($P.settings.$Key) -or
+           $Hash -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath $P.settings.$Key -Algorithm SHA256).Hash -ine $Hash){
+            throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'
+        }
+    }
+    foreach($Mode in @(@('shellMode','ordinary','fixture-status-only'),@('phaseMode','portal','fixture-console'),
+                       @('preparationMode','automatic','retained-only'))){
+        $Field=$P.PSObject.Properties[$Mode[0]]
+        if($Field -and ($Field.Value -isnot [string] -or $Field.Value -cnotin @($Mode[1],$Mode[2]))){
+            throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'
+        }
+    }
+    Assert-DirectoryAcl $P.executorRoot
+    $Shell=$P.PSObject.Properties['shellMode']
+    # Preserve E's historical absent-mode default, never infer ordinary.
+    $Mode=if($Shell){$Shell.Value}else{'fixture-status-only'}
+    if((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ine $Before){
+        throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'
+    }
+    return @{mode=$Mode;digest=$Before;owner=$P.owner;actor=$P.actor;enableOwnerShell=$P.settings.enableOwnerShell}
+}
+function Read-ExpectedOwnerShellOneShot {
+    param([string]$ControllerPath)
+    $Root=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    if(Test-Path -LiteralPath $Root){
+        return ((Read-ProtectedShellProfile $ControllerPath).mode -ceq 'ordinary')
+    }
+    if($script:TypedHandoff -or $script:TypedPreparation){throw 'RELEASE_PROTECTED_SHELL_PROFILE_CHANGED'}
+    return $true
+}
 function Running-OwnerShell-Check {
     param([string]$Id)
     # Read-only HTTPS capabilities: validate both identities and bearer before activation.
     # No execute route is called. Only a fixed public result marker leaves the container.
     $Code=@'
-import sys
+import sys,json
 sys.path.insert(0,'/opt/fortis')
 from fortis_approvals.owner_shell import OwnerShellClient
 client=OwnerShellClient.from_environment()
 assert client is not None,'OWNER_SHELL_DISABLED'
+expected=json.load(sys.stdin)
+assert type(expected) is dict and set(expected)=={'oneShot'} and type(expected['oneShot']) is bool
 data=client.capabilities()
-assert type(data) is dict and data=={'schemaVersion':1,'oneShot':True,'windows':True,'analyzer':False,'externalAI':False},'OWNER_SHELL_CAPABILITIES_INVALID'
+assert type(data) is dict and type(data.get('oneShot')) is bool and data=={'schemaVersion':1,'oneShot':expected['oneShot'],'windows':True,'analyzer':False,'externalAI':False},'OWNER_SHELL_CAPABILITIES_INVALID'
 print('OWNER_SHELL_STAGED_MTLS_CAPABILITIES_PASS')
 '@
-    $Result=Python-Code @('exec','-i','--user','10001:10001',$Id) $Code
+    # Capability is not admission. The read-only probe must work during
+    # the excluded transition, including Return, with the actual profile.
+    $OneShot=Read-ExpectedOwnerShellOneShot $PSCommandPath
+    $Result=Python-Code @('exec','-i','--user','10001:10001',$Id) $Code (ConvertTo-Json -Compress @{oneShot=$OneShot})
     if($Result -cne 'OWNER_SHELL_STAGED_MTLS_CAPABILITIES_PASS'){
         throw 'RELEASE_OWNER_SHELL_STAGED_MTLS_FAILED'
     }
@@ -976,8 +1058,21 @@ function State-Helper {
     $PublishInterlock=$Payload.action -ceq 'successor_interlock_publish'
     $SeedInterlock=$Payload.action -ceq 'successor_interlock_seed'
     $BeginIntent=$Payload.action -ceq 'successor_begin_intent'
+    $ContextFence=$Payload.action -ceq 'successor_context_fence'
+    $ContextRead=$Payload.action -ceq 'successor_context_readback'
+    $TypedEffect=$ContextFence -or ($BeginIntent -and ($Payload.ContainsKey('checkAuthorization') -or
+        ($Payload.ContainsKey('mode') -and $Payload.mode -cin @('retire-drift','settle-replacement'))))
+    if($TypedEffect){
+        foreach($V in @('fortis-check-authority','fortis-check-peer')){Assert-Volume $V}
+        Assert-OnlyWriter 'fortis-check-authority'
+    }
     $LatestPublication=$PublishInterlock -and $Payload -is [Collections.IDictionary] -and $Payload.Contains('latest')
-    if($Payload.action -cin @('expanding_gateway_return','expanding_sync_readback')){
+    if($Payload.action -ceq 'conditional_phase_readback'){
+        if($Root -or $Mounts.Count -ne 2 -or
+           $Mounts[1] -cnotmatch '^type=volume,source=fortis-github-pilot-state-[0-9a-f]{32},target=/source,readonly,volume-nocopy$'){
+            throw 'RELEASE_PHASE_APPROVAL_MOUNT_INVALID'
+        }
+    }elseif($Payload.action -cin @('expanding_gateway_return','expanding_sync_readback')){
         $Count=if($Payload.action -ceq 'expanding_gateway_return' -and $Payload.targetPresent){4}else{2}
         if($Root -or $Mounts.Count -ne $Count -or
            $Mounts[1] -cnotmatch '^type=volume,source=fortis-github-pilot-state-[0-9a-f]{32},target=/source,readonly,volume-nocopy$' -or
@@ -998,10 +1093,11 @@ function State-Helper {
         }
         Assert-OnlyWriter 'fortis-r7-maintenance-interlock'
         Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') @() 'RELEASE_SUCCESSOR_SEED_HOLDER_CHANGED'
-    } elseif($BeginIntent){
-        if(-not $Root -or $Mounts.Count -ne 4 -or
+    } elseif($BeginIntent -or $ContextFence -or $ContextRead){
+        $Access=if($ContextRead){',readonly,volume-nocopy'}else{',volume-nocopy'}
+        if(($ContextRead -and $Root) -or (-not $ContextRead -and -not $Root) -or $Mounts.Count -ne 4 -or
            $Mounts[1] -cne 'type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy' -or
-           $Mounts[3] -cne 'type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy'){
+           $Mounts[3] -cne ('type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor'+$Access)){
             throw 'RELEASE_SUCCESSOR_BEGIN_INTENT_MOUNT_INVALID'
         }
         foreach($Volume in @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3')){
@@ -1024,11 +1120,15 @@ function State-Helper {
         }
         Assert-Volume 'fortis-r7-maintenance-interlock'
     }
+    if($TypedEffect){
+        $Mounts+=@('--mount','type=volume,source=fortis-check-authority,target=/run/fortis-check-authority,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-check-peer,target=/run/fortis-check-peer,readonly,volume-nocopy')
+    }
     $Identity='10001:10001';if($Root){$Identity='0:0'}
     $Arguments=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user',$Identity,
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','64','--memory','256m',
         '--tmpfs','/tmp:rw,noexec,nosuid,size=32m')
-    if($PublishInterlock -or $SeedInterlock -or $BeginIntent){$Arguments+=@('--cap-add','DAC_OVERRIDE')}
+    if($PublishInterlock -or $SeedInterlock -or $BeginIntent -or $ContextFence){$Arguments+=@('--cap-add','DAC_OVERRIDE')}
     elseif($Root){$Arguments+=@('--cap-add','CHOWN','--cap-add','DAC_OVERRIDE')}
     $Code="import runpy;runpy.run_path('/opt/fortis/operator/state_helpers.py',run_name='__main__')"
     $Encoded=Code64 $Code;$Wrapper="import base64;exec(compile(base64.b64decode('$Encoded'),'<state-helper>','exec'))"
@@ -1539,6 +1639,13 @@ function Read-OrdinaryFrozenIntent {
     }
     $Context=Read-Private $ContextPath;$Stop=Read-Private $StopPath
     $Checked=$Context.intent.compatibility;$Auth=$Context.intent.authorization;$Go=$Attempt.bootstrapOwnerGo
+    $TypedContext=[bool]$Context.PSObject.Properties['checkAuthorization']
+    $TypedSeal=[bool]$Check.maintenanceSeal.PSObject.Properties['handoffHistory']
+    if($TypedContext -ne $TypedSeal -or ($TypedContext -and
+       (-not (Same-Json $Context.checkAuthorization $Check.maintenanceSeal.handoffHistory.authorization) -or
+        $Check.maintenanceSeal.handoffHistory.preWitnessDigest -cne $Checked.gateway.companion.authorityWitnessDigest))){
+        throw 'RELEASE_HANDOFF_HISTORY_CHANGED'
+    }
     $Allowed=if($Returning){@('Prepared','Created','Staged','Returned')}elseif($Runtime){@('Created','Staged','Complete')}else{@('Prepared')}
     if($Attempt.schema -cne 'fortis-extension-release-v1' -or $Attempt.phase -cnotin $Allowed -or
        (-not $Returning -and $Attempt.PSObject.Properties['ordinaryReturn']) -or
@@ -1551,6 +1658,8 @@ function Read-OrdinaryFrozenIntent {
        -not (Same-Json $Check.binding.ordinaryNativeRead $Context.nativeRead) -or
        $Check.binding.confirmWorkerQuiescent -ne $true -or $Check.binding.allowUncertainGrowth -ne $false -or
        $Check.binding.acceptUnverifiedRestore -ne $false -or $Check.binding.preserveApprovedRequest -or
+       (-not (Same-Json (Read-MachinePowerShellBinding $Check.binding) (Read-MachinePowerShellBinding $Attempt.runtime))) -or
+       (-not (Same-Json (Read-MachinePowerShellBinding $Source.runtime) (Read-MachinePowerShellBinding $Attempt.runtime))) -or
        $Check.binding.image -cne $Attempt.runtime.image -or $Check.binding.registryReleaseNonce -cne $Auth.targetNonce -or
        $Context.sourceRecordHash -ine $Source.hash -or $Context.intentDigest -cne $Context.begin.intentDigest -or
        $Context.targetNonce -cne $Attempt.runtime.registryReleaseNonce -or
@@ -1648,7 +1757,13 @@ function Save-OrdinaryPreparedAttempt {
         throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
     }
     $Confirm='APPLY SUCCESSOR '+$Hash.ToLowerInvariant()
-    if((Read-Host ('Type '+$Confirm)) -cne $Confirm){throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'}
+    if($script:TypedHandoff){
+        if(-not $script:TypedDeliveryApproval -or $script:TypedDeliveryApproval.action -cne 'Apply' -or
+           $script:TypedDeliveryApproval.pin -cne $Hash.ToLowerInvariant() -or
+           $script:TypedDeliveryApproval.attemptId -cne $Context.intent.authorization.attemptId){
+            throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'
+        }
+    }elseif((Read-Host ('Type '+$Confirm)) -cne $Confirm){throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'}
     $Fresh=Verify-Checked-Image $Source $Report -PrepareSuccessorStop
     if(-not (Same-Json $Fresh $Stop)){throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'}
     $StopPath=Save-SuccessorApplyStopIntent $Stop
@@ -1666,6 +1781,7 @@ function Save-OrdinaryPreparedAttempt {
     Write-Private $AttemptPointer @{schema=1;record=$script:RecordPath} -FlushToDisk
     $null=Read-BootstrapFrozenIntent $Source $Path $Hash
     $script:R=Read-Private $script:RecordPath
+    if($script:TypedHandoff){Set-TypedDeliveryEffectAdmitted 'Apply'}
 }
 
 function Invoke-BootstrapFrozenPair {
@@ -2138,7 +2254,7 @@ function Read-BootstrapReceiver {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'
     }
     $AlreadyAccepted=($Accepted -and $C.HostConfig.RestartPolicy.Name -ceq 'unless-stopped')
-    Assert-CorrectiveRegistryContainer $C $P.registryReleaseNonce $Saved.image $Saved.profileDigest 'writer' $Intent.check.binding.sourceSha -Status $C.State.Status -LatestPin -Accepted:$AlreadyAccepted
+    Assert-CorrectiveRegistryContainer $C $P.registryReleaseNonce $Saved.image $Saved.profileDigest 'writer' $Intent.check.binding.sourceSha -Status $C.State.Status -LatestPin -Accepted:$AlreadyAccepted -HandoffPeer:(Read-ReleaseHandoffFlag $P)
     $Allowed=@($C.Id)
     if($GatewayId){
         if($GatewayId -cnotmatch '^[0-9a-f]{64}$' -or $GatewayId -cne $P.pilotId){
@@ -2211,6 +2327,10 @@ function Start-BootstrapReceiver {
             @(('fortis-registry-source-'+$Id),'/run/fortis-registry-source',',readonly'),
             @('fortis-r7-maintenance-interlock-v3','/run/r7-maintenance',',readonly'),
             @('fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',',readonly'))
+        if(Read-ReleaseHandoffFlag $P){
+            $Mounts+=,@('fortis-check-authority','/run/fortis-check-authority',',readonly')
+            $Mounts+=,@('fortis-check-peer','/run/fortis-check-peer',',readonly')
+        }
         $Arguments=@('create','--pull=never','--name',$Saved.name,'--label',('io.fortis.bootstrap-attempt='+$Saved.attemptId),
             '--restart=no','--init','--network=none','--read-only','--user','20002:20002',
             '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','64','--memory','512m',
@@ -2255,7 +2375,17 @@ function Start-BootstrapReceiver {
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_PROOF_CHANGED'
     }
     Assert-OnlyWriter $Source.runtime.stateVolume
-    $Delivery=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Digest -LatestPin -IncumbentVolume $Source.runtime.stateVolume -ExpectedExisting $Intent.pair.checked.gateway.companion
+    $ExpectedCompanion=$Intent.pair.checked.gateway.companion
+    if($Intent.ContainsKey('ordinary') -and $Intent.ordinary.check.PSObject.Properties['handoffHistory']){
+        # The immutable pair still pins the original pre-ASK witness. The
+        # exact verified authorization suffix is sealed into the Check.
+        $History=$Intent.ordinary.check.handoffHistory
+        if($History.preWitnessDigest -cne $ExpectedCompanion.authorityWitnessDigest -or
+           $History.postWitnessDigest -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_HANDOFF_HISTORY_CHANGED'}
+        $ExpectedCompanion=[ordered]@{schemaDigest=$ExpectedCompanion.schemaDigest
+            companionDigest=$ExpectedCompanion.companionDigest;authorityWitnessDigest=$History.postWitnessDigest}
+    }
+    $Delivery=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Digest -LatestPin -IncumbentVolume $Source.runtime.stateVolume -ExpectedExisting $ExpectedCompanion
     $Checkpoint=$Delivery.registryCheckpoint;$Checked=$Intent.pair.checked.registry.checkpoint
     if($Intent.ContainsKey('expanding') -and
        ($Delivery.sourceDelivery.device -ne $Intent.expanding.roots.evidence.device -or
@@ -2268,7 +2398,7 @@ function Start-BootstrapReceiver {
        $Checkpoint.registryDigest -cne $B.registryDigest -or $Checkpoint.profileDigest -cne $Checked.profileDigest -or
        $Checkpoint.sourceRevision -ne $Checked.sourceRevision -or $Checkpoint.sourceCursor -cne $Checked.sourceCursor -or
        $Checkpoint.snapshotRevision -ne $B.holdSnapshot.snapshotRevision -or $Checkpoint.eventDigest -cne $B.holdSnapshot.eventDigest -or
-       -not (Same-Json $Delivery.existingCompanion $Intent.pair.checked.gateway.companion) -or
+       -not (Same-Json $Delivery.existingCompanion $ExpectedCompanion) -or
        -not (Same-Json (Read-SuccessorPublication $Source).anchor $Published)){
         throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_PROOF_CHANGED'
     }
@@ -2447,11 +2577,16 @@ function Read-BootstrapGatewayCandidate {
 
 
 function Restore-OrdinarySourcePair {
-    param($Intent,$Rows,[string[]]$CandidateIds)
+    param($Intent,$Rows,[string[]]$CandidateIds,[switch]$ReadbackOnly)
     $Source=$Intent.attempt.source;$P=$Source.runtime;$O=$Intent.ordinary
     $Published=(Read-SuccessorPublication $Source).anchor
     $Saved=$Intent.attempt.PSObject.Properties['ordinaryReturn']
     $Returning=$Intent.attempt.phase -ceq 'Returned'
+    if($ReadbackOnly -and (-not $Returning -or -not $Saved -or
+       $Published.state -cne 'Committed' -or $Published.record.phase -cne 'RECOVERY_HOLD' -or
+       -not (Same-Json $Published.record $Saved.Value.record) -or $Published.registryDigest -cne $Saved.Value.registryDigest)){
+        throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_CHANGED'
+    }
     if($Returning -and (-not $Saved -or $Rows.gateway.State.Status -cne 'running' -or
        $Rows.registry.State.Status -cne 'running' -or
        $Rows.gateway.HostConfig.RestartPolicy.Name -cne 'unless-stopped' -or
@@ -2525,7 +2660,7 @@ print(json.dumps(r,sort_keys=True,separators=(',',':')))
     if($Saved -and $Published.record.phase -cne 'RECOVERY_HOLD'){
         $null=Read-OrdinarySuccessorSource $Source -Frozen -CandidateIds $CandidateIds
     }
-    $Digest=Publish-SuccessorInterlock $Source $Proof.record $Proof.registryDigest
+    $Digest=if($ReadbackOnly){$Published.digest}else{Publish-SuccessorInterlock $Source $Proof.record $Proof.registryDigest}
     $Published=(Read-SuccessorPublication $Source).anchor
     if($Published.state -cne 'Committed' -or $Published.digest -cne $Digest -or
        -not (Same-Json $Published.record $Proof.record) -or $Published.registryDigest -cne $Proof.registryDigest){
@@ -2554,9 +2689,13 @@ print(json.dumps(r,sort_keys=True,separators=(',',':')))
         throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_CHANGED'
     }
     # Keep both holds, old generation, and every copy. No completion or NORMAL.
+    if($ReadbackOnly){
+        return @{publication=$Published;checkpoint=$Delivery.registryCheckpoint}
+    }
 }
 
 function Return-BootstrapPreparedPair {
+    param([switch]$ReadbackOnly)
     # Pre-activation Return restores the retained ORIGINAL, not a copied
     # database. Stop any exact new Gateway before its Registry, after
     # proving no activation marker. Retain every clone/hold/anchor. No
@@ -2565,6 +2704,9 @@ function Return-BootstrapPreparedPair {
     $Intent=Read-BootstrapFrozenIntent $Source $script:R.bootstrapCheckRecord $script:R.bootstrapCheckHash -Returning
     Assert-Release-Production
     $Ordinary=$Intent.ContainsKey('ordinary');$Expanding=$Intent.ContainsKey('expanding')
+    if($ReadbackOnly -and (-not $Ordinary -or $Expanding -or $Intent.attempt.phase -cne 'Returned')){
+        throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_CHANGED'
+    }
     if($Expanding){Assert-CorrectiveGateAbsent $Intent.attempt.runtime}
     if(-not ($Ordinary -or $Expanding)){
     $null=Read-BootstrapSeedSource $Source -Transition
@@ -2594,7 +2736,7 @@ function Return-BootstrapPreparedPair {
     if($Receiver){
         Assert-CorrectiveGateAbsent $Intent.attempt.runtime
         if(-not $Intent.attempt.bootstrapReceiver.id){
-            if($Receiver.State.Status -cne 'created' -or $Candidate){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'}
+            if($ReadbackOnly -or $Receiver.State.Status -cne 'created' -or $Candidate){throw 'RELEASE_SUCCESSOR_BOOTSTRAP_RECEIVER_CHANGED'}
             $Intent.attempt.bootstrapReceiver.id=$Receiver.Id
             $script:R=$Intent.attempt;Save -FlushToDisk
         }
@@ -2613,7 +2755,7 @@ function Return-BootstrapPreparedPair {
     if($Expanding){
         Restore-ExpandingSourcePair $Intent $Rows $Candidate $Receiver
     }elseif($Ordinary){
-        Restore-OrdinarySourcePair $Intent $Rows $Ids
+        $ObservedReturn=Restore-OrdinarySourcePair $Intent $Rows $Ids -ReadbackOnly:$ReadbackOnly
     }elseif($Intent.attempt.phase -ceq 'Returned'){
         # A lost final record ACK needs readback, not a second Return
         # operation. A later source failure is not part of this old attempt.
@@ -2668,6 +2810,10 @@ function Return-BootstrapPreparedPair {
     # release. The retained operational anchor may still block a new
     # bootstrap; exact review/resolution is required, not blind re-seed.
     $script:R=Read-Private $script:RecordPath
+    if($ReadbackOnly){
+        if($script:R.phase -cne 'Returned'){throw 'RELEASE_SUCCESSOR_ORDINARY_RETURN_CHANGED'}
+        return $ObservedReturn
+    }
     if($script:R.phase -cne 'Returned'){$script:R.phase='Returned';Save -FlushToDisk}
     if($Expanding){Write-Host 'FORTIS_SUCCESSOR_EXPANDING_RETURNED_ORIGINAL_NORMAL'}
     elseif($Ordinary){Write-Host 'FORTIS_SUCCESSOR_ORDINARY_RETURNED_RECOVERY_HOLD'}
@@ -2785,6 +2931,8 @@ function Assert-OrdinaryReturnSelfTest {
             ($Fixture.events -join ',') -cne 'newg:stop,newr:stop,save:Staged,r:start,r:update,g:start,g:update,save:Returned'){
             throw ('FIXTURE_RETURN_EVENTS '+($Fixture.events -join ','))}
         $Count=$Fixture.events.Count
+        $null=Return-BootstrapPreparedPair -ReadbackOnly
+        if($Fixture.events.Count -ne $Count -or $Fixture.phaseWrites -ne 1){throw 'FIXTURE_RETURN_REPLAY'}
         Return-BootstrapPreparedPair
         if($Fixture.events.Count -ne $Count){throw 'FIXTURE_RETURN_REPLAY'}
     }finally{$script:R=$PreviousR;$script:RecordPath=$PreviousPath}
@@ -4046,6 +4194,14 @@ function Publish-SuccessorLatestInterlock {
             Write-Private $Loaded.path $Pending -FlushToDisk
         }
     }
+    if($script:TypedDeliveryGate -and $Next.phase -cin @('BACKUP_FROZEN','PROMOTE_FROZEN') -and -not $AlreadyCommitted){
+        $Stored=Read-Private $Loaded.path
+        if($Stored.state -cne 'Pending' -or -not (Same-Json $Stored.record $Previous) -or
+           -not (Same-Json $Stored.next $Next) -or $Stored.nextRegistryDigest -cne $RegistryDigest){
+            throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'
+        }
+        Set-TypedDeliveryEffectAdmitted $(if($Next.phase -ceq 'BACKUP_FROZEN'){'Backup'}else{'Promote'})
+    }
     $Payload=@{action='successor_interlock_publish';mode='readback';previous=$Previous;next=$Next
         latest=@{previousRegistryDigest=$PriorRegistryDigest;nextRegistryDigest=$RegistryDigest}}
     if($Cancellation){$Payload['cancellation']=$Cancellation}
@@ -4953,52 +5109,60 @@ print('FORTIS_PUBLISHER_MOUNT_SHA256=' + reviewed_mount_digest())
 
 # Owner-provisioned immutable machine PowerShell identity: fixed Docker volume
 # only, absent in all legacy Complete release records. No secret in Repo/argv.
-function Read-MachinePowerShellVolume {
+function Read-ReleaseHandoffFlag {
+    param($Runtime)
+    if($null -eq $Runtime){throw 'RELEASE_HANDOFF_RUNTIME_INVALID'}
+    $Value=if($Runtime -is [Collections.IDictionary]){$Runtime['releaseHandoff']}
+        else{$P=$Runtime.PSObject.Properties['releaseHandoff'];if($P){$P.Value}}
+    if($null -eq $Value){return $false}
+    if($Value -isnot [bool] -or -not $Value){throw 'RELEASE_HANDOFF_RUNTIME_INVALID'}
+    return $true
+}
+function Read-MachinePowerShellBinding {
     param($Record)
     if($null -eq $Record){throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'}
-    if($Record -is [Collections.IDictionary]){
-        if(-not $Record.Contains('machinePowerShellVolume')){return ''}
-        $Value=$Record['machinePowerShellVolume']
-    } else {
-        $Prop=$Record.PSObject.Properties['machinePowerShellVolume']
-        if($null -eq $Prop){return ''}
-        $Value=$Prop.Value
+    $Fields=@{}
+    foreach($Name in @('machinePowerShellVolume','machinePowerShellDigest','machineMaterialNonce')){
+        if($Record -is [Collections.IDictionary]){
+            $Value=if($Record.Contains($Name)){$Record[$Name]}else{''}
+        }else{
+            $Prop=$Record.PSObject.Properties[$Name]
+            $Value=if($null -ne $Prop){$Prop.Value}else{''}
+        }
+        if($Value -isnot [string]){throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'}
+        $Fields[$Name]=$Value
     }
-    if($Value -isnot [string] -or
-       $Value -cnotin @('','fortis-r7-machine-powershell')){
+    $V=$Fields.machinePowerShellVolume;$D=$Fields.machinePowerShellDigest;$N=$Fields.machineMaterialNonce
+    if($V -ceq ''){
+        if($N -cne ''){throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'}
+    }elseif($V -ceq 'fortis-r7-machine-powershell'){
+        if($N -cne ''){throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'}
+    }elseif($N -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+           $V -cne ('fortis-r7-machine-powershell-'+$N.Replace('-',''))){
         throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'
     }
-    return [string]$Value
-}
-function Read-MachinePowerShellDigest {
-    param($Record)
-    $Volume=Read-MachinePowerShellVolume $Record
-    if($Record -is [Collections.IDictionary]){
-        if(-not $Record.Contains('machinePowerShellDigest')){
-            if($Volume){throw 'RELEASE_MACHINE_POWERSHELL_DIGEST_MISSING'}
-            return ''
-        }
-        $Value=$Record['machinePowerShellDigest']
-    } else {
-        $Prop=$Record.PSObject.Properties['machinePowerShellDigest']
-        if($null -eq $Prop){
-            if($Volume){throw 'RELEASE_MACHINE_POWERSHELL_DIGEST_MISSING'}
-            return ''
-        }
-        $Value=$Prop.Value
-    }
-    if($Value -isnot [string] -or
-       ($Volume -and $Value -cnotmatch '^[0-9a-f]{64}$') -or
-       (-not $Volume -and $Value -cne '')){
+    if($V -and -not $D){throw 'RELEASE_MACHINE_POWERSHELL_DIGEST_MISSING'}
+    if(($V -and $D -cnotmatch '^[0-9a-f]{64}$') -or (-not $V -and $D -cne '')){
         throw 'RELEASE_MACHINE_POWERSHELL_DIGEST_INVALID'
     }
-    return [string]$Value
+    return [ordered]@{volume=$V;digest=$D;nonce=$N}
+}
+function Read-MachinePowerShellVolume {param($Record) return (Read-MachinePowerShellBinding $Record).volume}
+function Read-MachinePowerShellDigest {param($Record) return (Read-MachinePowerShellBinding $Record).digest}
+function Assert-MachinePowerShellBindingEqual {
+    param($Left,$Right)
+    if(-not (Same-Json (Read-MachinePowerShellBinding $Left) (Read-MachinePowerShellBinding $Right))){
+        throw 'RELEASE_MACHINE_POWERSHELL_BINDING_CHANGED'
+    }
 }
 function Image-MachinePowerShell-Preflight {
-    param([string]$ImageId)
+    param([string]$ImageId,[string]$Name='fortis-r7-machine-powershell')
     # Verify all six files in the owner-provisioned Docker volume offline,
     # as the exact service UID; never copy/print key, bearer, CA or cert.
-    $Name='fortis-r7-machine-powershell'
+    # Name is internal, derived from a validated binding or the legacy first opt-in.
+    if($Name -cnotmatch '^fortis-r7-machine-powershell(?:-[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})?$'){
+        throw 'RELEASE_MACHINE_POWERSHELL_RECORD_INVALID'
+    }
     Assert-Volume $Name
     Assert-OnlyWriter $Name
     $Code=@'
@@ -5013,7 +5177,7 @@ print('FORTIS_MACHINE_POWERSHELL_MOUNT_SHA256=' + reviewed_machine_mount_digest(
     $Args=@('run','--rm','--pull=never','--network','none','--read-only',
         '--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true',
         '--pids-limit','32','--memory','128m',
-        '--mount',('type=volume,source='+$Name+',target=/run/fortis-machine-powershell,readonly'),
+        '--mount',('type=volume,source='+$Name+',target=/run/fortis-machine-powershell,readonly,volume-nocopy'),
         '--entrypoint','python',$ImageId,'-I','-B','-c',$Wrapper)
     $Result=Private-Process $Args ''
     if($Result -cnotmatch '^FORTIS_MACHINE_POWERSHELL_MOUNT_SHA256=([0-9a-f]{64})$'){
@@ -5026,6 +5190,94 @@ print('FORTIS_MACHINE_POWERSHELL_MOUNT_SHA256=' + reviewed_machine_mount_digest(
 # The reader activation volume is immutable per nonce so a new source image
 # never requires rewriting the still-live Gateway's previous profile. Both
 # mount destinations remain fixed, read-only and separately provisioned.
+function Read-MachineMaterialAdoption {
+    param($Source,$Proposal,[string]$Nonce)
+    # This is a private input to the existing owner enrollment/Check chain,
+    # never a new authority or runtime opt-in. The existing proposal and
+    # final merge lineage remain independently validated by the Registry.
+    if(-not $MachineMaterialAdoptionRecord -or
+       $MachineMaterialAdoptionSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+       $Nonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'
+    }
+    $Path=[IO.Path]::GetFullPath($MachineMaterialAdoptionRecord)
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Spec=Read-Private $Path
+    $Fields=@('schema','sourceRecordDigest','predecessorImage','predecessorVolume','predecessorDigest',
+        'predecessorExecutorSha','successorVolume','successorDigest','successorExecutorSha',
+        'machineMaterialNonce','proposalHeadSha','proposalBaseSha','reviewedSourceSha','reviewedImage')
+    if($Hash -cne $MachineMaterialAdoptionSha256 -or
+       @(Compare-Object @($Spec.PSObject.Properties.Name|Sort-Object) @($Fields|Sort-Object) -CaseSensitive).Count){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'
+    }
+    foreach($Field in $Fields){
+        if($Spec.$Field -isnot [string]){throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'}
+    }
+    $Old=Read-MachinePowerShellBinding $Source.runtime
+    $New=Read-MachinePowerShellBinding @{machinePowerShellVolume=$Spec.successorVolume
+        machinePowerShellDigest=$Spec.successorDigest;machineMaterialNonce=$Spec.machineMaterialNonce}
+    if($Spec.schema -cne 'fortis-machine-material-adoption-v1' -or
+       $Old.volume -cne 'fortis-r7-machine-powershell' -or $Old.nonce -or
+       $Spec.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+       $Spec.predecessorImage -cne $Source.runtime.image -or
+       $Spec.predecessorVolume -cne $Old.volume -or $Spec.predecessorDigest -cne $Old.digest -or
+       $Spec.predecessorExecutorSha -cne '3a455fd34c9b442e3480729b377680a895c5399c' -or
+       $Spec.successorExecutorSha -cne '1a8feb42d72cfc75070b9e204df0fc8bef9a42c5' -or
+       $New.nonce -cne $Nonce -or $New.digest -ceq $Old.digest -or
+       $Spec.proposalHeadSha -cnotmatch '^[0-9a-f]{40}$' -or $Spec.proposalBaseSha -cnotmatch '^[0-9a-f]{40}$' -or
+       $Spec.proposalHeadSha -cne $Proposal.headSha -or $Spec.proposalBaseSha -cne $Proposal.baseSha -or
+       $Spec.reviewedSourceSha -cnotin @($Proposal.headSha,$SourceSha) -or
+       $Spec.reviewedImage -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+       ($Spec.reviewedSourceSha -ceq $SourceSha -and $Spec.reviewedImage -cne $script:Image)){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_LINEAGE_CHANGED'
+    }
+    # For postmerge Check the existing independently validated proposal and
+    # sync lineage bind SourceSha to the real merge; the original preview
+    # image is retained, and the final candidate is independently validated.
+    foreach($Pair in @(@($Spec.reviewedImage,$Spec.reviewedSourceSha),@($script:Image,$SourceSha))){
+        $Info=@(Docker-Json @('image','inspect',$Pair[0]))[0]
+        if($Info.Id -cne $Pair[0] -or $Info.Config.Labels.'org.opencontainers.image.revision' -cne $Pair[1]){
+            throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_IMAGE_CHANGED'
+        }
+    }
+    Assert-Volume $New.volume
+    Assert-ReleaseVolumeHolders @($New.volume) @() 'RELEASE_MACHINE_MATERIAL_SUCCESSOR_HOLDER_CHANGED'
+    if((Image-MachinePowerShell-Preflight -ImageId $Source.runtime.image -Name $Old.volume) -cne $Old.digest -or
+       (Image-MachinePowerShell-Preflight -ImageId $Spec.reviewedImage -Name $New.volume) -cne $New.digest -or
+       (Image-MachinePowerShell-Preflight -ImageId $script:Image -Name $New.volume) -cne $New.digest){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_DIGEST_CHANGED'
+    }
+    $Code=@'
+import json,sys
+from pathlib import Path
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.powershell_owner_mount import verify_machine_material_successor
+from fortis_approvals.r7_unified_candidate import ACTOR
+p=json.load(sys.stdin)
+d=verify_machine_material_successor(expected_actor=ACTOR,predecessor_root=Path('/predecessor-machine'),
+    predecessor_sha=p['oldSha'],predecessor_digest=p['oldDigest'],successor_digest=p['newDigest'])
+print('FORTIS_MACHINE_MATERIAL_SUCCESSOR_SHA256='+d)
+'@
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only',
+        '--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true',
+        '--pids-limit','32','--memory','128m',
+        '--mount',('type=volume,source='+$Old.volume+',target=/predecessor-machine,readonly,volume-nocopy'),
+        '--mount',('type=volume,source='+$New.volume+',target=/run/fortis-machine-powershell,readonly,volume-nocopy'),
+        '--entrypoint','python',$script:Image)
+    $Encoded=Code64 $Code
+    $Wrapper="import base64;exec(compile(base64.b64decode('$Encoded'),'<machine-material-successor>','exec'))"
+    $Result=Private-Process ($Args+@('-I','-B','-c',$Wrapper)) (ConvertTo-Json -Compress @{
+        oldSha=$Spec.predecessorExecutorSha;oldDigest=$Old.digest;newDigest=$New.digest})
+    if($Result -cne ('FORTIS_MACHINE_MATERIAL_SUCCESSOR_SHA256='+$New.digest) -or
+       (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Hash -or
+       (Get-FileHash -LiteralPath $Source.path -Algorithm SHA256).Hash -ine $Source.hash){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_CHANGED'
+    }
+    Assert-ReleaseVolumeHolders @($New.volume) @() 'RELEASE_MACHINE_MATERIAL_SUCCESSOR_HOLDER_CHANGED'
+    return [ordered]@{inputHash=$Hash;spec=$Spec;candidateImage=$script:Image;candidateSourceSha=$SourceSha
+        predecessor=$Old;successor=$New}
+}
+
 function Read-RegistryMountBinding {
     param($Record)
     if($null -eq $Record){throw 'RELEASE_REGISTRY_RECORD_INVALID'}
@@ -5368,7 +5620,7 @@ print(json.dumps(result,separators=(',',':'),sort_keys=True))
     return $Result
 }
 function Read-PairedGatewayMaterial {
-    param($Source,[switch]$Ordinary,[string]$DeliveryProofBase64='')
+    param($Source,[switch]$Ordinary,[string]$DeliveryProofBase64='',$Handoff=$null,[switch]$CaptureHistory,$PreparedRoot=$null)
     $OldReader=$Source.runtime.registryReaderVolume
     $Reader=$script:RegistryReaderVolume+'-prepared'
     foreach($V in @($OldReader,$Reader,$script:RegistryReaderVolume,$Source.runtime.stateVolume)){Assert-Volume $V}
@@ -5390,10 +5642,15 @@ if p['deliveryProofBase64']:
     sc.need(len(raw)<=262144 and sc.canonical(proof).encode()==raw,'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
 actual=_installed_policy_source_digest()
 if actual!=p['sourceDigest']:raise RuntimeError('BOOTSTRAP_GATEWAY_SOURCE_CHANGED')
+capture={} if p.get('captureHistory') else None
 result=reviewed_bootstrap_gateway(expected_release_nonce=p['nonce'],expected_source_digest=actual,
     incumbent_nonce=p['oldNonce'],incumbent_source_digest=p['oldSourceDigest'],
-    incumbent_profile_digest=p['oldProfileDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),ordinary=p['ordinary'],delivery_proof=proof)
-print(json.dumps({'material':result,'finalRoot':inspect_bootstrap_empty_profile_target()},sort_keys=True,separators=(',',':')))
+    incumbent_profile_digest=p['oldProfileDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),ordinary=p['ordinary'],delivery_proof=proof,check_handoff=p.get('handoff'),history_capture=capture)
+if p.get('preparedRoot') is not None:
+    inspect_bootstrap_empty_profile_target(Path('/run/r7-registry-reader'),resume_identity=p['preparedRoot'])
+out={'material':result,'finalRoot':inspect_bootstrap_empty_profile_target()}
+if capture is not None:out['historyPrefix']=capture
+print(json.dumps(out,sort_keys=True,separators=(',',':')))
 '@
     $GatewayArgs=@('run','--rm','-i','--pull=never','--network','none','--read-only',
         '--user','10001:10001','--cap-drop','ALL','--security-opt','no-new-privileges:true',
@@ -5403,8 +5660,8 @@ print(json.dumps({'material':result,'finalRoot':inspect_bootstrap_empty_profile_
         '--mount',('type=volume,source='+$script:RegistryReaderVolume+',target=/target,readonly,volume-nocopy'),
         '--mount',('type=volume,source='+$Source.runtime.stateVolume+',target=/source,readonly,volume-nocopy'),
         $script:Image)
-    $GatewayInput=ConvertTo-Json -Compress @{nonce=$script:RegistryBoundReleaseNonce;sourceDigest=$script:RegistryGatewaySourceDigest
-        oldNonce=$Source.runtime.registryReleaseNonce;oldSourceDigest=$OldSourceDigest;oldProfileDigest=$Source.runtime.registryProfileDigest;ordinary=[bool]$Ordinary;deliveryProofBase64=$DeliveryProofBase64}
+    $GatewayInput=ConvertTo-Json -Depth 25 -Compress @{nonce=$script:RegistryBoundReleaseNonce;sourceDigest=$script:RegistryGatewaySourceDigest
+        oldNonce=$Source.runtime.registryReleaseNonce;oldSourceDigest=$OldSourceDigest;oldProfileDigest=$Source.runtime.registryProfileDigest;ordinary=[bool]$Ordinary;deliveryProofBase64=$DeliveryProofBase64;handoff=$Handoff;captureHistory=[bool]$CaptureHistory;preparedRoot=$PreparedRoot}
     $GatewayRead=(Python-Code $GatewayArgs $GatewayCode $GatewayInput)|ConvertFrom-Json
     return $GatewayRead
 }
@@ -5728,13 +5985,13 @@ print(json.dumps({'checked':checked,'compatibilityDigest':bootstrap_compatibilit
     $null=Read-BootstrapOwnerReviewProof $BootstrapReviewProofRecord $Pair
     return $Pair
 }
-function Read-OrdinarySuccessorSource {
-    param($Source,[switch]$PublicationRecovery,[switch]$Frozen,[string[]]$CandidateIds=@())
+function Read-OrdinaryCompleteSourceRecord {
+    param($Source)
     $P=$Source.runtime
     $Release=Read-Private $Source.path
     $Primary=Read-Private $PrimaryPointer
     if(-not (Test-SuccessorLatestDelivery $P.registryDelivery) -or
-       -not $ConfirmWorkerQuiescent -or $Release.schema -cne 'fortis-extension-release-v1' -or
+       $Release.schema -cne 'fortis-extension-release-v1' -or
        $Release.phase -cne 'Complete' -or $Release.activated -ne $true -or $Release.probesPassed -ne $true -or
        (Read-Private $Pointer).record -cne $Source.path -or $Primary.sourceRecord -cne $Source.path -or
        $Primary.sourceHash -ine $Source.hash -or -not (Same-Json $Primary.runtime $P) -or
@@ -5742,10 +5999,23 @@ function Read-OrdinarySuccessorSource {
        -not (Same-Json $Release.runtime.registryDelivery $P.registryDelivery)){
         throw 'RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'
     }
+    return $Release
+}
+function Read-OrdinarySuccessorSource {
+    param($Source,[switch]$PublicationRecovery,[switch]$Frozen,[string[]]$CandidateIds=@())
+    if(-not $ConfirmWorkerQuiescent){throw 'RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'}
+    $P=$Source.runtime
+    $Release=Read-OrdinaryCompleteSourceRecord $Source
     # The first installed latest-pin release carries this exact paired
     # receiver record; later ordinary handovers retain the same binding.
     $Receiver=$Release.bootstrapReceiver
     $G=Container $P.pilotId;$R=Container $Receiver.id
+    if($script:TypedHandoff -or $script:TypedPreparation){
+        foreach($Row in @($G,$R)){
+            if(-not $Row.PSObject.Properties['ExecIDs']){throw 'RELEASE_DOCKER_EXEC_OBSERVATION_UNKNOWN'}
+            if($null -ne $Row.ExecIDs -and @($Row.ExecIDs).Count){throw 'RELEASE_DOCKER_EXEC_ACTIVE'}
+        }
+    }
     if(($Frozen -and ($G.State.Status -cne 'exited' -or $R.State.Status -cne 'exited' -or
         $G.HostConfig.RestartPolicy.Name -cne 'no' -or $R.HostConfig.RestartPolicy.Name -cne 'no')) -or
        ($PublicationRecovery -and ($G.State.Status -cnotin @('running','exited') -or
@@ -5762,12 +6032,12 @@ function Read-OrdinarySuccessorSource {
         # its restart. This is structural readback for the publisher only.
         if($R.Config.Labels.'org.opencontainers.image.revision' -cne $Commit){throw 'RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'}
         if($R.HostConfig.RestartPolicy.Name -ceq 'no'){
-            Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'writer' $Commit -Status $R.State.Status -LatestPin
+            Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'writer' $Commit -Status $R.State.Status -LatestPin -HandoffPeer:(Read-ReleaseHandoffFlag $P)
         }else{
-            Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'source' $Commit -Status $R.State.Status -LatestPin
+            Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'source' $Commit -Status $R.State.Status -LatestPin -HandoffPeer:(Read-ReleaseHandoffFlag $P)
         }
     }else{
-        Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'writer' $Commit -Status running -LatestPin -Accepted
+        Assert-CorrectiveRegistryContainer $R $P.registryReleaseNonce $Receiver.image $Receiver.profileDigest 'writer' $Commit -Status running -LatestPin -Accepted -HandoffPeer:(Read-ReleaseHandoffFlag $P)
     }
     Assert-CorrectiveTargetHolders $P.registryReleaseNonce @($G.Id,$R.Id)
     Assert-OperationalMaintenanceHolders $Source (@($G.Id,$R.Id)+$CandidateIds) 'RELEASE_SUCCESSOR_ORDINARY_SOURCE_CHANGED'
@@ -5790,7 +6060,7 @@ function Read-OrdinarySuccessorSource {
 # ordinary live begin route. New roots must already be owner-provisioned.
 function Invoke-ExpandingRegistryHelper {
     param($Source,$Spec,$Authorization,$Normal,$Artifacts,$Roots,
-          [ValidateSet('Check','State','Registry','Preview')][string]$Role,$First=$null,[switch]$VerifyOnly,$Receipt=$null)
+          [ValidateSet('Check','State','Registry','Preview')][string]$Role,$First=$null,[switch]$VerifyOnly,$Receipt=$null,[string]$MachineAdoptionDigest='')
     $OldId=$Source.runtime.registryReleaseNonce.Replace('-','')
     $Id=$Authorization.targetNonce.Replace('-','')
     $ImageId='sha256:'+$Artifacts.registry
@@ -5834,6 +6104,7 @@ function Invoke-ExpandingRegistryHelper {
     $OldProfile=(Read-Private $Source.path).bootstrapReceiver.profileDigest
     $Payload=@{role=$Role;spec=$Spec;authorization=$Authorization;normal=$Normal;artifacts=$Artifacts
         roots=$Roots;first=$First;verifyOnly=[bool]$VerifyOnly;profile=$OldProfile;sourceReceipt=$Receipt}
+    if($MachineAdoptionDigest){$Payload.machineAdoptionDigest=$MachineAdoptionDigest}
     $Code=@'
 import json,sys
 from pathlib import Path
@@ -5845,7 +6116,8 @@ from fortis_approvals.integrations.registry_contracts import semantic_contract a
 p=json.load(sys.stdin);s=p['spec'];a=p['authorization']
 if p['role'] in ('Check','Preview'):
     if p['role']=='Preview':
-        r=preview_expanding_registry(p['profile'],normal=p['normal'],spec=s,gateway=p['first'])
+        r=preview_expanding_registry(p['profile'],normal=p['normal'],spec=s,gateway=p['first'],
+            machine_material_adoption_digest=p.get('machineAdoptionDigest'))
     else:
         r=inspect_expanding_registry(p['profile'],normal=p['normal'],
         review_digest=s['reviewDigest'],evidence_digest=s['evidenceDigest'],
@@ -5954,7 +6226,7 @@ function Read-ExpandingGatewayReturnProof {
         companionDigest=$Spec.companionDigest;configurationDigest=$(if($Runtime){$script:R.configurationDigest}else{'0'*64})
         targetPresent=[bool]$TargetPresent;preserveUncertainIds=@(foreach($Id in $Receipt.summary.uncertainRequestIds){$Id})
         preserveClaimedIds=@(foreach($Id in $Receipt.summary.native.preservedClaimedIds){$Id})}
-    if($Auth.schemaVersion -eq 2){$Payload.deliverySync=$Spec.deliverySync}
+    if($Auth.schemaVersion -in @(2,3)){$Payload.deliverySync=$Spec.deliverySync}
     return (State-Helper $Payload $Mounts)
 }
 # The expanding route compares JSON object values, not member insertion
@@ -6016,23 +6288,24 @@ function Save-ExpandingPreparedAttempt {
     $script:R=Read-Private $script:RecordPath
 }
 
-# Read the exact #298 compiled admission without installing authority or starting
-# a listener. The original image compiles in tmpfs; actual Core is mounted RO.
+# Read the exact incumbent compiled admission without installing authority or
+# starting a listener. The incumbent image compiles in tmpfs; actual Core is
+# mounted RO. The historical #298 first-edge pins remain checked for v1.
 function Read-EnrollmentAdmission {
     param($Source)
     $P=$Source.runtime
     $Rows=Read-OrdinarySuccessorSource $Source
     $Publication=(Read-SuccessorPublication $Source).anchor
-    if($P.image -cne 'sha256:944cdd191e92b34828be81a68b92f2003056bd98e5f31503c36eb52aa56d8be4' -or
+    if($P.image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
        $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
        $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL'){
         throw 'RELEASE_ADMISSION_SOURCE_CHANGED'
     }
     $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
     Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Publication
-    if($Live.registryCheckpoint.sourceRevision -ne 11 -or
-       $Live.registryCheckpoint.sourceCursor -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
-       $Live.sourceDelivery.policyAuthorityDigest -cne 'bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'){
+    if($Live.registryCheckpoint.sourceRevision -lt 11 -or
+       $Live.registryCheckpoint.sourceCursor -cnotmatch '^[0-9a-f]{40}$' -or
+       $Live.sourceDelivery.policyAuthorityDigest -cnotmatch '^[0-9a-f]{64}$'){
         throw 'RELEASE_ADMISSION_SOURCE_CHANGED'
     }
     $Before=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
@@ -6106,12 +6379,57 @@ def project(current,context,semantic,history,expected):
 
 class ReplayComplete(Exception):pass
 
-def compile_admission(reader,history,expected,*,region,organizations,project_key,github_pilot,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,owner_ready):
+def compile_admission(reader,history,expected,*,region,organizations,project_key,github_pilot,extensions,release_nonce,publisher_profile,publisher_grant,machine_shell,owner_ready,incumbent_core=Path('/incumbent/private/approvals.sqlite')):
     result={}
     def capture(self,*,core,portal,incumbent_choices,incumbent_scope,**kwargs):
         owner_ready(portal.auth.owner)
         current=PolicyAdmission(core,incumbent_choices,scope_binding=incumbent_scope)
-        result['admission']=project(current,self.context,self.semantic,history['witness'],expected)
+        if history['schemaVersion']==1:
+            result['admission']=project(current,self.context,self.semantic,history['witness'],expected)
+        else:
+            from fortis_approvals.extensions.owner_policy_r7_v2 import reviewed_mirror_v1_previous_scope
+            from fortis_approvals.extensions.composite_authority import ContextAdmission,project_enrollment_review_authority
+            from fortis_approvals.extensions.merge_register import MergeRegisterAdapter,TransportMergeRegisterBinding
+            from fortis_approvals.extensions.semantic_enrollment import OwnerPrincipalAuth
+            # The scratch owner database has no enrolled credential. Reuse
+            # the already required RO incumbent owner proof, never copy or
+            # enroll a credential in scratch. The owner principal remains
+            # separate from machine authentication.
+            sc.need(type(core.auth) is OwnerPrincipalAuth,'ADMISSION_REPLAY_OWNER_CHANGED')
+            def incumbent_owner(name):
+                sc.need(name==portal.auth.owner,'ADMISSION_REPLAY_OWNER_CHANGED')
+                owner_ready(name)
+                return True
+            core.auth=OwnerPrincipalAuth(core.auth.machine,owners={portal.auth.owner:self.owner_principal},
+                                         active_owner=incumbent_owner)
+            # Reproduce the actual reviewed install's release adapter binding
+            # before replay. No provider invocation or live policy installation.
+            provider=self.build_native_provider(kwargs['native']['adapter'])
+            admission=ContextAdmission(core,self.context,guard=self.provider_guard)
+            binding=TransportMergeRegisterBinding(provider=provider,registry=self.transport,
+                admission=admission.admit,effect_guard=self.effect_guard,gate=self.gate,
+                policy_authority_digest=self.successor_digest)
+            merge=MergeRegisterAdapter(binding=binding);binding.adapter=merge;merge.core=core
+            core.adapters['release']=merge
+            evidence=reader._policy_history
+            with closing(sqlite3.connect(Path(incumbent_core).absolute().as_uri()+'?mode=ro',uri=True)) as db:
+                db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+                prior,_,_=evidence.restore_enrollment(core,db,current=current,
+                    previous_scope=reviewed_mirror_v1_previous_scope(incumbent_scope,all_methods=True),
+                    predecessor=kwargs.get('registry_predecessor'),release_active=True)
+            admitted=prior.incumbent
+            preimage={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL']
+                          for k,v in sorted(admitted.baseline.items(),key=lambda row:repr(row[0]))],
+                      'choices':[[list(k),sorted(v)] for k,v in sorted(admitted.choices.items())],
+                      'scope':admitted.scope_binding}
+            review=sc.loads_strict(evidence.expansion._review)
+            result['admission']=project_enrollment_review_authority(preimage,
+                expected_predecessor_digest=admitted.sha,
+                previous_context=evidence.expansion.previous_context,
+                previous_semantic=evidence.expansion.previous_semantic,
+                enrollment=self.context,semantic=self.semantic,
+                **({'review':review} if review['schemaVersion']==3 else {}))
+            sc.need(sc.digest(result['admission'])==expected,'ADMISSION_REPLAY_SUCCESSOR_CHANGED')
         raise ReplayComplete()
     original_startup=ReviewedRegistrySuccessor.verify_startup
     original_install=ReviewedRegistrySuccessor.install
@@ -6142,8 +6460,8 @@ def main():
     p=sc.loads_strict(sys.stdin.buffer.read(262145))
     sc.need(os.getresuid()==(10001,)*3 and os.getresgid()==(10001,)*3 and os.statvfs('/').f_flag & os.ST_RDONLY,
             'ADMISSION_REPLAY_PROCESS_SCOPE')
-    source='a4063674e5ec10ad35fa8345e81a4d527901762dd59502aaf030fbea49b6d8d9'
-    expected='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a'
+    source=p['sourceDigest'];expected=p['authorityDigest']
+    sc.hex_id(source,64);sc.hex_id(expected,64)
     sc.need(server._installed_policy_source_digest()==source,'ADMISSION_REPLAY_IMAGE_CHANGED')
     mounts._check_owner_readonly_mount(Path('/incumbent'))
     loaded=mounts._load_sealed_registry_reader(mounts.MOUNT,p['nonce'],source)
@@ -6151,8 +6469,13 @@ def main():
     reader,profile,_=loaded
     composition=sc.loads_strict(reader._successor_config._raw)
     history=sc.loads_strict(reader._policy_history._raw)
-    sc.need(composition['successorDigest']==expected and composition['transition'] is False and
-            'enrollmentEdge' not in composition and history['schemaVersion']==1,'ADMISSION_REPLAY_SCOPE_CHANGED')
+    expanded='enrollmentEdge' in composition
+    sc.need(composition['successorDigest']==expected and composition['schemaVersion']==3
+            and history['schemaVersion'] in ((2,3) if expanded else (1,))
+            and (expanded or (composition['transition'] is False
+                  and source=='a4063674e5ec10ad35fa8345e81a4d527901762dd59502aaf030fbea49b6d8d9'
+                  and expected=='bbef4725a8dfe1be78cb2b1a5603af79d33c8d96d40af03dc50ffd8f5a44b53a')),
+            'ADMISSION_REPLAY_SCOPE_CHANGED')
     env=p['environment']
     sc.need(type(env) is dict and len(env)<=60 and all(k.startswith('FORTIS_') and type(v) is str and len(v)<=65536 for k,v in env.items()),'ADMISSION_REPLAY_ENV_CHANGED')
     for k in list(os.environ):
@@ -6202,6 +6525,7 @@ if __name__=='__main__':main()
 '@
     $Read=(Python-Code $Args $Code (ConvertTo-BoundedReleaseJson @{nonce=$P.registryReleaseNonce
         profileDigest=$P.registryProfileDigest;normal=$Publication.record;environment=$Environment
+        sourceDigest=(Image-Registry-Source-Digest -ImageId $P.image);authorityDigest=$Live.sourceDelivery.policyAuthorityDigest
         publisherMounted=[bool]$PublisherVolume;machineMounted=[bool]$MachineVolume}))|ConvertFrom-Json
     $After=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
     if($Read.result -cne 'INCUMBENT_ADMISSION_READ_ONLY' -or $Read.deploymentAuthorized -ne $false -or
@@ -6227,7 +6551,7 @@ function Read-ExpandingPremergeInput {
     $Old=@(Docker-Json @('image','inspect',$Source.runtime.image))[0]
     $NewR=@(Docker-Json @('image','inspect',$SuccessorRegistryImage))[0]
     $NewG=@(Docker-Json @('image','inspect',$script:Image))[0]
-    if($Old.Config.Labels.'org.opencontainers.image.revision' -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
+    if($Old.Config.Labels.'org.opencontainers.image.revision' -cnotmatch '^[0-9a-f]{40}$' -or
        $Rows.receiver.profileDigest -cne $SuccessorRegistryProfileSha256 -or
        $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
        $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL' -or
@@ -6247,10 +6571,6 @@ function Read-ExpandingPremergeInput {
        (Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)){
         throw 'RELEASE_PUBLISHER_SOURCE_MATERIAL_CHANGED'
     }
-    if((Read-MachinePowerShellVolume $Source.runtime) -and
-       (Image-MachinePowerShell-Preflight -ImageId $script:Image) -cne (Read-MachinePowerShellDigest $Source.runtime)){
-        throw 'RELEASE_MACHINE_POWERSHELL_SOURCE_MATERIAL_CHANGED'
-    }
     $Path=[IO.Path]::GetFullPath($EnrollmentPreviewRecord)
     $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
     $Spec=Read-Private $Path
@@ -6264,7 +6584,7 @@ function Read-ExpandingPremergeInput {
         $ExpectedSource=$Edges[-1].observation.mergeSha
     }
     if($Hash -ine $EnrollmentPreviewSha256 -or $Spec.schema -cnotin @('fortis-first-enrollment-preview-v1','fortis-first-enrollment-preview-v2') -or
-       $ExpectedSource -cne $SourceSha -or $ExpectedBase -cne $Old.Config.Labels.'org.opencontainers.image.revision' -or
+       $ExpectedSource -cne $SourceSha -or $ExpectedBase -cnotmatch '^[0-9a-f]{40}$' -or
        $Spec.enrollment.sourceDigest -cne (Image-Registry-Source-Digest -ImageId $script:Image)){
         throw 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
     }
@@ -6278,6 +6598,15 @@ function Read-ExpandingPremergeInput {
     }
     $Spec | Add-Member -NotePropertyName incumbentAdmission -NotePropertyValue $Admission.incumbentAdmission
     $Nonce=$RegistryReleaseNonce
+    $MachineAdoption=$null
+    if($MachineMaterialAdoptionRecord){
+        $MachineAdoption=Read-MachineMaterialAdoption $Source $Spec.proposal $Nonce
+    }else{
+        if((Read-MachinePowerShellVolume $Source.runtime) -and
+           (Image-MachinePowerShell-Preflight -ImageId $script:Image -Name (Read-MachinePowerShellVolume $Source.runtime)) -cne (Read-MachinePowerShellDigest $Source.runtime)){
+            throw 'RELEASE_MACHINE_POWERSHELL_SOURCE_MATERIAL_CHANGED'
+        }
+    }
     if($Nonce -ceq $Source.runtime.registryReleaseNonce){throw 'RELEASE_EXPANDING_PREMERGE_NONCE_REUSED'}
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
     Assert-NativeRepoRead
@@ -6285,7 +6614,9 @@ function Read-ExpandingPremergeInput {
     $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
     $Auth=@{targetNonce=$Nonce;sourceSha=$SourceSha}
     $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec $Auth $null $null $Artifacts -First $Publication.record -Preview
-    $Registry=Invoke-ExpandingRegistryHelper $Source $Spec $Auth $Publication.record $Artifacts $null Preview -First $Gateway
+    $MachineAdoptionDigest=if($MachineAdoption){$MachineAdoption.inputHash}else{''}
+    $Registry=Invoke-ExpandingRegistryHelper $Source $Spec $Auth $Publication.record $Artifacts $null Preview -First $Gateway -MachineAdoptionDigest $MachineAdoptionDigest
+    Assert-ReviewedMachineMaterialInput $Registry.reviewContent $MachineAdoption
     $Roots=@{gateway=$Gateway.root;registry=$Registry.roots.registry;state=$Registry.roots.state;backup=$Registry.roots.backup
         validator=$Registry.roots.validator;socket=$Registry.roots.socket;evidence=$Registry.roots.evidence}
     $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
@@ -6308,11 +6639,13 @@ function Read-ExpandingPremergeInput {
         throw 'RELEASE_EXPANDING_PREMERGE_SOURCE_CHANGED'
     }
     $null=Read-OrdinarySuccessorSource $Source
-    return [ordered]@{schema='fortis-first-enrollment-preview-readback-v1';inputHash=$Hash.ToLowerInvariant()
+    $PreviewResult=[ordered]@{schema='fortis-first-enrollment-preview-readback-v1';inputHash=$Hash.ToLowerInvariant()
         sourceRecordDigest=$Source.hash.ToLowerInvariant();normalDigest=$Publication.digest;admissionRecordHash=$AdmissionHash.ToLowerInvariant();artifacts=$Artifacts;roots=$Roots
         targetNonce=$Nonce;reviewContent=$Registry.reviewContent;reviewContentDigest=$Registry.reviewContentDigest
         authorityWitness=$Gateway.authorityWitness;companionDigest=$Gateway.companionDigest;enrollment=$Gateway.enrollment
         peerKeyDigest=$Spec.peerKeyDigest;frameKeyDigest=$Spec.frameKeyDigest;deploymentAuthorized=$false}
+    if($MachineAdoption){$PreviewResult['machineMaterialAdoption']=$MachineAdoption}
+    return $PreviewResult
 }
 
 function Read-ExpandingCompatibility {
@@ -6322,7 +6655,7 @@ function Read-ExpandingCompatibility {
     $OldImage=@(Docker-Json @('image','inspect',$Source.runtime.image))[0]
     $NewR=@(Docker-Json @('image','inspect',$SuccessorRegistryImage))[0]
     $NewG=@(Docker-Json @('image','inspect',$script:Image))[0]
-    if($OldImage.Config.Labels.'org.opencontainers.image.revision' -cne 'a15358777a5a240ebe570baab43e26e31d6f3a46' -or
+    if($OldImage.Config.Labels.'org.opencontainers.image.revision' -cnotmatch '^[0-9a-f]{40}$' -or
        $Rows.receiver.profileDigest -cne $SuccessorRegistryProfileSha256 -or
        $Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
        $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL' -or
@@ -6351,6 +6684,11 @@ function Read-ExpandingCompatibility {
     $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
     $Registry=Invoke-ExpandingRegistryHelper $Source $Spec @{targetNonce=$Nonce;sourceSha=$SourceSha} $Publication.record $Artifacts $null Check -Receipt $Receipt
     $Review=$Registry.review
+    $MachineAdoption=$null
+    if($MachineMaterialAdoptionRecord){
+        $MachineAdoption=Read-MachineMaterialAdoption $Source $Review.proposal $Nonce
+    }
+    Assert-ReviewedMachineMaterialInput $Review $MachineAdoption
     # The Registry has independently verified the original owner review and
     # actual merge evidence. Derive the exact delivery witness, not a caller
     # supplied replacement premerge witness.
@@ -6368,7 +6706,7 @@ function Read-ExpandingCompatibility {
         validator=$Registry.roots.validator;socket=$Registry.roots.socket;evidence=$Registry.roots.evidence}
     $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
     if(@($Identities|Select-Object -Unique).Count -ne $Roots.Count){throw 'RELEASE_EXPANDING_ROOT_ALIAS'}
-    $Auth=@{schemaVersion=2;attemptId=$(if($Stored){$Stored.authorization.attemptId}else{[Guid]::NewGuid().ToString('D')})
+    $Auth=@{schemaVersion=$(if($Review.schemaVersion -eq 3){3}else{2});attemptId=$(if($Stored){$Stored.authorization.attemptId}else{[Guid]::NewGuid().ToString('D')})
         sourceRecordDigest=$Source.hash.ToLowerInvariant();targetNonce=$Nonce
         targetGeneration=$(if($Stored){$Stored.authorization.targetGeneration}else{(Sha256-Utf8 ([Guid]::NewGuid().ToString('D')+[Guid]::NewGuid().ToString('D'))).ToLowerInvariant()})
         recordedAt=$(if($Stored){$Stored.authorization.recordedAt}else{[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()})
@@ -6376,6 +6714,7 @@ function Read-ExpandingCompatibility {
         reviewDigest=$Spec.reviewDigest;evidenceDigest=$Spec.evidenceDigest
         authorityWitnessDigest=$Review.authorityWitnessDigest;deliveryWitnessDigest=$Sync.deliveryWitnessDigest;predecessorAuthorityDigest=$Review.predecessorAuthorityDigest
         successorAuthorityDigest=$Review.successorAuthorityDigest}
+    if($Review.schemaVersion -eq 3){$Auth.predecessorEdge=$Review.predecessorEdge}
     if($Review.contextDigest -cne $Spec.enrollment.contextDigest -or $Review.semanticDigest -cne $Spec.enrollment.semanticDigest -or
        $Review.successorAuthorityDigest -cne $Spec.enrollment.authorityDigest -or $Registry.deploymentAuthorized -ne $false){
         throw 'RELEASE_EXPANDING_REVIEW_INPUT_CHANGED'
@@ -6397,11 +6736,44 @@ function Read-ExpandingCompatibility {
         normal=$Publication.record;authorization=$Auth;artifacts=$Artifacts;roots=$Roots
         registryProfile=$Registry.profile;registryProfileDigest=$Registry.profileDigest;review=$Review
         requestDigest=$Registry.requestDigest}
+    if($MachineAdoption){$Result['machineMaterialAdoption']=$MachineAdoption}
     if($Stored -and -not (Same-ExpandingJson $Stored $Result)){throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'}
     $script:ExpandingReceipt=$Receipt
     return $Result
 }
 
+function Assert-ReviewedMachineMaterialInput {
+    param($Review,$Adoption)
+    $Field=if($null -ne $Review){$Review.PSObject.Properties['machineMaterialAdoptionDigest']}else{$null}
+    if($Adoption){
+        if(-not $Field -or $Review.schemaVersion -ne 3 -or $Field.Value -isnot [string] -or
+           $Field.Value -cnotmatch '^[0-9a-f]{64}$' -or $Field.Value -cne $Adoption.inputHash){
+            throw 'RELEASE_MACHINE_MATERIAL_REVIEW_CHANGED'
+        }
+    }elseif($Field){throw 'RELEASE_MACHINE_MATERIAL_REVIEW_CHANGED'}
+}
+function Assert-ExpandingMachineMaterialBinding {
+    param($Source,$Attempt,$Check)
+    $X=$Check.binding.expandingCheck;$Auth=$X.authorization
+    Assert-MachinePowerShellBindingEqual $Check.binding $Attempt.runtime
+    $OldMachine=Read-MachinePowerShellBinding $Source.runtime
+    $NewMachine=Read-MachinePowerShellBinding $Attempt.runtime
+    $Adoption=$X.PSObject.Properties['machineMaterialAdoption']
+    if($Adoption){
+        Assert-ReviewedMachineMaterialInput $X.review $Adoption.Value
+
+        if(-not (Same-ExpandingJson $Adoption.Value.predecessor $OldMachine) -or
+           -not (Same-ExpandingJson $Adoption.Value.successor $NewMachine) -or
+           $NewMachine.nonce -cne $Auth.targetNonce -or
+           $Adoption.Value.candidateImage -cne $Attempt.runtime.image -or
+           $Adoption.Value.candidateSourceSha -cne $Check.binding.sourceSha){
+            throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_CHANGED'
+        }
+    }else{
+        Assert-ReviewedMachineMaterialInput $X.review $null
+        Assert-MachinePowerShellBindingEqual $Source.runtime $Attempt.runtime
+    }
+}
 function Read-ExpandingFrozenIntent {
     param($Source,$CheckPath,$CheckHash,$Attempt,$Check,[switch]$Returning,[switch]$Runtime)
     $X=$Check.binding.expandingCheck;$Auth=$X.authorization;$Go=$Attempt.bootstrapOwnerGo
@@ -6430,6 +6802,7 @@ function Read-ExpandingFrozenIntent {
        -not (Same-ExpandingJson $Attempt.sourceReceipt $Check.sourceReceipt -Scope receipt)){
         throw 'RELEASE_EXPANDING_INTENT_CHANGED'
     }
+    Assert-ExpandingMachineMaterialBinding $Source $Attempt $Check
     $B=$Attempt.PSObject.Properties['bootstrapBegin']
     $First=$null;$Companion=$null;$Checkpoint=$null
     if($B){
@@ -6771,7 +7144,11 @@ function Restore-ExpandingSourcePair {
 # Owner provisions inactive empty roots and matching private keys separately.
 # This action never starts a receiver, creates holds or advances publication.
 function Invoke-OrdinaryPreparation {
-    param($Source)
+    param($Source,[switch]$PublishProtected,$PreparationRecord=$null,[string]$PreparationPath='')
+    if($PublishProtected -and (-not $PreparationRecord -or -not $PreparationPath -or
+       $PreparationRecord.phase -cne 'PREPARING' -or -not $PreparationRecord.PSObject.Properties['plan'])){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
     $P=$Source.runtime;$Rows=Read-OrdinarySuccessorSource $Source
     $Normal=(Read-SuccessorPublication $Source).anchor
     if($Normal.schema -cne 'fortis-successor-maintenance-publication-v2' -or
@@ -6786,7 +7163,7 @@ function Invoke-OrdinaryPreparation {
     }
     $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Normal.digest -LatestPin
     Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Normal
-    if($Live.registryCheckpoint.sourceCursor -cne $SourceSha){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    if(-not $PublishProtected -and $Live.registryCheckpoint.sourceCursor -cne $SourceSha){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
     Assert-NativeRepoRead
     $Receipt=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
     $Id=$RegistryReleaseNonce.Replace('-','');$OldId=$P.registryReleaseNonce.Replace('-','')
@@ -6812,6 +7189,9 @@ function Invoke-OrdinaryPreparation {
         ('type=volume,source='+$P.stateVolume+',target=/source,readonly,volume-nocopy'),
         ('type=volume,source='+$GKeys+',target=/run/fortis-registry-next-keys,readonly,volume-nocopy'),
         ('type=volume,source=fortis-r7-registry-reader-'+$Id+',target=/final,readonly,volume-nocopy'))
+    if($PublishProtected){
+        $GatewayMounts+=@('type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,readonly,volume-nocopy')
+    }
     $RCode=@'
 import json,sys
 from pathlib import Path
@@ -6826,13 +7206,15 @@ if p['mode']=='inspect':
     keys=Path('/run/fortis-registry-next-keys');_check_owner_readonly_mount(keys)
     private_planner_key(keys/'semantic-peer.key',p['peer']);private_planner_key(keys/'semantic-frame.key',p['frame'])
     sc.need(len({p['peer'],p['frame'],pins['peerKeyDigest'],pins['frameKeyDigest']})==4,'ORDINARY_PREPARE_KEYS_CHANGED')
-    out={'profile':config,'roots':{'preparedRegistry':inspect_bootstrap_empty_profile_target(),
+    resume=p.get('resumeRoots',{}).get('preparedRegistry')
+    prepared=inspect_bootstrap_empty_profile_target() if resume is None else inspect_bootstrap_empty_profile_target(resume_identity=resume)
+    out={'profile':config,'roots':{'preparedRegistry':prepared,
          'registry':inspect_bootstrap_empty_profile_target(Path('/final')),
          'state':inspect_bootstrap_empty_profile_target(Path('/state-target')),
          'backup':inspect_bootstrap_empty_profile_target(Path('/reserve')),**inspect_expanding_receiver_roots(config)}}
 else:
     out=prepare_ordinary_registry_material(p['oldRegistryDigest'],source_sha=p['source'],normal=p['normal'],
-        peer_key_digest=p['peer'],frame_key_digest=p['frame'],verify_only=p['mode']=='verify',expected_target=p['roots']['preparedRegistry'])
+        peer_key_digest=p['peer'],frame_key_digest=p['frame'],verify_only=p['mode']=='verify',expected_target=p['roots']['preparedRegistry'],registration=p.get('registration'))
 print(sc.canonical(out))
 '@
     $GCode=@'
@@ -6860,7 +7242,30 @@ if p['mode']=='inspect':
         db.row_factory=sqlite3.Row;db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
         reader._policy_history.verify_successor_storage(db,composition['successorDigest'])
         companion=inspect_companion(db);require_quiescent_companion(companion)
-    out={'companionDigest':sc.digest(companion),'roots':{'preparedGateway':inspect_bootstrap_empty_profile_target(),'gateway':inspect_bootstrap_empty_profile_target(Path('/final'))}}
+        history=None
+        if p.get('preparationReceipt') is not None:
+            import hashlib
+            from fortis_approvals.extensions.release_check_approval import preparation_history_witness
+            core=Path('/source/private/approvals.sqlite')
+            core_sha=hashlib.sha256(core.read_bytes()).hexdigest()
+            history=preparation_history_witness(db,p['preparationReceipt'],core_sha,prior=p.get('preparationHistory'))
+            sc.need(hashlib.sha256(core.read_bytes()).hexdigest()==core_sha,'ORDINARY_PREPARE_SOURCE_CHANGED')
+        registration=None
+        if p.get('releaseId'):
+            from fortis_approvals.extensions.merge_register import completed_parent_readback
+            from fortis_approvals.powershell_owner_mount import _private_file
+            root=Path('/run/fortis-release-handoff');_check_owner_readonly_mount(root)
+            mount=sc.loads_strict(_private_file(root,'profile.json',8192))
+            sc.need(mount['authorityDigest']==composition['successorDigest'],'ORDINARY_PREPARE_AUTHORITY_CHANGED')
+            ctx,receipt=completed_parent_readback(db,mount['owner'],mount['actor'],p['releaseId'],
+                'AlexPastukhh/fortis-approvals','fortis-approvals')
+            registration={'releaseId':p['releaseId'],'operationId':ctx.step_id,
+                          'proposal':ctx.params['proposal'],'receiptDigest':receipt}
+    resume=p.get('resumeRoots',{}).get('preparedGateway')
+    prepared=inspect_bootstrap_empty_profile_target() if resume is None else inspect_bootstrap_empty_profile_target(resume_identity=resume)
+    out={'companionDigest':sc.digest(companion),'roots':{'preparedGateway':prepared,'gateway':inspect_bootstrap_empty_profile_target(Path('/final'))}}
+    if registration is not None:out['registration']=registration
+    if history is not None:out['preparationHistory']=history
 else:
     out=prepare_ordinary_gateway_material(incumbent_nonce=p['oldNonce'],incumbent_source_digest=p['oldSource'],
         incumbent_profile_digest=p['oldGatewayDigest'],registry_profile=p['registryProfile'],registry_profile_digest=p['oldRegistryDigest'],
@@ -6872,6 +7277,14 @@ print(sc.canonical(out))
         oldGatewayDigest=$P.registryProfileDigest;oldNonce=$P.registryReleaseNonce
         oldSource=(Image-Registry-Source-Digest -ImageId $P.image);newSource=(Image-Registry-Source-Digest -ImageId $script:Image)
         nonce=$RegistryReleaseNonce;peer=$OrdinaryPeerKeySha256;frame=$OrdinaryFrameKeySha256;mode='inspect'}
+    if($PublishProtected){
+        $Data.releaseId=$OrdinaryReleaseId
+        if($PreparationRecord.plan){$Data.resumeRoots=$PreparationRecord.plan.roots}
+        if(-not $PreparationRecord.plan -or $PreparationRecord.plan.PSObject.Properties['preparationHistory']){
+            $Data.preparationReceipt=$Receipt
+            if($PreparationRecord.plan){$Data.preparationHistory=$PreparationRecord.plan.preparationHistory}
+        }
+    }
     function Run-OrdinaryMaterial($Role,$Mode){
         $Data.mode=$Mode
         if($Role -ceq 'registry'){
@@ -6890,18 +7303,48 @@ print(sc.canonical(out))
     }
     $R=Run-OrdinaryMaterial registry inspect
     $G=Run-OrdinaryMaterial gateway inspect
+    $null=$Data.Remove('preparationReceipt')
+    $null=$Data.Remove('preparationHistory')
     $Roots=@{}
     foreach($Root in @($R.roots.PSObject.Properties)+@($G.roots.PSObject.Properties)){$Roots[$Root.Name]=$Root.Value}
     $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
     if(@($Identities|Select-Object -Unique).Count -ne $Roots.Count){throw 'RELEASE_ORDINARY_PREPARE_ROOT_ALIAS'}
     $Data.roots=$Roots;$Data.registryProfile=$R.profile;$Data.companionDigest=$G.companionDigest
+    $PreparationAuthorization=$null
+    if($PublishProtected){
+        $Data.registration=$G.registration
+        $null=$Data.Remove('resumeRoots')
+        # Pin the complete deterministic input, exact root identities and
+        # original authorization seed BEFORE either prepared-root write.
+        # No secret bytes or new authority enter this protected record.
+        $InputDigest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Data)))).ToLowerInvariant()
+        $ReceiptDigest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Receipt 'receipt')) 'receipt')).ToLowerInvariant()
+        $CheckpointDigest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Live.registryCheckpoint)))).ToLowerInvariant()
+        if($PreparationRecord.plan){
+            $Plan=$PreparationRecord.plan
+            if($Plan.inputDigest -cne $InputDigest -or ($Plan.receiptDigest -cne $ReceiptDigest -and (-not $Plan.PSObject.Properties['preparationHistory'] -or -not $G.PSObject.Properties['preparationHistory'] -or -not (Same-ExpandingJson $Plan.preparationHistory $G.preparationHistory))) -or
+               $Plan.checkpointDigest -cne $CheckpointDigest -or -not (Same-ExpandingJson $Plan.roots $Roots)){
+                throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_INPUT_CHANGED'
+            }
+            $PreparationAuthorization=$Plan.authorization
+        }else{
+            $PreparationAuthorization=@{attemptId=[Guid]::NewGuid().ToString('D');sourceRecordDigest=$Source.hash.ToLowerInvariant()
+                targetNonce=$RegistryReleaseNonce;recordedAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                targetGeneration=(Sha256-Utf8 ([Guid]::NewGuid().ToString('D')+[Guid]::NewGuid().ToString('D'))).ToLowerInvariant()}
+            $PreparationRecord.plan=@{inputDigest=$InputDigest;receiptDigest=$ReceiptDigest;checkpointDigest=$CheckpointDigest
+                roots=$Roots;authorization=$PreparationAuthorization;intentSchemaVersion=2;preparationHistory=$G.preparationHistory}
+            Write-Private $PreparationPath $PreparationRecord -FlushToDisk
+        }
+    }
     # No writes until both roles have read back their actual roots and keys.
     Assert-Release-Production
     Assert-CorrectiveTargetHolders $RegistryReleaseNonce @() -PreparedProfiles
     Assert-ReleaseVolumeHolders @($RKeys,$GKeys,('fortis-registry-bootstrap-backup-'+$Id)) @() 'RELEASE_ORDINARY_PREPARE_HOLDER_CHANGED'
     $null=Read-OrdinarySuccessorSource $Source
     if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal)){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
+    if($script:TypedPreparation){Assert-OrdinaryPreparationAuthority $PreparationRecord.pins $Source}
     $Registry=Run-OrdinaryMaterial registry write
+    if($script:TypedPreparation){Assert-OrdinaryPreparationAuthority $PreparationRecord.pins $Source}
     $Gateway=Run-OrdinaryMaterial gateway write
     if(-not (Same-ExpandingJson $Registry (Run-OrdinaryMaterial registry verify)) -or
        -not (Same-ExpandingJson $Gateway (Run-OrdinaryMaterial gateway verify)) -or
@@ -6911,7 +7354,7 @@ print(sc.canonical(out))
     $script:RegistryReaderVolume='fortis-r7-registry-reader-'+$Id
     $script:RegistryGatewaySourceDigest=$Data.newSource
     $SuccessorRegistryProfileSha256=$Registry.profileDigest
-    $Compatibility=Read-OrdinarySuccessorCompatibility $Source $Normal
+    $Compatibility=Read-OrdinarySuccessorCompatibility $Source $Normal -RegisteredReleaseId $OrdinaryReleaseId -PreparationAuthorization $PreparationAuthorization -PreparationIntentVersion $(if($PublishProtected -and (($PreparationRecord.plan -is [Collections.IDictionary] -and $PreparationRecord.plan.Contains('intentSchemaVersion')) -or $PreparationRecord.plan.PSObject.Properties['intentSchemaVersion']) -and $PreparationRecord.plan.intentSchemaVersion -eq 2){2}else{1})
     $After=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
     if(-not (Same-ExpandingJson $Receipt $After -Scope receipt) -or
        -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal) -or
@@ -6922,14 +7365,18 @@ print(sc.canonical(out))
     foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
         if($Registry.checkpoint.$Field -cne $Compatibility.intent.compatibility.registry.checkpoint.$Field){throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'}
     }
-    return [ordered]@{schema='fortis-ordinary-prepared-material-v1';sourceRecordDigest=$Source.hash.ToLowerInvariant()
+    $Prepared=[ordered]@{schema='fortis-ordinary-prepared-material-v1';sourceRecordDigest=$Source.hash.ToLowerInvariant()
         normalDigest=$Normal.digest;targetNonce=$RegistryReleaseNonce;gatewayImage=$script:Image;registryImage=$SuccessorRegistryImage
         gatewayProfileDigest=$Gateway.profileDigest;registryProfileDigest=$Registry.profileDigest
         gatewaySourceDigest=$Data.newSource;checkpoint=$Registry.checkpoint;roots=$Roots;deploymentAuthorized=$false}
+    if($OrdinaryReleaseId){
+        $Prepared.checkMaterial=$Compatibility.checkMaterial
+    }
+    return $Prepared
 }
 
 function Read-OrdinarySuccessorCompatibility {
-    param($Source,$Publication)
+    param($Source,$Publication,$Handoff=$null,[string]$RegisteredReleaseId='',$PreparationAuthorization=$null,[ValidateSet(1,2)][int]$PreparationIntentVersion=1,$PreparedRoots=$null)
     $SourcePair=Read-OrdinarySuccessorSource $Source
     if($Publication.schema -cne 'fortis-successor-maintenance-publication-v2' -or
        $Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'NORMAL' -or
@@ -6947,7 +7394,13 @@ function Read-OrdinarySuccessorCompatibility {
        $Target.Config.Labels.'org.opencontainers.image.revision' -cne $SourceSha){
         throw 'RELEASE_SUCCESSOR_ORDINARY_IMAGE_CHANGED'
     }
-    $GatewayRead=Read-PairedGatewayMaterial $Source -Ordinary
+    $GatewayRead=if($Handoff){
+        Read-PairedGatewayMaterial $Source -Ordinary -Handoff @{job=$Handoff.job;manifest=$Handoff.manifest;intent=$Handoff.intent
+            owner=$Handoff.owner;actor=$Handoff.actor;authorization=$Handoff.authorization}
+    }elseif($PreparationIntentVersion -eq 2 -and $PreparedRoots){
+        Read-PairedGatewayMaterial $Source -Ordinary -CaptureHistory -PreparedRoot $PreparedRoots.preparedGateway
+    }elseif($PreparationIntentVersion -eq 2){Read-PairedGatewayMaterial $Source -Ordinary -CaptureHistory}
+    else{Read-PairedGatewayMaterial $Source -Ordinary}
     $RegistryCode=@'
 import json,sys
 sys.path.insert(0,'/opt/fortis')
@@ -6957,14 +7410,20 @@ from pathlib import Path
 from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc, semantic_contract as sc
 p=json.load(sys.stdin)
 r=inspect_ordinary_pair(p['profile'],incumbent_profile_sha256=p['oldProfile'],source_sha=p['source'],normal=p['normal'])
+if p.get('preparedRoot') is not None:
+    inspect_bootstrap_empty_profile_target(Path('/run/fortis-registry-runtime'),resume_identity=p['preparedRoot'])
+
 roots={'gateway':p['gatewayRoot'],'registry':inspect_bootstrap_empty_profile_target(),
        'state':inspect_bootstrap_empty_profile_target(Path('/state-target')),
        'backup':inspect_bootstrap_empty_profile_target(Path('/reserve'))}
 checked={'gateway':p['gateway'],'registry':r,'artifacts':p['artifacts'],'roots':roots}
 auth={**p['authorization'],'compatibilityDigest':sc.digest(checked),'normalDigest':sc.digest(p['normal'])}
-intent={'schemaVersion':1,'normal':p['normal'],'authorization':auth,'compatibility':checked}
+intent={'schemaVersion':p.get('intentSchemaVersion',1),'normal':p['normal'],'authorization':auth,'compatibility':checked}
 pair=mc.ordinary_pair_intent(intent)
-print(json.dumps({'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':sc.digest(pair),'registryDigest':sc.digest(r['holdSnapshot'])},sort_keys=True,separators=(',',':')))
+out={'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':sc.digest(pair),'registryDigest':sc.digest(r['holdSnapshot'])}
+if p.get('releaseId'):
+    out['checkMaterial']=mc.ordinary_check_material(p['releaseId'],p['sourceRunId'],p['controllerSha256'],intent)
+print(sc.canonical(out))
 '@
     $Mounts=@(
         ('type=volume,source=fortis-registry-state-e13b-'+$OldId+',target=/run/fortis-registry-state,readonly,volume-nocopy'),
@@ -6988,9 +7447,33 @@ print(json.dumps({'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':
     $Auth=@{attemptId=[Guid]::NewGuid().ToString('D');sourceRecordDigest=$Source.hash.ToLowerInvariant()
         targetNonce=$script:RegistryBoundReleaseNonce;recordedAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         targetGeneration=(Sha256-Utf8 ([Guid]::NewGuid().ToString('D')+[Guid]::NewGuid().ToString('D'))).ToLowerInvariant()}
-    $InputText=ConvertTo-Json -Compress -Depth 25 @{profile=$SuccessorRegistryProfileSha256;oldProfile=$SourcePair.receiver.profileDigest
+    if($PreparationAuthorization){
+        if($Handoff -or -not $RegisteredReleaseId -or
+           $PreparationAuthorization.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+           $PreparationAuthorization.targetNonce -cne $script:RegistryBoundReleaseNonce){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_INPUT_CHANGED'
+        }
+        $Auth=@{}
+        foreach($Field in @('attemptId','sourceRecordDigest','targetNonce','recordedAt','targetGeneration')){$Auth[$Field]=$PreparationAuthorization.$Field}
+    }
+    if($Handoff){
+        $Original=$Handoff.intent.authorization
+        $Auth=@{attemptId=$Original.attemptId;sourceRecordDigest=$Original.sourceRecordDigest
+            targetNonce=$Original.targetNonce;recordedAt=$Original.recordedAt;targetGeneration=$Original.targetGeneration}
+        if($Handoff.intent.schemaVersion -eq 2){$Auth.historyPrefix=$Original.historyPrefix}
+    }elseif($PreparationIntentVersion -eq 2){$Auth.historyPrefix=$GatewayRead.historyPrefix}
+    $Input=@{profile=$SuccessorRegistryProfileSha256;oldProfile=$SourcePair.receiver.profileDigest
         source=$SourceSha;gateway=$GatewayRead.material;gatewayRoot=$GatewayRead.finalRoot;normal=$Publication.record;authorization=$Auth
         artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}}
+    if($RegisteredReleaseId){
+        if($Handoff){throw 'RELEASE_HANDOFF_PRODUCER_ARGUMENT_INVALID'}
+        $Input.releaseId=$RegisteredReleaseId
+        $Input.sourceRunId=$P.runId
+        $Input.controllerSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $Input.intentSchemaVersion=if($Handoff){$Handoff.intent.schemaVersion}else{$PreparationIntentVersion}
+    if($PreparedRoots){$Input.preparedRoot=$PreparedRoots.preparedRegistry}
+    $InputText=ConvertTo-Json -Compress -Depth 25 $Input
     $Result=(Python-Code $Args $RegistryCode $InputText)|ConvertFrom-Json
     $Checked=$Result.intent.compatibility
     $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Publication.digest -LatestPin
@@ -7009,11 +7492,15 @@ print(json.dumps({'intent':intent,'intentDigest':sc.digest(intent),'pairDigest':
        -not (Same-Json (Read-SuccessorPublication $Source).anchor $Publication)){
         throw 'RELEASE_SUCCESSOR_ORDINARY_COMPATIBILITY_CHANGED'
     }
+    if($Handoff -and (-not (Same-Json $Result.intent $Handoff.intent) -or
+       $Result.intentDigest -cne $Handoff.contextBinding.intentDigest -or $Result.pairDigest -cne $Handoff.contextBinding.pairDigest)){
+        throw 'RELEASE_HANDOFF_INTENT_CHANGED'
+    }
     return $Result
 }
 
 function Invoke-SuccessorControllerPeer {
-    param($Source,[string]$IntentDigest,[switch]$Readback,[switch]$Drain)
+    param($Source,[string]$IntentDigest,[switch]$Readback,[switch]$Drain,[switch]$ShellAdmission,$ShellProfile=$null,[string]$ShellNormalDigest='')
     $P=$Source.runtime;$Id=$P.registryReleaseNonce.Replace('-','')
     $Code=@'
 import json,sys
@@ -7024,10 +7511,33 @@ p=json.load(sys.stdin)
 reader,_,digest=_load_sealed_registry_reader(MOUNT,p['nonce'],_installed_policy_source_digest())
 if digest!=p['profile']:raise RuntimeError('MAINTENANCE_CONTROLLER_PROFILE_CHANGED')
 _check_live_peer(reader)
-if p['drain']:
+if p['drain'] or p.get('shellAdmission'):
     from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
     gate=reader._successor_config._maintenance_gate(reader,sc.loads_strict(reader._successor_config._raw))
-    result=gate.drain_status()
+    if p.get('shellAdmission'):
+        from pathlib import Path
+        from fortis_approvals.powershell_owner_mount import _private_file
+        from fortis_approvals.r7_registry_reader_mount import _check_owner_readonly_mount
+        # The protected release principal is NOT the GitHub login in runtime.owner.
+        # Read only the existing private release profile, not its inventory/keys.
+        root=Path('/run/fortis-release-handoff')
+        _check_owner_readonly_mount(root)
+        profile=sc.loads_strict(_private_file(root,'profile.json',8192))
+        sc.fields(profile,('schemaVersion','owner','actor','authorityDigest','credentialGeneration','port','peerKeyDigest'))
+        config=sc.loads_strict(reader._successor_config._raw)
+        sc.need(type(profile['schemaVersion']) is int and profile['schemaVersion']==1
+                and profile['owner']==p['shellOwner'] and profile['actor']==p['shellActor']
+                and profile['actor']==config['ownerPrincipal'] and profile['authorityDigest']==config['successorDigest'],
+                'RELEASE_SHELL_HOST_PROFILE_CHANGED')
+        from fortis_approvals.powershell_owner_mount import reviewed_machine_mount_digest
+        from fortis_approvals.powershell_machine import ACCEPTED_EXECUTOR_GIT_SHA
+        from fortis_approvals.r7_unified_candidate import ACTOR
+        if ACCEPTED_EXECUTOR_GIT_SHA!='1a8feb42d72cfc75070b9e204df0fc8bef9a42c5' or reviewed_machine_mount_digest(expected_actor=ACTOR)!=p['machineDigest']:
+            raise RuntimeError('RELEASE_SHELL_MACHINE_MATERIAL_CHANGED')
+        status=gate.effective_status()
+        sc.need(sc.digest(gate._last_interlock)==p['normalDigest'],'RELEASE_SHELL_NORMAL_DIGEST_CHANGED')
+        result={'shellAllowed': status['phase']=='NORMAL' and not status['stateFreeze'] and {'service':'powershell','operation':'execute'} not in status['blockedOperations']}
+    else:result=gate.drain_status()
 else:
     result=reader._semantic_transport.controller_paired_begin(p['intentDigest'],readback=p['readback'])
 print(json.dumps(result,sort_keys=True,separators=(',',':')))
@@ -7039,8 +7549,112 @@ print(json.dumps(result,sort_keys=True,separators=(',',':')))
         '--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
         '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy',
         $P.image)
-    return ((Python-Code $Args $Code (ConvertTo-Json -Compress @{nonce=$P.registryReleaseNonce;profile=$P.registryProfileDigest
-        intentDigest=$IntentDigest;readback=[bool]$Readback;drain=[bool]$Drain}))|ConvertFrom-Json)
+    $Input=@{nonce=$P.registryReleaseNonce;profile=$P.registryProfileDigest
+        intentDigest=$IntentDigest;readback=[bool]$Readback;drain=[bool]$Drain;shellAdmission=[bool]$ShellAdmission}
+    if($ShellAdmission){
+        $Machine=Read-MachinePowerShellBinding $P
+        if(-not $Machine.nonce -or -not $ShellProfile -or $ShellProfile.mode -cne 'ordinary' -or
+           $ShellNormalDigest -cnotmatch '^[0-9a-f]{64}$'){
+            throw 'RELEASE_SHELL_MACHINE_MATERIAL_CHANGED'
+        }
+        $Args=$Args[0..($Args.Count-2)]+@('--mount',
+            ('type=volume,source='+$Machine.volume+',target=/run/fortis-machine-powershell,readonly,volume-nocopy'),
+            '--mount','type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,readonly,volume-nocopy',$P.image)
+        $Input.machineDigest=$Machine.digest;$Input.normalDigest=$ShellNormalDigest
+        $Input.shellOwner=$ShellProfile.owner;$Input.shellActor=$ShellProfile.actor
+    }
+    return ((Python-Code $Args $Code (ConvertTo-Json -Compress $Input))|ConvertFrom-Json)
+}
+
+function Assert-ShellAdmissionMount {
+    param($Container,[string]$Volume,[string]$Destination,[switch]$NoCopy)
+    # Exact active mount, not just a plausible volume name in the record.
+    $Found=@($Container.Mounts|Where-Object{$_.Destination -ceq $Destination})
+    if($Found.Count -ne 1 -or $Found[0].Type -cne 'volume' -or $Found[0].Name -cne $Volume -or
+       $Found[0].Source -cne ('/var/lib/docker/volumes/'+$Volume+'/_data') -or
+       $Found[0].RW -isnot [bool] -or $Found[0].RW){throw 'RELEASE_SHELL_ACTIVE_MOUNT_CHANGED'}
+    if($NoCopy){
+        $Mount=@($Container.HostConfig.Mounts|Where-Object{$_.Target -ceq $Destination})
+        if($Mount.Count -ne 1 -or $Mount[0].Type -cne 'volume' -or $Mount[0].Source -cne $Volume -or
+           $Mount[0].ReadOnly -isnot [bool] -or -not $Mount[0].ReadOnly -or
+           $Mount[0].VolumeOptions.NoCopy -isnot [bool] -or -not $Mount[0].VolumeOptions.NoCopy){
+            throw 'RELEASE_SHELL_ACTIVE_MOUNT_CHANGED'
+        }
+    }
+}
+function Read-CompatibleOrdinaryShellPair {
+    param($Source)
+    $P=$Source.runtime
+    $Machine=Read-MachinePowerShellBinding $P
+    if(-not $Machine.nonce -or -not (Read-ReleaseHandoffFlag $P) -or -not (Read-OwnerShellFlag $P)){
+        throw 'RELEASE_SHELL_MACHINE_MATERIAL_CHANGED'
+    }
+    $Release=Read-OrdinaryCompleteSourceRecord $Source
+    Assert-MachinePowerShellBindingEqual $Release.runtime $P
+    $Registry=Read-RegistryMountBinding $P
+    if(-not $Registry.releaseNonce -or $Registry.socketVolume -ceq 'fortis-registry-read' -or
+       -not (Same-Json $Registry (Read-RegistryMountBinding $Release.runtime)) -or
+       -not (Read-ReleaseHandoffFlag $Release.runtime) -or -not (Read-OwnerShellFlag $Release.runtime)){
+        throw 'RELEASE_SHELL_ACTIVE_PAIR_CHANGED'
+    }
+    $Primary=Read-Private $PrimaryPointer
+    if($Primary.schema -cne 'fortis-primary-v1' -or $Primary.phase -cne 'Complete' -or
+       $Release.activated -isnot [bool] -or -not $Release.activated -or
+       $Release.probesPassed -isnot [bool] -or -not $Release.probesPassed -or
+       $P.pilotId -cnotmatch '^[0-9a-f]{64}$' -or $P.image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+       $P.runId -cnotmatch '^[0-9a-f]{32}$' -or $P.registryReleaseNonce -cnotmatch '^[0-9a-f-]{36}$' -or
+       $P.pilotName -cne 'fortis-gateway' -or $P.restartPolicy -cne 'unless-stopped' -or
+       $Release.runtime.pilotId -cne $P.pilotId -or $Release.runtime.image -cne $P.image -or
+       $Release.runtime.stateVolume -cne $P.stateVolume -or $Release.runtime.runId -cne $P.runId){
+        throw 'RELEASE_SHELL_ACTIVE_PAIR_CHANGED'
+    }
+    $Receiver=$Release.bootstrapReceiver
+    $G=Container 'fortis-gateway';$R=Container $Receiver.id
+    if($G.Id -cne $P.pilotId -or $G.Name -cne '/fortis-gateway' -or $G.Image -cne $P.image -or
+       $G.Config.User -cne '10001:10001' -or $G.Config.Labels.'io.fortis.review-update' -cne $P.runId -or
+       $G.State.Status -cne 'running' -or $G.State.Health.Status -cne 'healthy' -or
+       $G.HostConfig.RestartPolicy.Name -cne 'unless-stopped' -or
+       $R.Id -cne $Receiver.id -or $R.Image -cne $Receiver.image -or
+       $R.Name -cne ('/fortis-registry-successor-'+$P.registryReleaseNonce.Replace('-','')) -or
+       $R.State.Status -cne 'running' -or $R.HostConfig.RestartPolicy.Name -cne 'unless-stopped' -or
+       $Receiver.profileDigest -cne $Release.bootstrapMaterials.registryProfileDigest -or
+       $Receiver.generation -cne $P.maintenanceGeneration){
+        throw 'RELEASE_SHELL_ACTIVE_PAIR_CHANGED'
+    }
+    # The live peer check below verifies the sealed reader, receiver identity
+    # and effective holds. Do not run full release admission or assert drain.
+    Assert-ShellAdmissionMount $G $Machine.volume '/run/fortis-machine-powershell' -NoCopy
+    Assert-ShellAdmissionMount $G 'fortis-release-handoff' '/run/fortis-release-handoff' -NoCopy
+    Assert-ShellAdmissionMount $G $P.registryReaderVolume '/run/r7-registry-reader'
+    Assert-ShellAdmissionMount $G $P.registrySocketVolume '/run/fortis-registry-read'
+    Assert-ShellAdmissionMount $G 'fortis-r7-maintenance-interlock-v3' '/run/r7-maintenance'
+    Assert-ShellAdmissionMount $G 'fortis-r7-maintenance-anchor-v3' '/run/r7-maintenance-anchor'
+    Assert-Volume $Machine.volume
+    Assert-Volume 'fortis-release-handoff'
+    Assert-OnlyWriter $Machine.volume
+    Assert-OnlyWriter 'fortis-release-handoff'
+    $Anchor=(Read-SuccessorPublication $Source).anchor
+    if($Anchor.state -cne 'Committed' -or $Anchor.record.phase -cne 'NORMAL' -or
+       $Anchor.record.generation -cne $P.maintenanceGeneration -or $null -ne $Anchor.registryDigest){
+        throw 'RELEASE_SHELL_ACTIVE_PAIR_CHANGED'
+    }
+    return @{gateway=$G.Id;gatewayStarted=$G.State.StartedAt;registry=$R.Id;registryStarted=$R.State.StartedAt
+        sourceHash=$Source.hash;publicationDigest=$Anchor.digest;machine=$Machine}
+}
+function Read-OrdinaryShellAdmission {
+    param([string]$ControllerPath)
+    # Called only by the existing inherited host lease + controller lock.
+    # Both owner and machine paths receive the same closed Boolean outcome.
+    try{
+        $Profile=Read-ProtectedShellProfile $ControllerPath
+        if($Profile.mode -cne 'ordinary' -or -not $Profile.enableOwnerShell){return $false}
+        $Source=Get-SourceRecord
+        $Before=Read-CompatibleOrdinaryShellPair $Source
+        $Status=Invoke-SuccessorControllerPeer $Source -ShellAdmission -ShellProfile $Profile -ShellNormalDigest $Before.publicationDigest
+        if(@($Status.PSObject.Properties.Name).Count -ne 1 -or $Status.shellAllowed -isnot [bool] -or -not $Status.shellAllowed){return $false}
+        $After=Read-CompatibleOrdinaryShellPair (Get-SourceRecord)
+        return ((Same-Json $Before $After) -and (Same-Json $Profile (Read-ProtectedShellProfile $ControllerPath)))
+    }catch{return $false}
 }
 
 function Read-OrdinaryNativePreflight {
@@ -7055,8 +7669,59 @@ function Read-OrdinaryNativePreflight {
     return @{sourceRecordDigest=$Source.hash.ToLowerInvariant();intentDigest=$Candidate.intentDigest
         gatewayId=$After.gateway.Id;registryId=$After.registry.Id;githubRead=$true}
 }
+function Assert-OrdinaryHandoffReplacement {
+    # Only an owner-private resolver supplies these fields; the browser job
+    # cannot select a path or substitute an absence proof.
+    param($Source,$Candidate,$PriorContext,[switch]$Recovery)
+    $Proof=$Candidate.replacement
+    $OldAttempt=$Candidate.replacementAttemptId
+    if(-not $Proof -or $OldAttempt -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+       $OldAttempt -ceq $Candidate.intent.authorization.attemptId -or
+       $Proof.result -cne 'PROTECTED_PAIR_BEGIN_NOT_APPLIED' -or
+       $Proof.intentDigest -cnotmatch '^[0-9a-f]{64}$' -or $Proof.intentDigest -ceq $Candidate.intentDigest -or
+       $Proof.revoked -ne $true -or $Proof.expired -ne $true -or
+       $Proof.exactPredecessor -ne $true -or $null -ne $Proof.receipts -or
+       -not (Same-Json $Proof.checkpoint $Candidate.intent.compatibility.registry.checkpoint) -or
+       -not (Same-Json $Proof.holdSnapshot $Candidate.intent.compatibility.registry.holdSnapshot)){
+        throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'
+    }
+    $Archive=Join-Path $ReleaseBase ('maintenance-unused-'+$OldAttempt+'.json')
+    $Retained=Read-Private $Archive
+    if(-not (Same-Json $Retained.absence $Proof) -or -not (Same-Json $Retained.context $PriorContext) -or
+       ($PriorContext -and ($PriorContext.intentDigest -cne $Proof.intentDigest -or
+          $PriorContext.intent.authorization.attemptId -cne $OldAttempt))){
+        throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'
+    }
+    try{
+        $Actual=Invoke-SuccessorControllerPeer $Source $Proof.intentDigest -Readback
+        if(-not (Same-Json $Actual $Proof)){throw 'RELEASE_HANDOFF_REPLACEMENT_READBACK_CHANGED'}
+    }catch{
+        if(-not $Recovery){throw}
+        # Only a positive readback of the already revoked current original
+        # can settle a lost revoke ACK. Absence of the old readback is not
+        # evidence and a normal fresh launch never takes this branch.
+        $Observed=Invoke-SuccessorControllerPeer $Source $Candidate.intentDigest -Readback
+        if($Observed.result -cne 'PROTECTED_PAIR_BEGIN_NOT_APPLIED' -or
+           $Observed.intentDigest -cne $Candidate.intentDigest -or $Observed.revoked -ne $true -or
+           $Observed.expired -ne $true -or $null -ne $Observed.receipts){
+            throw 'RELEASE_HANDOFF_REPLACEMENT_READBACK_CHANGED'
+        }
+    }
+
+}
+
 function Prepare-SuccessorMaintenanceContext {
-    param($Source,$Candidate,[switch]$PreflightOnly,$Report=$null)
+    param($Source,$Candidate,[switch]$PreflightOnly,$Report=$null,
+        [string]$HandoffIntentDigest='',[scriptblock]$HandoffAdmission=$null,[switch]$HandoffResume)
+    if($HandoffResume){
+        if($Candidate -or $HandoffAdmission -or $PreflightOnly -or
+           $HandoffIntentDigest -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_HANDOFF_RESUME_INVALID'}
+    }elseif($HandoffIntentDigest -or $HandoffAdmission){
+        if(-not $HandoffAdmission -or $HandoffIntentDigest -cnotmatch '^[0-9a-f]{64}$' -or
+           -not $Candidate -or $Candidate.intentDigest -cne $HandoffIntentDigest -or $PreflightOnly){
+            throw 'RELEASE_HANDOFF_INTENT_CHANGED'
+        }
+    }
     if($PreflightOnly){
         # Check remains non-mutating until ordinary staged Apply and Return
         # can consume the holds. Never publish a partial maintenance window.
@@ -7066,23 +7731,82 @@ function Prepare-SuccessorMaintenanceContext {
     }
     $Path=Join-Path $ReleaseBase ('maintenance-'+$Source.runtime.runId+'.json')
     $Existing=Test-Path -LiteralPath $Path
+    $Replacement=$null
+    if($HandoffIntentDigest -and -not $HandoffResume -and (($Candidate -is [Collections.IDictionary] -and $Candidate.Contains('replacement')) -or $Candidate.PSObject.Properties['replacement'])){
+        $PriorContext=if($Existing){Read-Private $Path}else{$null}
+        Assert-OrdinaryHandoffReplacement $Source $Candidate $PriorContext
+        $Replacement=$Candidate.replacement
+        # The old bytes and proof are already retained. Enter the ordinary
+        # fresh context path, including fresh owner confirmation and permit.
+        $Existing=$false
+    }
     if($Existing){
+        # A fresh typed launch must never silently consume/replace an older
+        # context. Reconciliation of that original is a separate readback.
+        if($HandoffIntentDigest -and -not $HandoffResume){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
         $Context=Read-Private $Path
+        # A context written by the typed handoff remains owned by that
+        # handoff after its temporary context fence is settled. Ordinary
+        # manual CHECK must not turn a lost worker into a new begin.
+        $Typed=$Context.PSObject.Properties['handoffIntentDigest']
+        if($Typed -and ($Typed.Value -cne $Context.intentDigest -or
+           $Typed.Value -cnotmatch '^[0-9a-f]{64}$')){throw 'RELEASE_HANDOFF_INTENT_CHANGED'}
+        if($Typed -and -not $HandoffResume){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
+        if($HandoffResume -and ($Context.intentDigest -cne $HandoffIntentDigest -or -not $Typed)){
+            throw 'RELEASE_HANDOFF_INTENT_CHANGED'
+        }
     }else{
+        if($HandoffResume){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
         if(-not $Candidate){throw 'RELEASE_SUCCESSOR_ORDINARY_COMPATIBILITY_REQUIRED'}
         $Native=Read-OrdinaryNativePreflight $Source $Candidate
         $Confirm='BEGIN SUCCESSOR '+$Candidate.intentDigest
-        if((Read-Host ('Confirm exact independently checked successor pair and quiescent worker; type '+$Confirm)) -cne $Confirm){
+        $PortalCheck=$HandoffAdmission -and $script:TypedHandoff -and
+            $script:TypedHandoff.profile.PSObject.Properties['phaseMode'] -and $script:TypedHandoff.profile.phaseMode -ceq 'portal'
+        if(-not $PortalCheck -and (Read-Host ('Confirm exact independently checked successor pair and quiescent worker; type '+$Confirm)) -cne $Confirm){
             throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'
         }
+        # The typed path opens a durable owning fence AFTER the owner
+        # prompt and BEFORE the first private write. A boolean permit is
+        # insufficient: the fence must survive helper/worker/peer loss.
         $Context=[pscustomobject][ordered]@{schema='fortis-successor-maintenance-check-v2'
             sourceRecordHash=$Source.hash;targetSourceSha=$SourceSha;targetImageId=$script:Image
             targetRegistryImage=$SuccessorRegistryImage;targetNonce=$script:RegistryBoundReleaseNonce
             intent=$Candidate.intent;intentDigest=$Candidate.intentDigest;pairDigest=$Candidate.pairDigest
-            begin=$null;registryDigest=$null;draining=$null;payload=$null;replacement=$null
+            begin=$null;registryDigest=$null;draining=$null;payload=$null;replacement=$Replacement
             nativeRead=$Native;preflightBinding=$(if($Report){Checked-Image-Binding $Source $Report $null}else{$null})}
+        $Fence=$null
+        if($HandoffAdmission){
+            $Context | Add-Member -NotePropertyName handoffIntentDigest -NotePropertyValue $HandoffIntentDigest
+            if(($Candidate -is [Collections.IDictionary] -and $Candidate.Contains('checkAuthorization')) -or
+                $Candidate.PSObject.Properties['checkAuthorization']){
+                $Context | Add-Member -NotePropertyName checkAuthorization -NotePropertyValue $Candidate.checkAuthorization
+            }
+            if($Candidate.PSObject.Properties['driftPredecessor']){
+                $Context|Add-Member -NotePropertyName driftPredecessor -NotePropertyValue $Candidate.driftPredecessor
+            }
+            $Fence=& $HandoffAdmission $Candidate 'context-open' $Context
+            if($null -eq $Fence -or $Fence.state -cne 'FENCED' -or
+               $Fence.intentDigest -cne $Candidate.intentDigest -or $Fence.pairDigest -cne $Candidate.pairDigest -or
+               $Fence.contextDigest -cnotmatch '^[0-9a-f]{64}$' -or $Fence.fenceDigest -cnotmatch '^[0-9a-f]{64}$' -or
+               $Fence.expiresAt -isnot [ValueType] -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $Fence.expiresAt){
+                throw 'RELEASE_HANDOFF_CONTEXT_FENCE_REQUIRED'
+            }
+        }
         Write-Private $Path $Context -FlushToDisk
-        $Context=Read-Private $Path
+        $Observed=Read-Private $Path
+        if($HandoffAdmission){
+            # No finally/unconditional unlock. Any write/readback error
+            # leaves the durable fence for protected original recovery.
+            if(-not (Same-Json $Observed $Context)){throw 'RELEASE_HANDOFF_CONTEXT_UNCONFIRMED'}
+            $Settled=& $HandoffAdmission $Candidate 'context-seal' $Observed $Fence
+            if($null -eq $Settled -or $Settled.state -cne 'SEALED'){
+                throw 'RELEASE_HANDOFF_CONTEXT_FENCE_UNCONFIRMED'
+            }
+            foreach($Field in @('intentDigest','pairDigest','contextDigest','fenceDigest','expiresAt')){
+                if($Settled.$Field -cne $Fence.$Field){throw 'RELEASE_HANDOFF_CONTEXT_FENCE_CHANGED'}
+            }
+        }
+        $Context=$Observed
     }
     if($Context.schema -cne 'fortis-successor-maintenance-check-v2' -or
        $Context.sourceRecordHash -ine $Source.hash -or $Context.targetSourceSha -cne $SourceSha -or
@@ -7106,11 +7830,24 @@ function Prepare-SuccessorMaintenanceContext {
         throw 'RELEASE_SUCCESSOR_ORDINARY_PREFLIGHT_CHANGED'
     }
     $Publication=(Read-SuccessorPublication $Source).anchor
+    if($HandoffResume){
+        # Explicit recovery of the original committed begin only. Do not
+        # project/revoke/replace or create another begin under this path.
+        $Confirm='RESUME SUCCESSOR CHECK '+$Context.intentDigest
+        if((Read-Host ('Continue exact original CHECK only; type '+$Confirm)) -cne $Confirm){
+            throw 'RELEASE_HANDOFF_RESUME_OWNER_GO_REQUIRED'
+        }
+    }
     if(-not $Context.begin){
         if($Publication.state -cne 'Committed' -or -not (Same-Json $Publication.record $Context.intent.normal)){
             throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
         }
-        if($Rows.gateway.State.Status -ceq 'exited'){
+        if($HandoffResume){
+            $Actual=Invoke-SuccessorControllerPeer $Source $Context.intentDigest -Readback
+            if($Actual.result -cne 'PROTECTED_PAIR_BEGIN_READBACK_ONLY'){
+                throw 'RELEASE_HANDOFF_RESUME_BEGIN_UNCONFIRMED'
+            }
+        }elseif($Rows.gateway.State.Status -ceq 'exited'){
             # The original begin may have committed before its ACK and the
             # Gateway may no longer be able to start against the new hold.
             # Do not project, revoke, replace or invoke a new begin here.
@@ -7126,7 +7863,11 @@ function Prepare-SuccessorMaintenanceContext {
             $null=Read-OrdinarySuccessorSource $Source
             $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
                 '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
+            if($HandoffAdmission -and ((& $HandoffAdmission $Candidate 'projection') -ne $true)){
+                throw 'RELEASE_HANDOFF_EFFECT_DENIED'
+            }
             $ProjectionInput=@{action='successor_begin_intent';intent=$Context.intent}
+            if($Context.PSObject.Properties['checkAuthorization']){$ProjectionInput.checkAuthorization=$Context.checkAuthorization}
             if($Context.replacement){
                 $ProjectionInput.mode='replace';$ProjectionInput.absence=$Context.replacement
             }
@@ -7142,6 +7883,7 @@ function Prepare-SuccessorMaintenanceContext {
                     throw 'RELEASE_SUCCESSOR_ORDINARY_PREDECESSOR_CHANGED'
                 }
                 if($Actual.expired -or $Actual.revoked){
+                    if($HandoffIntentDigest){throw 'RELEASE_HANDOFF_FRESH_APPROVAL_REQUIRED'}
                     # Revoke under the same reservation as begin, BEFORE the
                     # decisive absence readback. A late old effect, if already
                     # committed, must be recovered, not replaced.
@@ -7197,6 +7939,9 @@ function Prepare-SuccessorMaintenanceContext {
                 }
                 # A new begin is allowed only with the exact healthy running source.
                 $null=Read-OrdinarySuccessorSource $Source
+                if($HandoffAdmission -and ((& $HandoffAdmission $Candidate 'begin') -ne $true)){
+                    throw 'RELEASE_HANDOFF_EFFECT_DENIED'
+                }
                 $Written=$null
                 try{$Written=Invoke-SuccessorControllerPeer $Source $Context.intentDigest}
                 catch{Write-Warning 'RELEASE_SUCCESSOR_ORDINARY_BEGIN_READBACK'}
@@ -7233,6 +7978,97 @@ function Prepare-SuccessorMaintenanceContext {
     }
     if($Report){return (Complete-OrdinarySuccessorCheck $Source $Report $Context $script:OrdinaryFreshFreeze)}
     return $Context
+}
+
+function Read-OrdinaryUnusedHandoff {
+    # Internal recovery of the original expired intent, under the same
+    # Open-ReleaseControllerLock and inherited worker lifetime exclusion.
+    # No Check invocation, no new begin, no deletion/replacement of context.
+    param($Source,$Candidate,$Report,[scriptblock]$RecoveryAdmission)
+    if(-not $RecoveryAdmission -or -not $Candidate -or
+       $Candidate.intentDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Candidate.pairDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Candidate.intent.authorization.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+       $Candidate.intent.authorization.targetNonce -cne $script:RegistryBoundReleaseNonce -or
+       $Candidate.intent.compatibility.artifacts.gateway -cne $script:Image.Substring(7) -or
+       $Candidate.intent.compatibility.artifacts.registry -cne $SuccessorRegistryImage.Substring(7) -or
+       $Candidate.intent.compatibility.registry.items.gateway.source.sourceSha -cne $SourceSha -or
+       $Candidate.intent.compatibility.registry.profileDigest -cne $SuccessorRegistryProfileSha256){
+        throw 'RELEASE_HANDOFF_RECOVERY_BINDING_CHANGED'
+    }
+    $Path=Join-Path $ReleaseBase ('maintenance-'+$Source.runtime.runId+'.json')
+    $Context=$null
+    if(Test-Path -LiteralPath $Path){
+        $Context=Read-Private $Path
+        if($Context.intentDigest -cne $Candidate.intentDigest -and (($Candidate -is [Collections.IDictionary] -and $Candidate.Contains('replacement')) -or $Candidate.PSObject.Properties['replacement'])){
+            Assert-OrdinaryHandoffReplacement $Source $Candidate $Context -Recovery
+            $Context=$null
+        }
+        if($Context -and ($Context.schema -cne 'fortis-successor-maintenance-check-v2' -or
+           $Context.sourceRecordHash -ine $Source.hash -or $Context.targetSourceSha -cne $SourceSha -or
+           $Context.targetImageId -cne $script:Image -or $Context.targetRegistryImage -cne $SuccessorRegistryImage -or
+           $Context.targetNonce -cne $script:RegistryBoundReleaseNonce -or
+           $Context.intentDigest -cne $Candidate.intentDigest -or $Context.pairDigest -cne $Candidate.pairDigest -or
+           ($Context.PSObject.Properties['handoffIntentDigest'] -and $Context.handoffIntentDigest -cne $Candidate.intentDigest) -or
+           -not (Same-Json $Context.intent $Candidate.intent) -or
+           $Context.begin -or $Context.registryDigest -or $Context.draining -or $Context.payload -or
+           ($Report -and -not (Same-Json $Context.preflightBinding (Checked-Image-Binding $Source $Report $null))))){
+            throw 'RELEASE_HANDOFF_RECOVERY_CONTEXT_CHANGED'
+        }
+    }
+    $Publication=(Read-SuccessorPublication $Source).anchor
+    if($Publication.state -cne 'Committed' -or -not (Same-Json $Publication.record $Candidate.intent.normal)){
+        throw 'RELEASE_HANDOFF_RECOVERY_PREDECESSOR_CHANGED'
+    }
+    $Confirm='RETIRE EXPIRED SUCCESSOR '+$Candidate.intentDigest
+    if((Read-Host ('Fence only this expired original; type '+$Confirm)) -cne $Confirm){
+        throw 'RELEASE_HANDOFF_RECOVERY_OWNER_GO_REQUIRED'
+    }
+    if((& $RecoveryAdmission $Candidate) -ne $true){throw 'RELEASE_HANDOFF_RECOVERY_DENIED'}
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
+    $Retire=@{action='successor_begin_intent';mode='revoke-expired-handoff';intent=$Candidate.intent}
+    if($Candidate.PSObject.Properties['checkAuthorization']){$Retire.checkAuthorization=$Candidate.checkAuthorization}
+    if($Candidate.PSObject.Properties['driftPredecessor']){$Retire.driftPredecessor=$Candidate.driftPredecessor}
+    if((($Candidate -is [Collections.IDictionary] -and $Candidate.Contains('replacement')) -or $Candidate.PSObject.Properties['replacement'])){$Retire.absence=$Candidate.replacement}
+    $Revoked=State-Helper $Retire $Mounts -Root
+    if($Revoked.revoked -ne $true -or $Revoked.intentDigest -cne $Candidate.intentDigest -or
+       $Revoked.pairDigest -cne $Candidate.pairDigest){throw 'RELEASE_HANDOFF_RECOVERY_FENCE_UNCONFIRMED'}
+    $Actual=Invoke-SuccessorControllerPeer $Source $Candidate.intentDigest -Readback
+    if($Actual.result -cne 'PROTECTED_PAIR_BEGIN_NOT_APPLIED' -or
+       $Actual.intentDigest -cne $Candidate.intentDigest -or $Actual.revoked -ne $true -or
+       $Actual.expired -ne $true -or $Actual.exactPredecessor -isnot [bool] -or $null -ne $Actual.receipts -or
+       @($Actual.holdSnapshot.holds).Count -ne 0 -or
+       $Actual.holdSnapshot.instanceId -cne $Candidate.intent.normal.registryInstanceId -or
+       $Actual.holdSnapshot.scopeDigest -cne $Candidate.intent.normal.scopeDigest -or
+       $Actual.holdSnapshot.snapshotRevision -ne $Actual.checkpoint.snapshotRevision -or
+       $Actual.holdSnapshot.eventDigest -cne $Actual.checkpoint.eventDigest -or
+       $Actual.checkpoint.profileDigest -cne $Candidate.intent.compatibility.registry.checkpoint.profileDigest -or
+       ($Actual.exactPredecessor -and (-not (Same-Json $Actual.checkpoint $Candidate.intent.compatibility.registry.checkpoint) -or
+          -not (Same-Json $Actual.holdSnapshot $Candidate.intent.compatibility.registry.holdSnapshot))) -or
+       (-not $Actual.exactPredecessor -and ($Actual.checkpoint.snapshotRevision -le $Candidate.intent.compatibility.registry.checkpoint.snapshotRevision -or
+          $Actual.checkpoint.sourceRevision -lt $Candidate.intent.compatibility.registry.checkpoint.sourceRevision -or
+          $Actual.checkpoint.eventDigest -ceq $Candidate.intent.compatibility.registry.checkpoint.eventDigest))){
+        throw 'RELEASE_HANDOFF_RECOVERY_ABSENCE_UNCONFIRMED'
+    }
+    # Retain exact stock proof using the existing unused-context archive
+    # shape. The original context, if any, is never removed or overwritten.
+    $Archive=Join-Path $ReleaseBase ('maintenance-unused-'+$Candidate.intent.authorization.attemptId+'.json')
+    $Retained=[ordered]@{context=$Context;absence=$Actual}
+    if(-not (Test-Path -LiteralPath $Archive)){Write-Private $Archive $Retained -FlushToDisk}
+    if(-not (Same-Json (Read-Private $Archive) $Retained)){throw 'RELEASE_HANDOFF_RECOVERY_ARCHIVE_CHANGED'}
+    return $Actual
+}
+
+function Invoke-OrdinaryCheck {
+    # Caller owns Open-ReleaseControllerLock, exactly as the main dispatcher.
+    param($Source,$Candidate,$Report,[string]$HandoffIntentDigest='',[scriptblock]$HandoffAdmission=$null,[switch]$HandoffResume)
+    Assert-Previous-Image-Retained $Source
+    if(Test-Path -LiteralPath $AttemptPointer){
+        $Last=Read-Private (Read-Private $AttemptPointer).record
+        if($Last.phase -cnotin @('Complete','Returned')){throw 'RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN'}
+    }
+    return (Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report -HandoffIntentDigest $HandoffIntentDigest -HandoffAdmission $HandoffAdmission -HandoffResume:$HandoffResume)
 }
 
 function Complete-OrdinarySuccessorCheck {
@@ -7339,6 +8175,10 @@ function Read-OrdinarySuccessorFreeze {
         preserveClaimedIds=@(Parse-PreservedUncertainRequests $script:PreserveClaimedJobs|Sort-Object)
         drain=$Drain;prepare=@{intentDigest=$Context.intentDigest;sourceRecordDigest=$Source.hash.ToLowerInvariant()
             ownerConfirmed=$true;begin=$Context.begin}}
+    if($Context.PSObject.Properties['checkAuthorization']){
+        if(-not $Context.PSObject.Properties['handoffIntentDigest']){throw 'RELEASE_HANDOFF_HISTORY_CHANGED'}
+        $Payload.checkAuthorization=$Context.checkAuthorization
+    }
     return (Read-SuccessorFreezeSeal $Payload $Source.runtime.stateVolume 'fortis-r7-maintenance-interlock')
 }
 
@@ -7616,7 +8456,8 @@ function Read-RegistrySuccessorDelivery {
 function Assert-CorrectiveRegistryContainer {
     param($C,[string]$Nonce,[string]$Image,[string]$Profile,[string]$Role,[string]$Commit,
           [ValidateSet('','created','running','exited')][string]$Status='',
-          [switch]$Accepted,[switch]$BootstrapRetained,[switch]$LatestPin)
+          [switch]$Accepted,[switch]$BootstrapRetained,[switch]$LatestPin,[switch]$HandoffPeer)
+    if($HandoffPeer -and (-not $LatestPin -or $Role -ceq 'preview')){throw 'RELEASE_HANDOFF_PAIRED_DELIVERY_REQUIRED'}
     $Id=$Nonce.Replace('-','')
     $Name='/fortis-registry-successor-'+$Id
     $Restart='no';$ExpectedStatus='created';$StateWrite=$true
@@ -7656,7 +8497,7 @@ function Assert-CorrectiveRegistryContainer {
        $C.HostConfig.PidsLimit -ne 64 -or $C.HostConfig.Memory -ne 536870912 -or
        $C.Path -cne 'python' -or (-not (Test-InspectEmptyArrayField $C.Config Entrypoint)) -or
        -not (Same-Json @($C.Config.Cmd) $Cmd) -or
-       -not (Same-Json @($C.Args) @($Cmd[1..($Cmd.Count-1)])) -or @($C.Mounts).Count -ne $(if($LatestPin){7}else{6})){
+       -not (Same-Json @($C.Args) @($Cmd[1..($Cmd.Count-1)])) -or @($C.Mounts).Count -ne $(if($HandoffPeer){9}elseif($LatestPin){7}else{6})){
         throw 'RELEASE_CORRECTIVE_REGISTRY_CONTAINER_CHANGED'
     }
     if($Role -cne 'source' -and $C.Config.Labels.'org.opencontainers.image.revision' -cne $Commit){
@@ -7670,6 +8511,10 @@ function Assert-CorrectiveRegistryContainer {
         @(('fortis-registry-source-'+$Id),'/run/fortis-registry-source',$false),
         @($(if($LatestPin){'fortis-r7-maintenance-interlock-v3'}else{'fortis-r7-maintenance-interlock'}),'/run/r7-maintenance',$false))
     if($LatestPin){$Mounts+=,@('fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',$false)}
+    if($HandoffPeer){
+        $Mounts+=,@('fortis-check-authority','/run/fortis-check-authority',$false)
+        $Mounts+=,@('fortis-check-peer','/run/fortis-check-peer',$false)
+    }
     foreach($Mount in $Mounts){
         Assert-Volume $Mount[0]
         $Found=@($C.Mounts|Where-Object{$_.Type -ceq 'volume' -and $_.Name -ceq $Mount[0] -and
@@ -8363,6 +9208,7 @@ function Get-SourceRecord {
                ($OriginalGeneration -and $OriginalGeneration.Value -cne $PrimaryGeneration.Value)){
                 throw 'RELEASE_SUCCESSOR_MAINTENANCE_CONTEXT_CHANGED'
             }
+            Assert-MachinePowerShellBindingEqual $P $Primary.runtime
             $P=$Primary.runtime
         }
     }
@@ -8466,6 +9312,8 @@ function Checked-Image-Binding {
         requireExactApproved=$script:PreserveApprovedExact
         confirmWorkerQuiescent=[bool]$ConfirmWorkerQuiescent
     }
+    if($script:MachineMaterialNonce){$Binding['machineMaterialNonce']=$script:MachineMaterialNonce}
+    if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){$Binding['releaseHandoff']=$true}
     if($script:RegistryDelivery){$Binding['registryDelivery']=$script:RegistryDelivery}
     if($script:CorrectivePair){$Binding['correctivePair']=$script:CorrectivePair}
     if($script:ExpandingCheck){$Binding['expandingCheck']=$script:ExpandingCheck}
@@ -9005,6 +9853,10 @@ function Admit {
         vaultVolume=$P.vaultVolume;ownerShell=(Read-OwnerShellFlag $P);status=$C.State.Status;requireHealthy=(-not $AllowUnhealthy)
         publisherActivationVolume=(Read-PublisherActivationVolume $P)
         machinePowerShellVolume=(Read-MachinePowerShellVolume $P)}
+    $MachineBinding=Read-MachinePowerShellBinding $P
+    if($MachineBinding.volume){$Expected.machinePowerShellDigest=$MachineBinding.digest}
+    if($MachineBinding.nonce){$Expected.machineMaterialNonce=$MachineBinding.nonce}
+    if(Read-ReleaseHandoffFlag $P){$Expected.releaseHandoff=$true}
     $RegistryProtected=Read-RegistryMountBinding $P
     if($RegistryProtected.readerVolume -and
        $P.releaseNonce -cne $RegistryProtected.releaseNonce){
@@ -9060,7 +9912,7 @@ function Admit {
     }
     if($Expected.machinePowerShellVolume){
         $Pinned=Read-MachinePowerShellDigest $P
-        $Observed=Image-MachinePowerShell-Preflight -ImageId $MountImage
+        $Observed=Image-MachinePowerShell-Preflight -ImageId $MountImage -Name $Expected.machinePowerShellVolume
         if($Observed -cne $Pinned){throw 'RELEASE_MACHINE_POWERSHELL_CONTENT_CHANGED'}
     }
     if($CredentialRecovery){
@@ -10874,9 +11726,446 @@ function Assert-CorrectiveRegistryPairSelfTest {
     }
 }
 
+# Typed CHECK uses the stock controller. The protected host inventory owns
+# all paths and pins; the only additional CLI selectors are action and mode.
+function Assert-TypedHandoffLifetime {
+    $Value=$env:FORTIS_CHECK_LIFETIME_HANDLE
+    if($env:OS -cne 'Windows_NT' -or $Value -cnotmatch '^[1-9][0-9]{0,19}$'){throw 'RELEASE_HANDOFF_LIFETIME_REQUIRED'}
+    $Code=@'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class FortisCheckLifetime {
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    public static extern uint GetFinalPathNameByHandleW(IntPtr handle,StringBuilder path,uint size,uint flags);
+}
+'@
+    if(-not ('FortisCheckLifetime' -as [type])){Add-Type -TypeDefinition $Code}
+    $Buf=[Text.StringBuilder]::new(32768)
+    $N=[FortisCheckLifetime]::GetFinalPathNameByHandleW([IntPtr]([Int64]$Value),$Buf,32768,0)
+    $Expected='\\?\'+(Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff\host.lock')
+    if($N -eq 0 -or $N -ge 32768 -or $Buf.ToString() -ine $Expected){throw 'RELEASE_HANDOFF_LIFETIME_CHANGED'}
+}
+function Read-TypedHandoff {
+    param([string]$Id,[string]$Mode)
+    Assert-TypedHandoffLifetime
+    if($Id -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'){
+        throw 'RELEASE_HANDOFF_ACTION_INVALID'
+    }
+    $Root=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    Assert-DirectoryAcl $Root
+    $Profile=Read-Private (Join-Path $Root 'profile.json')
+    $Inventory=Read-Private (Join-Path $Root 'materials.json')
+    if($Profile.schemaVersion -ne 2 -or $Inventory.schemaVersion -ne 1 -or
+       $Profile.controller -ine $PSCommandPath -or
+       (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash -ine $Profile.controllerSha256){
+        throw 'RELEASE_HANDOFF_CONTROLLER_CHANGED'
+    }
+    $Matches=@($Inventory.actions | Where-Object {$_.job.actionId -ceq $Id})
+    if($Matches.Count -ne 1){throw 'RELEASE_HANDOFF_ACTION_INVALID'}
+    $Entry=$Matches[0]
+    if($Entry.PSObject.Properties['retired'] -or $Entry.PSObject.Properties['acceptedRetirement']){throw 'RELEASE_HANDOFF_ORIGINAL_ACTION_REQUIRED'}
+    if($Entry.job.action -cne 'CHECK' -or $Entry.job.repository -cne 'AlexPastukhh/fortis-approvals' -or
+       $Entry.job.expectedPhase -cne 'NORMAL' -or $Entry.job.controllerSha256 -cne $Profile.controllerSha256 -or
+       $Entry.job.manifestDigest -cne $Entry.contextBinding.manifestDigest -or
+       $Entry.job.sourceSha -cne $Entry.manifest.sourceSha -or
+       $Entry.manifest.sourceRunId -cnotmatch '^[0-9a-f]{32}$' -or
+       $Entry.contextBinding.intentDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Entry.contextBinding.pairDigest -cnotmatch '^[0-9a-f]{64}$'){
+        throw 'RELEASE_HANDOFF_INTENT_CHANGED'
+    }
+    $Auth=$null
+    if($Mode -cin @('Check','Recover','Settle','Resume')){
+        $Launch=Read-Private (Join-Path $Root ('launch-'+$Id+'.json'))
+        $Auth=$Launch.authorization
+        if($Launch.schemaVersion -ne 1 -or $Launch.mode -cne $Mode -or
+           -not (Same-Json $Auth.job $Entry.job) -or -not (Same-Json $Auth.manifest $Entry.manifest) -or
+           $Auth.owner -cne $Profile.owner -or $Auth.actor -cne $Profile.actor){
+            throw 'RELEASE_HANDOFF_AUTHORIZATION_CHANGED'
+        }
+    }
+    return @{job=$Entry.job;manifest=$Entry.manifest;intent=$Entry.intent;contextBinding=$Entry.contextBinding
+        owner=$Profile.owner;actor=$Profile.actor;authorization=$Auth;profile=$Profile;entry=$Entry}
+}
+function Read-TypedHandoffSource {
+    param($Handoff)
+    $Run=$Handoff.manifest.sourceRunId
+    $Path=Join-Path $ReleaseBase ($Run+'\record.json')
+    $Record=Read-Private $Path
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    if($Record.runtime.runId -cne $Run -or $Hash -ine $Handoff.manifest.sourceRecordDigest){
+        throw 'RELEASE_HANDOFF_SOURCE_CHANGED'
+    }
+    return @{path=$Path;hash=$Hash;runtime=$Record.runtime}
+}
+function Read-TypedContextAnchor {
+    param($Handoff)
+    $Normal=$Handoff.intent.normal
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,readonly,volume-nocopy')
+    return (State-Helper @{action='successor_context_readback';instanceId=$Normal.registryInstanceId
+        scopeDigest=$Normal.scopeDigest;generation=$Normal.generation} $Mounts)
+}
+function Settle-TypedContext {
+    # Reconciliation ONLY: reproduce the one original durable host context
+    # from the Pending anchor and settle its exclusion. No projection/begin.
+    param($Source,$Handoff)
+    $Observed=Read-TypedContextAnchor $Handoff
+    if($Observed.state -ceq 'COMMITTED'){return @{state='NO_PENDING'}}
+    $Original=$Observed.anchor.context
+    if($Observed.state -cne 'PENDING' -or $Original.intentDigest -cne $Handoff.contextBinding.intentDigest -or
+       -not (Same-Json $Original.intent $Handoff.intent) -or
+       -not (Same-Json $Original.checkAuthorization $Handoff.authorization) -or
+       $Original.sourceRecordHash -ine $Source.hash){
+        throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+    }
+    $Path=Join-Path $ReleaseBase ('maintenance-'+$Source.runtime.runId+'.json')
+    if(Test-Path -LiteralPath $Path){
+        $Prior=Read-Private $Path
+        if(-not (Same-Json $Prior $Original)){
+            # Only the already archived predecessor of this exact replacement.
+            # The protected Pending anchor binds the new original, while the
+            # old context and unused proof must remain byte-equivalent.
+            if(-not $Handoff.entry.PSObject.Properties['replacement'] -or
+                -not (Same-Json $Original.replacement $Handoff.entry.replacement)){
+                throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+            }
+            $Archive=Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$Handoff.entry.replacementAttemptId+'.json'))
+            if(-not (Same-Json $Archive.context $Prior) -or
+               -not (Same-Json $Archive.absence $Original.replacement) -or
+               $Prior.intentDigest -cne $Archive.absence.intentDigest -or
+               $Prior.intent.authorization.attemptId -cne $Handoff.entry.replacementAttemptId){
+                throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+            }
+            Write-Private $Path $Original -FlushToDisk
+        }
+    }else{Write-Private $Path $Original -FlushToDisk}
+    if(-not (Same-Json (Read-Private $Path) $Original)){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
+    $Settled=State-Helper @{action='successor_context_fence';mode='seal';fence=$Observed.anchor.fence;context=$Original} $Mounts -Root
+    if($Settled.state -cne 'SEALED' -or $Settled.intentDigest -cne $Original.intentDigest){
+        throw 'RELEASE_HANDOFF_CONTEXT_SETTLEMENT_UNKNOWN'
+    }
+    return @{state='SETTLED';intentDigest=$Original.intentDigest}
+}
+function Read-TypedHandoffEvidence {
+    param($Source,$Handoff)
+    $Path=Join-Path $ReleaseBase ('maintenance-'+$Source.runtime.runId+'.json')
+    $Context=Read-Private $Path
+    if($Context.intentDigest -cne $Handoff.contextBinding.intentDigest -or
+       $Context.pairDigest -cne $Handoff.contextBinding.pairDigest -or
+       -not (Same-Json $Context.intent $Handoff.intent) -or
+       -not (Same-Json $Context.checkAuthorization.job $Handoff.job) -or
+       -not (Same-Json $Context.checkAuthorization.manifest $Handoff.manifest) -or
+       ([bool]$Context.PSObject.Properties['driftPredecessor'] -ne [bool]$Handoff.entry.PSObject.Properties['driftPredecessor']) -or
+       ($Context.PSObject.Properties['driftPredecessor'] -and
+          -not (Same-Json $Context.driftPredecessor $Handoff.entry.driftPredecessor))){
+        throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+    }
+    $Begin=$Context.begin
+    if(-not $Begin){$Begin=Invoke-SuccessorControllerPeer $Source $Context.intentDigest -Readback}
+    if($Begin.result -cne 'PROTECTED_PAIR_BEGIN_READBACK_ONLY' -or $Begin.intentDigest -cne $Context.intentDigest){
+        throw 'RELEASE_HANDOFF_ORIGINAL_BEGIN_UNKNOWN'
+    }
+    # Even on CHECK_SEALED the original begin is independently checked by
+    # the Gateway against both scoped Registry receipts.
+    $Outcome=@{state='BEGIN_RECEIPTS_VERIFIED';attemptId=$Handoff.contextBinding.attemptId
+        intentDigest=$Context.intentDigest;pairDigest=$Context.pairDigest;receiptDigest=$Begin.registryDigest}
+    $Pub=$null
+    try{$Pub=(Read-SuccessorPublication $Source).anchor}catch{}
+    if($Pub -and $Pub.state -ceq 'Committed' -and $Pub.record.phase -ceq 'CHECK_SEALED' -and
+       $Pub.record.attempt.attemptId -ceq $Outcome.attemptId -and $Context.payload){
+        $CheckPath=Successor-CheckRecordPath $Outcome.attemptId
+        $Check=Read-Private $CheckPath
+        if($Check.schema -cne 'fortis-extension-image-check-v1' -or $Check.phase -cne 'Ready' -or
+           $Check.binding.ordinaryIntentDigest -cne $Context.intentDigest -or
+           -not (Same-Json $Check.maintenanceSeal.handoffHistory.authorization $Context.checkAuthorization)){
+            throw 'RELEASE_HANDOFF_CHECK_SEAL_CHANGED'
+        }
+        $Outcome.state='CHECK_SEALED'
+        $Outcome.receiptDigest=(Get-FileHash -LiteralPath $CheckPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    return @{outcome=$Outcome;evidence=@{job=$Handoff.job;manifest=$Handoff.manifest;context=$Context
+        observedRunId=$Source.runtime.runId}}
+}
+# Read the exact original CHECK/Apply/Backup/Promote chain. Called only
+# under the inherited host lease AND stock controller.lock. A predecessor
+# observation after an ambiguous launch is not proof of no effect.
+function Read-TypedDelivery {
+    param($Handoff)
+    $Original=Read-TypedHandoffSource $Handoff
+    $Evidence=Read-TypedHandoffEvidence $Original $Handoff
+    $Id=$Handoff.contextBinding.attemptId
+    $CheckPath=Successor-CheckRecordPath $Id
+    $Check=Read-Private $CheckPath
+    $Hash=(Get-FileHash -LiteralPath $CheckPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $Context=$Evidence.evidence.context
+    if($Check.schema -cne 'fortis-extension-image-check-v1' -or $Check.phase -cne 'Ready' -or
+       $Check.binding.ordinaryIntentDigest -cne $Handoff.contextBinding.intentDigest -or
+       -not (Same-Json $Check.maintenanceSeal.handoffHistory.authorization $Context.checkAuthorization)){
+        throw 'RELEASE_HANDOFF_CHECK_SEAL_CHANGED'
+    }
+    $Current=Get-SourceRecord
+    $Result=[ordered]@{attemptId=$Id;checkDigest=$Hash;phase='CHECK_SEALED';recordDigest=$Hash
+        backupDigest=$null;completion=$null}
+    if($Current.hash -ieq $Original.hash){
+        if($Evidence.outcome.state -ceq 'CHECK_SEALED'){return $Result}
+        $Publication=(Read-SuccessorPublication $Current).anchor
+        if($Publication.state -cne 'Committed' -or $Publication.record.phase -cne 'RECOVERY_HOLD' -or
+           $Publication.record.attempt.attemptId -cne $Id -or
+           $Publication.record.generation -cne $Handoff.intent.normal.generation){
+            throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'
+        }
+        $Path=(Read-Private $AttemptPointer).record
+        $Attempt=Read-Private $Path
+        if($Attempt.phase -cne 'Returned' -or -not $Attempt.PSObject.Properties['ordinaryReturn'] -or
+           -not $Attempt.PSObject.Properties['ordinaryHandover'] -or $Attempt.PSObject.Properties['expandingHandover'] -or
+           $Attempt.bootstrapOwnerGo.attemptId -cne $Id -or
+           $Attempt.bootstrapOwnerGo.intentDigest -cne $Handoff.contextBinding.intentDigest -or
+           $Attempt.bootstrapOwnerGo.checkDigest -cne $Hash -or $Attempt.source.hash -ine $Current.hash){
+            throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'
+        }
+        $script:R=$Attempt;$script:RecordPath=$Path;$script:Image=$Attempt.runtime.image
+        # The owning Return implementation verifies actual stopped target,
+        # healthy retained source, exact original holds and checkpoint. Its
+        # explicit readback branch cannot publish, start, stop, or save.
+        $Actual=Return-BootstrapPreparedPair -ReadbackOnly
+        # The existing live peer preflight binds CURRENT Registry hold
+        # digest and checkpoint. The original paired hold bytes are retained
+        # in the context. The begin endpoint is not legal in RECOVERY_HOLD.
+        if(-not (Same-Json $Actual.publication $Publication) -or
+           $Actual.checkpoint.registryDigest -cne $Context.begin.registryDigest -or
+           $Publication.registryDigest -cne $Context.begin.registryDigest){
+            throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'
+        }
+        $Checkpoint=@{}
+        foreach($Field in @('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')){
+            $Checkpoint[$Field]=$Actual.checkpoint.$Field
+        }
+        if(-not (Same-Json $Checkpoint $Context.begin.checkpoint) -or
+           -not (Same-Json (Read-SuccessorPublication $Current).anchor $Publication)){
+            throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'
+        }
+        return @{phase='RETURNED_RECOVERY_HOLD';attemptId=$Id;checkDigest=$Hash
+            recordDigest=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            publication=$Publication;holdSnapshot=$Context.begin.holdSnapshot;checkpoint=$Checkpoint}
+    }
+    $Release=Read-Private $Current.path
+    $Go=$Release.bootstrapOwnerGo
+    if(-not $Release.PSObject.Properties['ordinaryHandover'] -or $Release.source.hash -ine $Original.hash -or
+       $Release.source.path -cne $Original.path -or $Release.bootstrapCheckRecord -cne $CheckPath -or
+       $Release.bootstrapCheckHash -ine $Hash -or $Go.attemptId -cne $Id -or
+       $Go.intentDigest -cne $Handoff.contextBinding.intentDigest -or $Go.checkDigest -cne $Hash -or
+       $Go.targetGeneration -cne $Handoff.intent.authorization.targetGeneration -or
+       $Release.runtime.image -cne ('sha256:'+$Handoff.manifest.artifacts.gateway) -or
+       $Release.bootstrapReceiver.image -cne ('sha256:'+$Handoff.manifest.artifacts.registry) -or
+       $Release.runtime.registryReleaseNonce -cne $Handoff.manifest.targetNonce -or
+       $Release.phase -cne 'Complete' -or -not $Release.activated -or -not $Release.probesPassed){
+        throw 'RELEASE_HANDOFF_DELIVERY_CHANGED'
+    }
+    $script:R=$Release;$script:RecordPath=$Current.path
+    $script:Image=$Current.runtime.image
+    $Post=Read-BootstrapPostContext $Current
+    $Publication=Read-SuccessorRuntimePublication $Current.runtime
+    if($Publication.record.attempt.attemptId -cne $Id -or
+       $Publication.record.generation -cne $Go.targetGeneration){throw 'RELEASE_HANDOFF_DELIVERY_CHANGED'}
+    $Phase=$Publication.record.phase
+    if($Phase -cnotin @('STAGED_TARGET_FROZEN','BACKUP_FROZEN','NORMAL')){
+        throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'
+    }
+    $Gateway=Container $Current.runtime.pilotId
+    $Registry=Container $Release.bootstrapReceiver.id
+    if($Gateway.State.Status -cne 'running' -or $Gateway.State.Health.Status -cne 'healthy' -or
+       $Registry.State.Status -cne 'running'){throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'}
+    Admit $Gateway $Current.runtime
+    $Result.phase=$Phase;$Result.recordDigest=$Current.hash.ToLowerInvariant()
+    if($Phase -ceq 'STAGED_TARGET_FROZEN'){return $Result}
+    $BackupPath=Join-Path $ReleaseBase ('primary-backup-'+$Current.runtime.runId+'\record.json')
+    if((Read-Private (Join-Path $ReleaseBase 'primary-backup.json')).record -cne $BackupPath){
+        throw 'RELEASE_HANDOFF_BACKUP_UNKNOWN'
+    }
+    $Backup=Read-Private $BackupPath
+    if($Backup.schema -cne 'fortis-primary-backup-v1' -or $Backup.phase -cne 'Complete' -or
+       $Backup.sourceRecord -cne $Current.path -or $Backup.sourceHash -ine $Current.hash -or
+       $Backup.containerId -cne $Gateway.Id -or $Backup.image -cne $Current.runtime.image -or
+       $Backup.stateVolume -cne $Current.runtime.stateVolume -or
+       -not (Same-Json $Backup.registryReserve.holdSnapshot $Context.begin.holdSnapshot) -or
+       -not (Same-Json (Receipt $Backup.backupVolume) $Backup.receipt -Scope receipt)){
+        throw 'RELEASE_HANDOFF_BACKUP_UNKNOWN'
+    }
+    $Result.backupDigest=(Get-FileHash -LiteralPath $BackupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if($Phase -ceq 'NORMAL'){
+        if($Post){throw 'RELEASE_HANDOFF_DELIVERY_UNKNOWN'}
+        $Completion=Read-Private (Join-Path (Split-Path $Current.path -Parent) 'bootstrap-completion.json')
+        if(-not $Completion.close -or -not $Completion.proof -or
+           $Completion.backupDigest -cne $Result.backupDigest -or
+           -not (Same-Json $Completion.close.normal $Publication.record)){
+            throw 'RELEASE_HANDOFF_COMPLETION_CHANGED'
+        }
+        $Result.completion=@{pending=$Completion.proof.pending;evidence=$Completion.proof.evidence
+            readback=$Completion.close.readback;normal=$Completion.close.normal}
+    }
+    return $Result
+}
+function Read-ConditionalPhaseApproval {
+    param($Handoff,[string]$Mode,$Before)
+    $Check=Read-Private (Successor-CheckRecordPath $Handoff.contextBinding.attemptId)
+    $History=$Check.maintenanceSeal.handoffHistory
+    $Current=Get-SourceRecord
+    $OwnerHash=$Check.sourceReceipt.sha256.'owner.sqlite'
+    if($OwnerHash -cnotmatch '^[0-9a-f]{64}$' -or
+       $Current.runtime.stateVolume -cnotmatch '^fortis-github-pilot-state-[0-9a-f]{32}$'){
+        throw 'RELEASE_PHASE_APPROVAL_UNCONFIRMED'
+    }
+    Assert-Volume $Current.runtime.stateVolume
+    # Current installed state is the original frozen state or its verified
+    # successor copy. State helper runs the exact pinned image, networkless,
+    # non-root, with no mutable Core/auth mount.
+    $PriorImage=$script:Image
+    try {
+        $script:Image='sha256:'+$Handoff.manifest.artifacts.gateway
+        $Approval=State-Helper @{action='conditional_phase_readback';intent=$Handoff.intent
+            authorization=$History.authorization;history=$History;phase=$Mode;predecessor=$Before;ownerDbSha256=$OwnerHash} @('--mount',
+            ('type=volume,source='+$Current.runtime.stateVolume+',target=/source,readonly,volume-nocopy'))
+    } finally {$script:Image=$PriorImage}
+    $Digest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Before)))).ToLowerInvariant()
+    if($Approval.state -cne 'AUTHORIZED_BEFORE_EFFECT' -or $Approval.phase -cne $Mode -or
+       $Approval.attemptId -cne $Before.attemptId -or $Approval.predecessorDigest -cne $Digest -or
+       $Approval.approvalId -cnotmatch '^[0-9a-f-]{36}$' -or $Approval.expiresAt -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()){
+        throw 'RELEASE_PHASE_APPROVAL_UNCONFIRMED'
+    }
+    return $Approval
+}
+function Confirm-TypedDeliveryPhase {
+    param($Handoff,[string]$Mode)
+    $Before=Read-TypedDelivery $Handoff
+    $Expected=@{Apply='CHECK_SEALED';Backup='STAGED_TARGET_FROZEN';Promote='BACKUP_FROZEN'}[$Mode]
+    if(-not $Expected -or $Before.phase -cne $Expected){throw 'RELEASE_HANDOFF_DELIVERY_PREDECESSOR'}
+    # One independent phase-local decision, before any phase write. For
+    # typed Apply the owning effect later rechecks the SAME seal and pin.
+    $Pin=if($Mode -ceq 'Promote'){$Before.backupDigest}else{$Before.recordDigest}
+    $Confirm=$Mode.ToUpperInvariant()+' SUCCESSOR '+$Pin
+    $GatePath=$null;$Gate=$null
+    if($HandoffDeliveryId){
+        $GatePath=Join-Path (Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff') ('delivery-'+$Handoff.job.actionId+'-'+$HandoffDeliveryId+'.json')
+        $Gate=Read-Private $GatePath
+        if($Gate.schemaVersion -notin @(1,2) -or $Gate.gateId -cne $HandoffDeliveryId -or
+           $Gate.intentDigest -cne $Handoff.contextBinding.intentDigest -or $Gate.action -cne $Mode -or
+           $Gate.state -cne 'RESERVED' -or -not (Same-Json $Gate.predecessor $Before)){
+            throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'
+        }
+        # The host checked the exact jobDigest before native launch; the
+        # controller independently checks the exact job/intent/predecessor.
+        $JobDigest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Handoff.job)))).ToLowerInvariant()
+        if($Gate.jobDigest -cne $JobDigest){throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'}
+    }
+    $PortalPhase=$Handoff.ContainsKey('profile') -and $Handoff.profile.PSObject.Properties['phaseMode'] -and
+        $Handoff.profile.phaseMode -ceq 'portal'
+    $PhaseApproval=$null
+    if($PortalPhase){
+        if(-not $Gate -or $Gate.schemaVersion -ne 2){throw 'RELEASE_PHASE_APPROVAL_UNCONFIRMED'}
+        $PhaseApproval=Read-ConditionalPhaseApproval $Handoff $Mode $Before
+        $Accepted=$true
+    }else{$Accepted=(Read-Host ('Type '+$Confirm)) -ceq $Confirm}
+    if(-not (Same-Json (Read-TypedDelivery $Handoff) $Before)){throw 'RELEASE_HANDOFF_DELIVERY_CHANGED'}
+    if($GatePath){
+        if(-not (Same-Json (Read-Private $GatePath) $Gate)){throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'}
+        $Gate.state=if(-not $Accepted){'DECLINED_BEFORE_EFFECT'}
+            elseif($Gate.schemaVersion -eq 2){'AUTHORIZED_BEFORE_EFFECT'}
+            else{'EFFECT_ADMITTED'}
+        Write-Private $GatePath $Gate -FlushToDisk
+        if(-not (Same-Json (Read-Private $GatePath) $Gate)){throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'}
+    }
+    if(-not $Accepted){
+        return @{state='DECLINED_BEFORE_EFFECT';action=$Mode;predecessor=$Before}
+    }
+    $script:TypedDeliveryApproval=@{action=$Mode;pin=$Pin;attemptId=$Before.attemptId}
+    if($GatePath -and $Gate.schemaVersion -eq 2){
+        $script:TypedDeliveryGate=@{path=$GatePath;record=$Gate;approval=$PhaseApproval}
+    }
+}
+function Set-TypedDeliveryEffectAdmitted {
+    param([string]$Mode)
+    if(-not $script:TypedDeliveryGate){return} # original/manual/fixture v1
+    $Saved=$script:TypedDeliveryGate
+    $Gate=Read-Private $Saved.path
+    if(-not $script:TypedDeliveryApproval -or $script:TypedDeliveryApproval.action -cne $Mode -or
+       $Gate.action -cne $Mode -or $Gate.state -cne 'AUTHORIZED_BEFORE_EFFECT' -or
+       -not (Same-Json $Gate $Saved.record)){
+        throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'
+    }
+    if($Saved.approval){
+        $Fresh=Read-ConditionalPhaseApproval $script:TypedHandoff $Mode $Gate.predecessor
+        if(-not (Same-Json $Fresh $Saved.approval)){throw 'RELEASE_PHASE_APPROVAL_UNCONFIRMED'}
+    }
+    $Gate.state='EFFECT_ADMITTED'
+    Write-Private $Saved.path $Gate -FlushToDisk
+    if(-not (Same-Json (Read-Private $Saved.path) $Gate)){throw 'RELEASE_HANDOFF_DELIVERY_GATE_CHANGED'}
+    $script:TypedDeliveryGate=$null
+}
+function Write-TypedHandoffResult {
+    param($Value)
+    [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+    Write-Output ('FORTIS_HANDOFF_RESULT '+(ConvertTo-BoundedReleaseJson $Value))
+}
+
+if($HandoffMode -or $HandoffActionId -or $HandoffDeliveryId){
+    $PhaseMode=$HandoffMode -cin @('Apply','Backup','Promote')
+    if(($PhaseMode -and $HandoffDeliveryId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') -or
+       (-not $PhaseMode -and $HandoffDeliveryId)){throw 'RELEASE_HANDOFF_DELIVERY_GATE_REQUIRED'}
+    $ExpectedAction=if($HandoffMode -ceq 'MaterialSettlement'){'SettleOrdinaryMaterial'}elseif($HandoffMode -cin @('Apply','Backup','Promote')){$HandoffMode}else{'Check'}
+    if(-not $HandoffMode -or -not $HandoffActionId -or $Action -cne $ExpectedAction -or
+       @($ForwardParameters.Keys | Where-Object {$_ -cnotin @('Action','HandoffMode','HandoffActionId','HandoffDeliveryId')}).Count){
+        throw 'RELEASE_HANDOFF_ARGUMENTS_INVALID'
+    }
+    $script:TypedHandoff=Read-TypedHandoff $HandoffActionId $HandoffMode
+    $M=$script:TypedHandoff.manifest
+    $Settings=$script:TypedHandoff.profile.settings
+    # Owner-reviewed settings are exact retained config/probe files, never
+    # caller-selected script/argv. Their hashes are checked before use.
+    if($HandoffMode -cnotin @('Backup','Promote','DeliveryEvidence','MaterialSettlement')){
+    $Config=[string]$Settings.config;$Probes=[string]$Settings.probes
+    foreach($Item in @(@($Config,$Settings.configSha256),@($Probes,$Settings.probesSha256))){
+        if(-not $Item[0] -or $Item[1] -cnotmatch '^[0-9a-f]{64}$' -or
+           (Get-FileHash -LiteralPath $Item[0] -Algorithm SHA256).Hash -ine $Item[1]){
+            throw 'RELEASE_HANDOFF_CONFIGURATION_CHANGED'
+        }
+    }
+    $script:Image='sha256:'+$M.artifacts.gateway;$Image=$script:Image
+    $SourceSha=$M.sourceSha;$EnableRegistryMount=[switch]$true
+    $RegistryReleaseNonce=$M.targetNonce
+    $RegistryExpectedSourceDigest=$script:TypedHandoff.intent.compatibility.gateway.sourceDigest
+    $SuccessorRegistryImage='sha256:'+$M.artifacts.registry
+    $SuccessorRegistryProfileSha256=$M.registryProfileDigest
+    $VaultVolume=$Settings.vaultVolume
+    $EnableDynamicGitHubRepositories=[switch]([bool]$Settings.enableDynamicGitHubRepositories)
+    $EnableOwnerShell=[switch]([bool]$Settings.enableOwnerShell)
+    $EnableActionCoreNetwork=[switch]([bool]$Settings.enableActionCoreNetwork)
+    $EnableObservatoryNetwork=[switch]([bool]$Settings.enableObservatoryNetwork)
+    $CiControlRepositories=[string]$Settings.ciControlRepositories
+    $script:PreserveUncertainRequests=[string]$Settings.preserveUncertainRequests
+    $script:PreserveClaimedJobs=[string]$Settings.preserveClaimedJobs
+    $script:PreserveUncertainExact=[bool]$script:PreserveUncertainRequests
+    $script:PreserveClaimedExact=[bool]$script:PreserveClaimedJobs
+    if($HandoffMode -ceq 'Apply'){$CheckedImageRecord=Successor-CheckRecordPath $script:TypedHandoff.contextBinding.attemptId}
+    }
+    # This flag does not stand in for the existing interactive BEGIN/RESUME
+    # confirmation. The host quiescence attestation is independently checked
+    # against the shell ledger by the Executor under the same exclusion.
+    $ConfirmWorkerQuiescent=[switch]$true
+}
 if($Action -ne 'BackupCleanup' -and $ForwardParameters.ContainsKey('BackupIds')){throw 'BACKUP_CLEANUP_ARGUMENT_ACTION_INVALID'}
 if($Action -ne 'ReleaseStateCleanup' -and $ForwardParameters.ContainsKey('RunIds')){throw 'RELEASE_STATE_CLEANUP_ARGUMENT_ACTION_INVALID'}
 if($Action -cnotin @('BackupCleanup','ReleaseStateCleanup') -and $ForwardParameters.ContainsKey('Preview')){throw 'BACKUP_CLEANUP_ARGUMENT_ACTION_INVALID'}
+if($MachineMaterialAdoptionRecord -or $MachineMaterialAdoptionSha256){
+    if(-not $MachineMaterialAdoptionRecord -or $MachineMaterialAdoptionSha256 -cnotmatch '^[0-9a-f]{64}$' -or
+       -not $ConfirmWorkerQuiescent -or $Auto -or $HandoffMode -or $EnableMachinePowerShell -or
+       ($Action -cne 'PreviewEnrollment' -and ($Action -cnotin @('Check','Apply') -or
+        -not $ExpandingEnrollmentRecord -or -not $EnableRegistryMount -or -not $EnableReleaseHandoff))){
+        throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_ACTION_INVALID'
+    }
+}
 if($Action -eq 'SelfTest'){
     # CI and owner SelfTest must exercise the same strict variable semantics.
     # This is a fixture-only path; no Docker/Primary release is attempted.
@@ -11242,34 +12531,1175 @@ if($Action -eq 'SelfTest'){
 function Open-ReleaseControllerLock {
     $LockPath=Join-Path $ReleaseBase 'controller.lock'
     if((Test-Path -LiteralPath $LockPath) -and ((Get-Item -LiteralPath $LockPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'RELEASE_LOCK_REPARSE_POINT_DENIED'}
-    try{return [IO.File]::Open($LockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)}catch{throw 'RELEASE_CONTROLLER_ALREADY_RUNNING_OR_LOCK_UNAVAILABLE'}
+    $HostLease=$null;$StockLease=$null
+    try {
+        # The protected Executor owns host.lock before invoking typed CHECK.
+        # Manual stock effects take the same exclusion in the same order.
+        # No manual continuation of unresolved durable handoff is admitted.
+        if($env:OS -ceq 'Windows_NT'){
+            $HostRoot=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+            if(Test-Path -LiteralPath $HostRoot){
+                Assert-DirectoryAcl $HostRoot
+                if($script:TypedHandoff -or $script:TypedPreparation){Assert-TypedHandoffLifetime}
+                else{
+                    $HostPath=Join-Path $HostRoot 'host.lock'
+                    if((Get-Item -LiteralPath $HostPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RELEASE_LOCK_REPARSE_POINT_DENIED'}
+                    $Profile=Read-Private (Join-Path $HostRoot 'profile.json')
+                    Assert-DirectoryAcl $Profile.executorRoot
+                    $HostLease=[IO.File]::Open($HostPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+                    $Py=(Get-Command py.exe -CommandType Application -ErrorAction Stop).Source
+                    Push-Location -LiteralPath $Profile.executorRoot
+                    try{
+                        $RecoveryArgs=@()
+                        if($Action -cin @('Apply','Return') -and $AttemptRecord){$RecoveryArgs=@($Action,$AttemptRecord)}
+                        elseif($Action -cin @('Backup','Promote')){$RecoveryArgs=@($Action)}
+                        $Guard=& $Py -3 -m fortis_powershell_executor.protected_release_host --manual-admission @RecoveryArgs
+                        if($LASTEXITCODE -ne 0 -or $Guard -cne 'FORTIS_RELEASE_MANUAL_ADMISSION_PASS'){
+                            throw 'RELEASE_HANDOFF_UNRESOLVED'
+                        }
+                    }finally{Pop-Location}
+                }
+            }elseif($script:TypedHandoff -or $script:TypedPreparation){throw 'RELEASE_PROTECTED_HOST_REQUIRED'}
+        }
+        $StockLease=[IO.File]::Open($LockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+        if(-not $HostLease){return $StockLease}
+        $Both=[pscustomobject]@{stock=$StockLease;hostLease=$HostLease}
+        $Both|Add-Member -MemberType ScriptMethod -Name Dispose -Value {try{$this.stock.Dispose()}finally{$this.hostLease.Dispose()}}
+        return $Both
+    }catch{
+        if($StockLease){$StockLease.Dispose()}
+        if($HostLease){$HostLease.Dispose()}
+        throw
+    }
 }
-if($Action -ceq 'PrepareOrdinary'){
+function Invoke-OrdinaryMaterialPublication {
+    param($Request)
+    Assert-Volume 'fortis-release-handoff'
+    Assert-OnlyWriter 'fortis-release-handoff'
+    $Mode=$Request.mode
+    $Suffix=if($Mode -cin @('publish','retire-publish')){''}else{',readonly'}
+    $Mount='type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,volume-nocopy'+$Suffix
+    $Code=@'
+import json,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.extensions.ordinary_material_publication import publish
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+print(sc.canonical(publish(json.load(sys.stdin))))
+'@
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
+        '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','256m',
+        '--mount',$Mount,$script:Image)
+    return (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Request))|ConvertFrom-Json
+}
+function Assert-OrdinaryPreparationAuthority {
+    param($Pins,$Source)
+    if($Source.runtime.pilotId -cnotmatch '^[0-9a-f]{64}$' -or
+       $Pins.sourceRecordDigest -cne $Source.hash.ToLowerInvariant()){
+        throw 'RELEASE_ORDINARY_PREPARE_AUTHORITY_SOURCE_CHANGED'
+    }
+    # This is the existing private read-only authority peer, not the
+    # CHECK approval and not an execution/reservation endpoint.
+    foreach($V in @('fortis-check-authority','fortis-check-peer')){Assert-Volume $V}
+    # The admitted incumbent Gateway owns the live authority socket.
+    Assert-OnlyWriter 'fortis-check-authority'
+    Assert-OnlyWriter 'fortis-check-peer' $Source.runtime.pilotId
+    $Code=@'
+import json,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.extensions.maintenance_interlock_reader import authorize_preparation
+print(authorize_preparation(json.load(sys.stdin)))
+'@
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
+        '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','256m',
+        '--mount','type=volume,source=fortis-check-authority,target=/run/fortis-check-authority,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-check-peer,target=/run/fortis-check-peer,readonly,volume-nocopy',
+        $script:Image)
+    $Proof=Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Pins)
+    if($Proof -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_ORDINARY_PREPARE_AUTHORITY_DENIED'}
+}
+function Invoke-OrdinaryResourceAuthority {
+    param($Source,$Record=$null,[string]$Effect='',$RetireJob=$null,$AcceptedProof=$null,$AcceptedReadback=$null,$ContextPredecessor=$null)
+    Assert-Volume 'fortis-check-authority';Assert-Volume 'fortis-check-peer'
+    Assert-OnlyWriter 'fortis-check-authority';Assert-OnlyWriter 'fortis-check-peer' $Source.runtime.pilotId
+    $Code=@'
+import json,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.extensions.maintenance_interlock_reader import ordinary_candidate,authorize_ordinary_resource,ordinary_retirement
+p=json.load(sys.stdin)
+if not p:out={'candidate':ordinary_candidate()}
+elif set(p)=={'retireJob'}:out={'retirement':ordinary_retirement(p['retireJob'])}
+elif set(p) in ({'retireJob','proof','readback'},{'retireJob','proof','readback','contextPredecessor'}):out={'retirement':ordinary_retirement(p['retireJob'],proof=p['proof'],readback=p['readback'],context_predecessor=p.get('contextPredecessor'))}
+else:out={'proof':authorize_ordinary_resource(p['candidate'],p['nonce'],p['effect'])}
+print(json.dumps(out))
+'@
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
+        '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','32','--memory','256m',
+        '--mount','type=volume,source=fortis-check-authority,target=/run/fortis-check-authority,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-check-peer,target=/run/fortis-check-peer,readonly,volume-nocopy',$Source.runtime.image)
+    $Payload=if($RetireJob){
+        if($AcceptedProof){
+            $Body=@{retireJob=$RetireJob;proof=$AcceptedProof;readback=$AcceptedReadback}
+            if($ContextPredecessor){$Body.contextPredecessor=$ContextPredecessor}
+            $Body
+        }
+        else{@{retireJob=$RetireJob}}
+    }elseif($Record){@{candidate=$Record.candidate;nonce=$Record.targetNonce;effect=$Effect}}else{@{}}
+    $Result=(Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload))|ConvertFrom-Json
+    if($RetireJob){return $Result.retirement}
+    if($Record){if($Result.proof -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_ORDINARY_RESOURCE_AUTHORITY_DENIED'}}
+    else{return $Result.candidate}
+}
+function Get-OrdinaryResourceNames {
+    param([string]$Nonce)
+    if($Nonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    $Id=$Nonce.Replace('-','')
+    return [ordered]@{
+        'gateway-image'='fortis-ordinary-gateway:'+$Id;'registry-image'='fortis-ordinary-registry:'+$Id
+        'registry-prepared'='fortis-registry-config-e13b-'+$Id+'-prepared'
+        'registry-config'='fortis-registry-config-e13b-'+$Id
+        'registry-state'='fortis-registry-state-e13b-'+$Id
+        'registry-backup'='fortis-registry-bootstrap-backup-'+$Id
+        'validator'='fortis-registry-source-'+$Id;'socket'='fortis-registry-read-'+$Id
+        'evidence'='fortis-registry-source-evidence-'+$Id
+        'gateway-prepared'='fortis-r7-registry-reader-'+$Id+'-prepared'
+        'gateway-reader'='fortis-r7-registry-reader-'+$Id
+        'registry-keys'='fortis-registry-next-keys-'+$Id;'gateway-keys'='fortis-r7-registry-next-keys-'+$Id
+    }
+}
+function Read-OrdinaryResourceSourceStatus {
+    param($Candidate)
+    # Observation only. Mirror owns guarded fast-forward; never pull here.
+    $Result=[ordered]@{requiredSha=$Candidate.sourceCursor;observedSha=$null;condition='UNKNOWN'}
+    if(-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.git'))){
+        $Result.condition='MISSING';return $Result
+    }
+    try{
+        $Git=(Get-Command git.exe -CommandType Application).Source
+        $Head=Private-Process @('--no-optional-locks','-C',$SourceRoot,'rev-parse','HEAD') '' $Git
+        if($Head -cnotmatch '^[0-9a-f]{40}$'){return $Result}
+        $Result.observedSha=$Head
+        $Origin=Private-Process @('--no-optional-locks','-C',$SourceRoot,'remote','get-url','origin') '' $Git
+        if($Origin -cnotin @('https://github.com/AlexPastukhh/fortis-approvals','https://github.com/AlexPastukhh/fortis-approvals.git')){
+            $Result.condition='ORIGIN_CHANGED';return $Result
+        }
+        if((Private-Process @('--no-optional-locks','-C',$SourceRoot,'status','--porcelain=v1','--untracked-files=all') '' $Git)){
+            $Result.condition='DIRTY';return $Result
+        }
+        if((Private-Process @('--no-optional-locks','-C',$SourceRoot,'branch','--show-current') '' $Git) -cne 'main'){
+            $Result.condition='OFF_MAIN';return $Result
+        }
+        if($Head -cne $Candidate.sourceCursor){$Result.condition='STALE';return $Result}
+        if($Candidate.sourceSha -cne $Head){
+            $null=Private-Process @('--no-optional-locks','-C',$SourceRoot,'merge-base','--is-ancestor',$Candidate.sourceSha,$Head) '' $Git
+        }
+        if((Private-Process @('--no-optional-locks','-C',$SourceRoot,'rev-parse',($Candidate.sourceSha+'^{tree}')) '' $Git) -cne $Candidate.treeSha -or
+           (Get-FileHash -LiteralPath (Join-Path $SourceRoot 'release\targets.yaml') -Algorithm SHA256).Hash -ine $Candidate.catalogSha256){
+            $Result.condition='PIN_CHANGED';return $Result
+        }
+        $Result.condition='EXACT'
+    }catch{ $Result.condition='UNKNOWN' }
+    return $Result
+}
+function Assert-OrdinaryResourceSource {
+    param($Candidate)
+    if((Read-OrdinaryResourceSourceStatus $Candidate).condition -cne 'EXACT'){
+        throw 'PREPARATION_WAIT_EXACT_SOURCE'
+    }
+}
+function Get-OrdinaryCapacityBudget {
+    param([long[]]$Sizes,[long]$SourceBytes,[long]$BuildPeakBytes,[long]$WindowsFree,[long]$GuestFree)
+    # Same conservative copy/20%/1GiB budget as the reviewed release
+    # capacity probes, with the finite handoff inventory bound included.
+    if($Sizes.Count -ne 5 -or $SourceBytes -le 0 -or $SourceBytes -ge [Math]::Pow(2,53) -or $BuildPeakBytes -lt 0 -or $BuildPeakBytes -ge [Math]::Pow(2,53) -or
+       $WindowsFree -lt 0 -or $GuestFree -lt 0){throw 'RELEASE_CAPACITY_INPUT_INVALID'}
+    foreach($N in $Sizes){if($N -le 0 -or $N -ge [Math]::Pow(2,53)){throw 'RELEASE_CAPACITY_INPUT_INVALID'}}
+    $Copies=[long](2*($Sizes[0]+$Sizes[1]+$Sizes[2]+$Sizes[3]+524288))
+    $Additional=[long]($Copies+$Sizes[4]+$BuildPeakBytes+2*$SourceBytes+1GB+[Math]::Ceiling($Copies/5.0))
+    return @{additionalBytes=$Additional;windowsFreeBytes=$WindowsFree;guestFreeBytes=$GuestFree;
+        minimumWindowsFreeBytes=($Additional+10GB);minimumGuestFreeBytes=($Additional+20GB);
+        admissionAllowed=($WindowsFree -ge ($Additional+10GB) -and $GuestFree -ge ($Additional+20GB))}
+}
+function Assert-OrdinaryResourceCapacity {
+    param($Source,$Candidate,[long]$BuildPeakBytes)
+    # Historical #292/#303 probe: actual allocated/apparent state sizes and
+    # independent Windows/VHDX guest free space. Peak allowance is the
+    # previous 4GiB per sequential build planning estimate, not a guarantee.
+    $Vhd=Get-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'Docker\wsl\disk\docker_data.vhdx')
+    if($Vhd.Length -le 0 -or [IO.Path]::GetPathRoot($Vhd.FullName) -ine 'C:\'){
+        throw 'RELEASE_CAPACITY_DRIVE_CHANGED'
+    }
+    foreach($Path in @($env:TEMP,$SourceRoot,$ReleaseBase)){
+        if([IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path)) -ine 'C:\'){throw 'RELEASE_CAPACITY_DRIVE_CHANGED'}
+    }
+    $Node=$Vhd
+    while($Node){
+        if($Node.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'RELEASE_CAPACITY_DRIVE_CHANGED'}
+        $Node=if($Node -is [IO.FileInfo]){$Node.Directory}else{$Node.Parent}
+    }
+    $Rows=Read-OrdinarySuccessorSource $Source
+    $SizeCode=@'
+import os,sys,json
+from pathlib import Path
+def fail(e):raise e
+def size(root):
+ p=Path(root)
+ if not p.is_dir() or p.is_symlink():raise RuntimeError('CAPACITY_ROOT_INVALID')
+ apparent=allocated=0
+ for directory,dirs,files in os.walk(p,followlinks=False,onerror=fail):
+  for name in dirs+files:
+   s=(Path(directory)/name).lstat();apparent+=s.st_size;allocated+=s.st_blocks*512
+ return max(apparent,allocated)
+p=sys.argv[1:];s=os.statvfs(p[0]);print(json.dumps(dict(sizes=[size(x) for x in p],free=s.f_bavail*s.f_frsize)))
+'@
+    $Encoded=Code64 $SizeCode
+    $Wrapper="import base64;exec(compile(base64.b64decode('$Encoded'),'<capacity>','exec'))"
+    $G=(Private-Process @('exec','--user','10001:10001',$Rows.gateway.Id,'python','-I','-B','-c',$Wrapper,'/state','/run/r7-registry-reader') '' -WaitTimeoutMs 900000)|ConvertFrom-Json
+    $R=(Private-Process @('exec','--user','20002:20002',$Rows.registry.Id,'python','-I','-B','-c',$Wrapper,'/run/fortis-registry-state','/run/fortis-registry-runtime','/run/fortis-registry-source') '' -WaitTimeoutMs 900000)|ConvertFrom-Json
+    if(@($G.sizes).Count -ne 2 -or @($R.sizes).Count -ne 3){throw 'RELEASE_CAPACITY_INPUT_INVALID'}
+    $Git=(Get-Command git.exe -CommandType Application).Source
+    $Tree=Private-Process @('--no-optional-locks','-C',$SourceRoot,'ls-tree','-r','-l',$Candidate.sourceSha) '' $Git
+    $SourceBytes=[long]0
+    foreach($Line in ($Tree -split '\r?\n')){
+        if($Line -cnotmatch '^\d{6} blob [0-9a-f]{40}\s+(\d+)\t'){throw 'RELEASE_CAPACITY_SOURCE_UNKNOWN'}
+        $SourceBytes+=[long]$Matches[1]
+    }
+    $Budget=Get-OrdinaryCapacityBudget (@($G.sizes)+@($R.sizes)) $SourceBytes $BuildPeakBytes ([long](Get-PSDrive C).Free) ([Math]::Min([long]$G.free,[long]$R.free))
+    if(-not $Budget.admissionAllowed){throw 'RELEASE_ORDINARY_CAPACITY_STOP'}
+    return $Budget
+}
+function Invoke-OrdinaryResourceStep {
+    param($Record,[string]$Path,[string]$Role,$Source,[scriptblock]$Observe,[scriptblock]$Effect,[scriptblock]$BeforeEffect)
+    $Existing=@($Record.steps|Where-Object {$_.role -ceq $Role})
+    if($Existing.Count -gt 1){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    $Seen=& $Observe
+    if($Existing.Count){
+        $Step=$Existing[0]
+        if($Step.state -ceq 'CONFIRMED'){
+            if(-not $Seen -or -not (Same-ExpandingJson $Seen $Step.receipt)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+            return $Seen
+        }
+        if($Step.state -ceq 'DISPATCHED'){
+            if(-not $Seen){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+        }elseif($Step.state -cne 'RESERVED' -or $Seen -or $null -ne $Step.receipt){
+            throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+        }
+    }else{
+        if($Seen){throw 'RELEASE_ORDINARY_RESOURCE_UNRECORDED'}
+        Invoke-OrdinaryResourceAuthority $Source $Record $Role
+        $Step=[pscustomobject]@{role=$Role;state='RESERVED';receipt=$null}
+        $Record.steps=@($Record.steps)+@($Step)
+        Write-Private $Path $Record -FlushToDisk
+        if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    }
+    if($Step.state -ceq 'RESERVED'){
+        # RESERVED is a positive durable pre-dispatch boundary, not a
+        # conclusion drawn from the absence of a Docker resource.
+        if($BeforeEffect){& $BeforeEffect | Out-Null}
+        Invoke-OrdinaryResourceAuthority $Source $Record $Role
+        Assert-Release-Production
+        $Step.state='DISPATCHED'
+        Write-Private $Path $Record -FlushToDisk
+        if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        # No retry on uncertainty after this boundary. Retain the original
+        # effect-time authority recheck; a proven pre-effect rejection can
+        # restore RESERVED while the same controller owns both locks.
+        try{
+            Invoke-OrdinaryResourceAuthority $Source $Record $Role
+            Assert-Release-Production
+        }catch{
+            $Count=if($Step.PSObject.Properties['preEffectDenials']){[long]$Step.preEffectDenials}else{0}
+            if($Count -lt 0 -or $Count -ge 32){throw 'RELEASE_ORDINARY_RESOURCE_HISTORY_LIMIT'}
+            $Step|Add-Member -NotePropertyName preEffectDenials -NotePropertyValue ($Count+1) -Force
+            $Step.state='RESERVED'
+            Write-Private $Path $Record -FlushToDisk
+            if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+            throw
+        }
+        & $Effect | Out-Null
+        $Seen=& $Observe
+        if(-not $Seen){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+    }
+    $Step.receipt=$Seen;$Step.state='CONFIRMED'
+    Write-Private $Path $Record -FlushToDisk
+    if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    return $Seen
+}
+function Read-OrdinaryNamedResource {
+    param($Record,[string]$Role,[string]$Name)
+    $IsImage=$Role.EndsWith('-image')
+    $Names=if($IsImage){Docker-Text @('image','ls','--format','{{.Repository}}:{{.Tag}}')}else{Docker-Text @('volume','ls','--format','{{.Name}}')}
+    if(($Names -split '\r?\n') -cnotcontains $Name){return}
+    if($IsImage){
+        $Info=@(Docker-Json @('image','inspect',$Name))[0];$Labels=$Info.Config.Labels
+        $Uid=if($Role -ceq 'gateway-image'){'10001:10001'}else{'20002:20002'}
+        if($Info.Id -cnotmatch '^sha256:[0-9a-f]{64}$' -or $Info.Os -cne 'linux' -or $Info.Architecture -cne 'amd64' -or
+           $Info.Config.User -cne $Uid -or -not (Test-InspectEmptyArrayField $Info.Config Entrypoint) -or
+           $Labels.'org.opencontainers.image.revision' -cne $Record.candidate.sourceSha){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        $Receipt=@{image=$Info.Id}
+    }else{
+        Assert-Volume $Name
+        Assert-ReleaseVolumeHolders @($Name) @() 'RELEASE_ORDINARY_PREPARE_HOLDER_CHANGED'
+        $Info=@(Docker-Json @('volume','inspect',$Name))[0];$Labels=$Info.Labels
+        if(-not $Info.CreatedAt){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        $Receipt=@{name=$Name;createdAt=[string]$Info.CreatedAt;mountpoint=$Info.Mountpoint}
+    }
+    if($Labels.'io.fortis.ordinary.release' -cne $Record.candidate.releaseId -or
+       $Labels.'io.fortis.ordinary.nonce' -cne $Record.targetNonce -or
+       $Labels.'io.fortis.ordinary.role' -cne $Role){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    return $Receipt
+}
+function New-OrdinaryNamedResource {
+    param($Record,[string]$Role,[string]$Name)
+    $Labels=@('--label',('io.fortis.ordinary.release='+$Record.candidate.releaseId),
+        '--label',('io.fortis.ordinary.nonce='+$Record.targetNonce),'--label',('io.fortis.ordinary.role='+$Role))
+    if(-not $Role.EndsWith('-image')){
+        $null=Docker-Text (@('volume','create','--driver','local')+$Labels+@($Name));return
+    }
+    Assert-OrdinaryResourceSource $Record.candidate
+    $Git=(Get-Command git.exe -CommandType Application).Source
+    $Directory=Join-Path $env:TEMP ('fortis-integration-build-'+[Guid]::NewGuid().ToString('N'))
+    Protect-Directory $Directory
+    $Zip=Join-Path $Directory 'source.zip';$Context=Join-Path $Directory 'context'
+    $null=Private-Process @('-C',$SourceRoot,'archive','--format=zip',('--output='+$Zip),$Record.candidate.sourceSha) '' $Git
+    Expand-Archive -LiteralPath $Zip -DestinationPath $Context
+    $File=if($Role -ceq 'gateway-image'){'Dockerfile-Gateway-Modularized-Candidate'}else{'Dockerfile-Registry-Read-Candidate'}
+    $BuildArgs=if($Role -ceq 'registry-image'){@('--build-arg','REGISTRY_UID=20002','--build-arg','REGISTRY_GID=20002')}else{@()}
+    $null=Private-Process (@('build','--label',('org.opencontainers.image.revision='+$Record.candidate.sourceSha))+
+        $Labels+$BuildArgs+@('-f',(Join-Path $Context ('fortis_approvals\deploy\'+$File)),'-t',$Name,$Context)) '' -WaitTimeoutMs 1800000
+}
+function Invoke-OrdinaryResourceRoots {
+    param($Record,$Source,$Names,[string]$GatewayImage,[switch]$Initialize)
+    $Old=$Source.runtime.registryReleaseNonce.Replace('-','')
+    $Config='fortis-registry-config-e13b-'+$Old;$Validator='fortis-registry-source-'+$Old
+    Assert-Volume $Config;Assert-Volume $Validator
+    $Rows=Read-OrdinarySuccessorSource $Source
+    $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','0:0','--cap-drop','ALL',
+        '--cap-add','CHOWN','--cap-add','DAC_OVERRIDE','--cap-add','FOWNER','--cap-add','FSETID',
+        '--security-opt','no-new-privileges:true','--pids-limit','64','--memory','512m',
+        '--mount',('type=volume,source='+$Config+',target=/old-config,readonly,volume-nocopy'),
+        '--mount',('type=volume,source='+$Validator+',target=/old-validator,readonly,volume-nocopy'))
+    $Suffix=if($Initialize){''}else{',readonly'}
+    foreach($Role in $Names.Keys){
+        if($Role.EndsWith('-image')){continue}
+        $Name=$Names[$Role];Assert-Volume $Name
+        Assert-ReleaseVolumeHolders @($Name) @() 'RELEASE_ORDINARY_PREPARE_HOLDER_CHANGED'
+        $Args+=@('--mount',('type=volume,source='+$Name+',target=/ordinary/'+$Role+',volume-nocopy'+$Suffix))
+    }
+    $Code=@'
+import json,sys
+sys.path.insert(0,'/opt/fortis')
+from fortis_approvals.extensions.ordinary_resource_producer import resources
+print(json.dumps(resources(**json.load(sys.stdin))))
+'@
+    $Mode=if($Initialize){'initialize'}else{'probe'}
+    $Result=(Python-Code ($Args+@($GatewayImage)) $Code (ConvertTo-BoundedReleaseJson @{mode=$Mode;profile_digest=$Rows.receiver.profileDigest}))|ConvertFrom-Json
+    if($Result.PSObject.Properties['state'] -and $Result.state -ceq 'EMPTY'){return}
+    if($Result.deploymentAuthorized -ne $false -or $Result.peerKeyDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Result.frameKeyDigest -cnotmatch '^[0-9a-f]{64}$' -or $Result.peerKeyDigest -ceq $Result.frameKeyDigest){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    return $Result
+}
+function Confirm-OrdinaryResourcePrefix {
+    param($Record,[string]$Path,$Source)
+    $Names=Get-OrdinaryResourceNames $Record.targetNonce
+    $Roles=@($Names.Keys)+@('initialize-roots')
+    $Steps=@($Record.steps)
+    if($Steps.Count -gt $Roles.Count){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    for($I=0;$I -lt $Steps.Count;$I++){
+        $Step=$Steps[$I];$Role=$Roles[$I]
+        if($Step.role -cne $Role -or $Step.state -cnotin @('RESERVED','DISPATCHED','CONFIRMED') -or
+           ($Step.state -cne 'CONFIRMED' -and $I -ne ($Steps.Count-1))){
+            throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+        }
+        if($Role -ceq 'initialize-roots'){
+            $Gateway=@($Steps|Where-Object {$_.role -ceq 'gateway-image'})
+            if($Gateway.Count -ne 1 -or $Gateway[0].state -cne 'CONFIRMED'){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+            $Observe={Invoke-OrdinaryResourceRoots $Record $Source $Names $Gateway[0].receipt.image}
+        }else{
+            $Name=$Names[$Role]
+            $Observe={Read-OrdinaryNamedResource $Record $Role $Name}
+        }
+        if($Step.state -ceq 'RESERVED'){
+            if($Step.receipt -or (& $Observe)){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+        }else{
+            # Exact original positive readback settles a dispatched prefix;
+            # never create/initialize from this recovery branch.
+            $null=Invoke-OrdinaryResourceStep $Record $Path $Role $Source $Observe {throw 'RELEASE_RESOURCE_RECOVERY_EFFECT_DENIED'}
+        }
+    }
+}
+function Resolve-OrdinaryResourceCandidateChange {
+    param($Record,[string]$Path,$Candidate,$Source)
+    # Caller already owns both exclusions and checked the incumbent record.
+    # No prepared material/action exists for this prefix. A new candidate
+    # comes only from the scoped, current Registry Desired authority.
+    if($Candidate.normalDigest -cne $Record.candidate.normalDigest -or
+       $Candidate.sourceRevision -lt $Record.candidate.sourceRevision){
+        throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+    }
+    Confirm-OrdinaryResourcePrefix $Record $Path $Source
+    if($Record.candidate.releaseId -cne $Candidate.releaseId){
+        if($Candidate.sourceRevision -le $Record.candidate.sourceRevision -or
+           $Candidate.sourceSha -ceq $Record.candidate.sourceSha){
+            throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+        }
+        $Record.phase='CANCELLED'
+        $Record|Add-Member -NotePropertyName supersededBy -NotePropertyValue $Candidate
+        Write-Private $Path $Record -FlushToDisk
+        if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        return 'SUPERSEDED'
+    }
+    foreach($Field in @('sourceSha','treeSha','catalogSha256','normalDigest','registrationDigest','proposalDigest')){
+        if($Record.candidate.$Field -cne $Candidate.$Field){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+    }
+    if($Candidate.sourceRevision -lt $Record.candidate.sourceRevision){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    # Source-only merges may advance the cursor and invalidate a plan.
+    # Retain exact prior candidate(s), reuse only the same proven resources.
+    if(-not $Record.PSObject.Properties['candidateHistory']){
+        $Record|Add-Member -NotePropertyName candidateHistory -NotePropertyValue @()
+    }
+    if(@($Record.candidateHistory).Count -ge 32){throw 'RELEASE_ORDINARY_RESOURCE_HISTORY_LIMIT'}
+    $Record.candidateHistory=@($Record.candidateHistory)+@($Record.candidate)
+    $Record.candidate=$Candidate
+    Write-Private $Path $Record -FlushToDisk
+    if(-not (Same-ExpandingJson (Read-Private $Path) $Record)){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    return 'REFRESHED'
+}
+function Read-OrdinaryRetirementRecord {
+    param($Entry)
+    $Job=$Entry.job;$Id=$Job.actionId;$Release=$Job.releaseId
+    if($Id -cnotmatch '^[0-9a-f-]{36}$' -or $Release -cnotmatch '^[0-9a-f-]{36}$'){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    $Path=Join-Path $ReleaseBase ('ordinary-preparation-'+$Release+'.json')
+    $Archive=Join-Path $ReleaseBase ('ordinary-retired-preparation-'+$Id+'.json')
+    $Retained=Test-Path -LiteralPath $Archive
+    $Saved=Read-Private $(if($Retained){$Archive}else{$Path})
+    $Original=@{job=$Entry.job;manifest=$Entry.manifest;intent=$Entry.intent;contextBinding=$Entry.contextBinding}
+    foreach($Field in @('replacement','replacementAttemptId','driftPredecessor')){
+        if($Entry.PSObject.Properties[$Field]){$Original[$Field]=$Entry.$Field}
+    }
+    if($Saved.phase -cne 'PUBLISHED' -or $Saved.pins.sourceRecordDigest -cne $Entry.manifest.sourceRecordDigest -or
+       -not (Same-ExpandingJson $Saved.prepared.checkMaterial.executor $Original)){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    return @{path=$Path;archive=$Archive;retained=$Retained;record=$Saved}
+}
+function Move-OrdinaryRetirementRecord {
+    param([string]$Path,[string]$Archive)
+    $null=Read-Private $Path
+    if(Test-Path -LiteralPath $Archive){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+    [IO.File]::Move($Path,$Archive)
+    $null=Read-Private $Archive
+    if((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -cne $Hash -or (Test-Path -LiteralPath $Path)){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+}
+function Read-OrdinaryContextSettlement {
+    param($Entry,$Marker)
+    $Id=$Entry.job.actionId
+    $Context=Join-Path $ReleaseBase ('maintenance-'+$Entry.manifest.sourceRunId+'.json')
+    $ContextAttempt=$Entry.contextBinding.attemptId
+    $OriginalContext=$Marker.proof.archive.context
+    if($Marker.PSObject.Properties['contextPredecessor']){
+        $Previous=$Marker.contextPredecessor
+        if($OriginalContext -or -not $Entry.PSObject.Properties['replacement'] -or
+           $Previous.link.priorAttemptId -cne $Entry.replacementAttemptId -or
+           $Previous.link.actionId -cne $Id -or
+           -not (Same-ExpandingJson $Previous.proof.archive.absence $Entry.replacement) -or
+           -not (Same-ExpandingJson (Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$Entry.replacementAttemptId+'.json'))) $Previous.proof.archive)){
+            throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+        }
+        $OriginalContext=$Previous.proof.archive.context
+        $ContextAttempt=$Previous.link.priorAttemptId
+        if(-not $OriginalContext -or $OriginalContext.intent.authorization.attemptId -cne $ContextAttempt -or
+           $OriginalContext.checkAuthorization.job.actionId -cne $Previous.link.priorActionId){
+            throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+        }
+    }
+    $ContextArchive=Join-Path $ReleaseBase ('maintenance-retired-'+$ContextAttempt+'.json')
+    # Check the exact Windows original before changing either pointer.
+    if($OriginalContext){
+        $Live=Test-Path -LiteralPath $Context
+        $Archived=Test-Path -LiteralPath $ContextArchive
+        if($Live -eq $Archived -or -not (Same-ExpandingJson (Read-Private $(if($Live){$Context}else{$ContextArchive})) $OriginalContext)){
+            throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+        }
+    }elseif((Test-Path -LiteralPath $Context) -or (Test-Path -LiteralPath $ContextArchive)){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    return @{context=$Context;archive=$ContextArchive;original=$OriginalContext}
+}
+function Complete-OrdinaryContextSettlement {
+    param($Entry,$Marker,$Paths,[string]$Mode)
+    $Job=$Entry.job;$Context=$Paths.context;$ContextArchive=$Paths.archive;$OriginalContext=$Paths.original
+    # Same original archive settlement for drift and replacement. Drift
+    # publication is already committed; replacement is not yet published.
+    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
+    $Done=State-Helper @{action='successor_begin_intent';mode=$Mode;job=$Job;intent=$Entry.intent;retirement=$Marker} $Mounts -Root
+    if($Done.retired -ne $true -or $Done.intentDigest -cne $Entry.contextBinding.intentDigest){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    if($OriginalContext){
+        if(Test-Path -LiteralPath $ContextArchive){
+            if((Test-Path -LiteralPath $Context) -or -not (Same-ExpandingJson (Read-Private $ContextArchive) $OriginalContext)){
+                throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+            }
+        }else{
+            if(-not (Same-ExpandingJson (Read-Private $Context) $OriginalContext)){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+            Move-OrdinaryRetirementRecord $Context $ContextArchive
+        }
+    }elseif((Test-Path -LiteralPath $Context) -or (Test-Path -LiteralPath $ContextArchive)){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+}
+function Complete-OrdinaryPreparationRetirement {
+    param($Entry,$Marker,$Source,[string]$WindowsPath,[switch]$Original)
+    # Both exclusions are held. No root/image/ledger/audit deletion. The
+    # historical Windows-first retirement uses the existing pending file
+    # and preserves the exact original action and source records.
+    $Prior=Read-OrdinaryRetirementRecord $Entry
+    if($Prior.retained){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    $Job=$Entry.job;$Release=$Job.releaseId;$Id=$Job.actionId
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL'){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    # The current incumbent owns this inventory; the old preparation can
+    # refer to a different completed incumbent. Its own exact pins remain
+    # in the retired entry and both archives, not rewritten to the new one.
+    $Resource=Join-Path $ReleaseBase ('ordinary-resources-'+$Release+'.json')
+    $ResourceArchive=Join-Path $ReleaseBase ('ordinary-retired-resources-'+$Id+'.json')
+    $ResourceRetained=Test-Path -LiteralPath $ResourceArchive
+    if($ResourceRetained -and (Test-Path -LiteralPath $Resource)){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    $R=Read-Private $(if($ResourceRetained){$ResourceArchive}else{$Resource})
+    if($R.phase -cne 'PUBLISHED' -or $R.candidate.releaseId -cne $Release -or
+       $R.targetNonce -cne $Entry.manifest.targetNonce -or
+       $R.controllerSha256 -cne $Job.controllerSha256 -or $R.sourceRecordDigest -cne $Prior.record.pins.sourceRecordDigest){
+        throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+    }
+    if($Marker.PSObject.Properties['readback']){
+        $ContextPaths=Read-OrdinaryContextSettlement $Entry $Marker
+    }
+    $script:Image=$Source.runtime.image
+    $Request=@{mode='retire-plan';windows=(Read-Private $WindowsPath);job=$Job;retirement=$Marker}
+    $Next=Invoke-OrdinaryMaterialPublication $Request
+    if(-not $Next.windowsDone){
+        if($Original){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+        if($Marker.PSObject.Properties['readback']){
+            $Observed=Invoke-SuccessorControllerPeer $Source $Entry.contextBinding.intentDigest -Readback
+            if(-not (Same-ExpandingJson $Observed $Marker.readback)){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+            $Predecessor=if($Marker.PSObject.Properties['contextPredecessor']){$Marker.contextPredecessor}else{$null}
+            $Fresh=Invoke-OrdinaryResourceAuthority $Source -RetireJob $Job -AcceptedProof $Marker.proof -AcceptedReadback $Observed -ContextPredecessor $Predecessor
+            if(-not (Same-ExpandingJson $Fresh $Marker)){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+        }else{
+            $Fresh=Invoke-OrdinaryResourceAuthority $Source -RetireJob $Job
+            if(-not $Fresh -or $Fresh.reason -cne $Marker.reason -or $Fresh.witnessDigest -cne $Marker.witnessDigest){
+                throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'
+            }
+        }
+        Assert-Release-Production
+        Write-Private $WindowsPath $Next.windows -FlushToDisk
+    }
+    $Request.windows=Read-Private $WindowsPath;$Request.mode='retire-publish'
+    if((Invoke-OrdinaryMaterialPublication $Request).published -ne $true){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    $Request.mode='retire-verify'
+    if((Invoke-OrdinaryMaterialPublication $Request).published -ne $true){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    if($Marker.PSObject.Properties['readback']){
+        Complete-OrdinaryContextSettlement $Entry $Marker $ContextPaths 'retire-drift'
+    }
+    if(-not $ResourceRetained){Move-OrdinaryRetirementRecord $Resource $ResourceArchive}
+    Move-OrdinaryRetirementRecord $Prior.path $Prior.archive
+    return @{state='RETIRED_PREPARATION';releaseId=$Release;actionId=$Id;deploymentAuthorized=$false}
+}
+function Retire-StaleUnpublishedOrdinaryPreparation {
+    # Under the original host + controller exclusions, an unpublished
+    # finite preparation can be retired without guessing which inactive
+    # profile files were written. Keep ALL resources; never reuse an
+    # abandoned nonce or call a resource/preparation writer here.
+    param($Record,$Source,[string]$HostRoot)
+    $HostWitness=[Environment]::GetEnvironmentVariable('FORTIS_ORDINARY_UNPUBLISHED_PREPARATION')
+    if(-not $HostWitness){return}
+    $Pins=$Record.pins;$Release=$Pins.releaseId;$Nonce=$Pins.targetNonce
+    $Path=Join-Path $ReleaseBase ('ordinary-preparation-'+$Release+'.json')
+    if($HostWitness -cnotmatch '^[0-9a-f]{64}$' -or
+       $HostWitness -cne (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() -or
+       $Record.phase -cnotin @('PREPARING','PREPARED') -or $Record.PSObject.Properties['replacement'] -or
+       $Nonce -cnotmatch '^[0-9a-f-]{36}$'){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL' -or
+       $Pins.normalDigest -cne $Normal.digest -or $Pins.sourceRecordDigest -cne $Source.hash.ToLowerInvariant()){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
+    $script:Image=$Pins.gatewayImage
+    $Preflight=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$Release;windows=(Read-Private (Join-Path $HostRoot 'materials.json'))}
+    if($Preflight.baseDigest -cne $Record.baseDigest){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+    $Resource=Join-Path $ReleaseBase ('ordinary-resources-'+$Release+'.json')
+    $ResourceArchive=Join-Path $ReleaseBase ('ordinary-unpublished-resources-'+$Nonce+'.json')
+    $PrepArchive=Join-Path $ReleaseBase ('ordinary-unpublished-preparation-'+$Nonce+'.json')
+    $Terminal=Join-Path $ReleaseBase ('ordinary-unpublished-retirement-'+$Nonce+'.json')
+    $Moved=Test-Path -LiteralPath $ResourceArchive
+    if(-not $Moved -and -not (Test-Path -LiteralPath $Resource) -and -not (Test-Path -LiteralPath $Terminal)){
+        return # existing manually prepared original: no automatic resource retirement proof
+    }
+    if((Test-Path -LiteralPath $PrepArchive) -or ($Moved -and (Test-Path -LiteralPath $Resource))){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
+    $ResourceInput=if($Moved){$ResourceArchive}else{$Resource}
+    $R=Read-Private $ResourceInput
+    $ResourceHash=(Get-FileHash -LiteralPath $ResourceInput -Algorithm SHA256).Hash.ToLowerInvariant()
+    if($R.schema -cne 'fortis-ordinary-resource-preparation-v1' -or $R.phase -cne 'READY' -or
+       $R.candidate.releaseId -cne $Release -or $R.candidate.sourceSha -cne $Pins.sourceSha -or
+       $R.targetNonce -cne $Nonce -or $R.sourceRecordDigest -cne $Pins.sourceRecordDigest -or
+       $R.controllerSha256 -cne $Pins.controllerSha256 -or $R.candidate.normalDigest -cne $Pins.normalDigest){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
+    if(Test-Path -LiteralPath $Terminal){
+        $Disposition=Read-Private $Terminal
+        if($Disposition.schema -cne 'fortis-ordinary-unpublished-retirement-v1' -or
+           $Disposition.releaseId -cne $Release -or $Disposition.targetNonce -cne $Nonce -or
+           $Disposition.preparationHash -cne $HostWitness -or $Disposition.resourceHash -cne $ResourceHash -or
+           $Disposition.baseDigest -cne $Record.baseDigest -or $Disposition.deploymentAuthorized -ne $false){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+    }else{
+        if($Moved){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+        $Candidate=Invoke-OrdinaryResourceAuthority $Source
+        if(-not $Candidate){return}
+        if($Candidate.normalDigest -cne $Pins.normalDigest -or $Candidate.sourceRevision -lt $R.candidate.sourceRevision){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+        if($Candidate.releaseId -ceq $Release){
+            foreach($Field in @('sourceSha','treeSha','catalogSha256','normalDigest','registrationDigest','proposalDigest')){
+                if($Candidate.$Field -cne $R.candidate.$Field){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+            }
+        }elseif($Candidate.sourceRevision -le $R.candidate.sourceRevision -or $Candidate.sourceSha -ceq $R.candidate.sourceSha){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+        $P=$Source.runtime
+        $Live=Image-RegistrySuccessor-Preflight -ImageId $P.image -ReleaseNonce $P.registryReleaseNonce -InterlockDigest $Normal.digest -LatestPin
+        Assert-SuccessorRuntimeDelivery $Live $P.registryDelivery $Normal
+        $CheckpointDigest=(Sha256-Utf8 (ConvertTo-BoundedReleaseJson (Sort-ExpandingTree (Get-BoundedReleaseTree $Live.registryCheckpoint)))).ToLowerInvariant()
+        $Changed=-not (Same-ExpandingJson $Candidate $R.candidate)
+        if($Record.plan -and $Record.plan.checkpointDigest -cne $CheckpointDigest){$Changed=$true}
+        if(-not $Changed){return}
+        # READY is a durable complete resource prefix, not an unresolved
+        # DISPATCHED effect. Independently re-read its exact named resources
+        # and holders; do not infer prepared-profile contents from emptiness.
+        $Names=Get-OrdinaryResourceNames $Nonce;$Roles=@($Names.Keys)+@('initialize-roots')
+        $Steps=@($R.steps)
+        if($Steps.Count -ne $Roles.Count){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+        for($I=0;$I -lt $Roles.Count;$I++){
+            $Role=$Roles[$I];$Step=$Steps[$I]
+            if($Step.role -cne $Role -or $Step.state -cne 'CONFIRMED' -or -not $Step.receipt){
+                throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+            }
+            if($Role -cne 'initialize-roots' -and -not (Same-ExpandingJson (Read-OrdinaryNamedResource $R $Role $Names[$Role]) $Step.receipt)){
+                throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+            }
+        }
+        if($Steps[0].receipt.image -cne $Pins.gatewayImage -or $Steps[1].receipt.image -cne $Pins.registryImage -or
+           $Steps[-1].receipt.peerKeyDigest -cne $Pins.peerKeyDigest -or $Steps[-1].receipt.frameKeyDigest -cne $Pins.frameKeyDigest){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+        Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
+        Assert-Release-Production
+        if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal) -or
+           -not (Same-ExpandingJson (Invoke-OrdinaryResourceAuthority $Source) $Candidate)){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+        $Disposition=@{schema='fortis-ordinary-unpublished-retirement-v1';releaseId=$Release;targetNonce=$Nonce
+            preparationHash=$HostWitness;resourceHash=$ResourceHash;baseDigest=$Record.baseDigest
+            successorCandidate=$Candidate;checkpointDigest=$CheckpointDigest;deploymentAuthorized=$false}
+        Write-Private $Terminal $Disposition -FlushToDisk
+        if(-not (Same-ExpandingJson (Read-Private $Terminal) $Disposition)){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+    }
+    # The original private files are moved byte-for-byte, never replaced.
+    # Resources first, preparation last: a lost ACK keeps the original
+    # preparation discoverable until both archives are retained.
+    if(-not $Moved){Move-OrdinaryRetirementRecord $Resource $ResourceArchive}
+    Move-OrdinaryRetirementRecord $Path $PrepArchive
+    return @{state='RETIRED_UNPUBLISHED';releaseId=$Release;deploymentAuthorized=$false}
+}
+function Invoke-OrdinaryPreparationRetirement {
+    param($Source,[string]$HostRoot)
+    $WindowsPath=Join-Path $HostRoot 'materials.json'
+    $Inventory=Read-Private $WindowsPath
+    # Finish an exact Windows-first original before any live discovery.
+    foreach($Entry in @($Inventory.actions)){
+        if($Entry.PSObject.Properties['acceptedRetirement']){$Marker=$Entry.acceptedRetirement}
+        elseif($Entry.PSObject.Properties['retired']){$Marker=$Entry.retired}
+        else{continue}
+        $Prior=Read-OrdinaryRetirementRecord $Entry
+        if(-not $Prior.retained){
+            return (Complete-OrdinaryPreparationRetirement $Entry $Marker $Source $WindowsPath -Original)
+        }
+    }
+    $Wire=[Environment]::GetEnvironmentVariable('FORTIS_ORDINARY_RETIREMENTS')
+    if(-not $Wire){return}
+    if($Wire.Length -gt 32767){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    $Proofs=@(ConvertFrom-Json -InputObject $Wire)
+    if($Proofs.Count -gt 32){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+    foreach($Proof in $Proofs){
+        $Entries=@($Inventory.actions|Where-Object {$_.job.actionId -ceq $Proof.claims.actionId})
+        if($Entries.Count -ne 1 -or $Entries[0].job.releaseId -cne $Proof.claims.releaseId -or
+           $Entries[0].PSObject.Properties['retired']){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+        $Entry=$Entries[0]
+        $Observed=Invoke-OrdinaryResourceAuthority $Source -RetireJob $Entry.job
+        if(-not $Observed){continue}
+        $Marker=@{proof=$Proof;reason=$Observed.reason;witnessDigest=$Observed.witnessDigest}
+        return (Complete-OrdinaryPreparationRetirement $Entry $Marker $Source $WindowsPath)
+    }
+}
+function Invoke-OrdinaryProtectedReplacement {
+    # The inherited host exclusion pins the original terminal ledger row.
+    # Only the existing stock absence and a fresh preparation observation
+    # permit a new immutable material; no CHECK or resource write occurs.
+    param($Source,$HostRoot)
+    $Wire=[Environment]::GetEnvironmentVariable('FORTIS_ORDINARY_REPLACEMENTS')
+    if(-not $Wire){return}
+    if($Wire.Length -gt 32767){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+    $Proofs=@(ConvertFrom-Json -InputObject $Wire)
+    if($Proofs.Count -gt 32){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+    $Windows=Join-Path $HostRoot 'materials.json'
+    $Inventory=Read-Private $Windows
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    foreach($Proof in $Proofs){
+        $Status=$Proof.status
+        $Entries=@($Inventory.actions|Where-Object {$_.job.actionId -ceq $Status.actionId})
+        if($Entries.Count -ne 1){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+        $Old=$Entries[0];$M=$Old.manifest;$B=$Old.contextBinding
+        $Release=$Old.job.releaseId;$Id=$Old.job.actionId
+        if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL' -or
+           $M.normalDigest -cne $Normal.digest -or $M.sourceRecordDigest -cne $Source.hash.ToLowerInvariant()){continue}
+        $Archive=Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$B.attemptId+'.json'))
+        $Predecessor=$null
+        if($Proof.PSObject.Properties['contextPredecessor']){
+            $Predecessor=$Proof.contextPredecessor
+            $Proof.PSObject.Properties.Remove('contextPredecessor')
+            if(-not $Old.PSObject.Properties['replacement'] -or $Archive.context -or
+               $Predecessor.link.priorAttemptId -cne $Old.replacementAttemptId -or
+               $Predecessor.link.actionId -cne $Id){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+            $PreviousArchive=Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$Old.replacementAttemptId+'.json'))
+            $Predecessor.proof|Add-Member -NotePropertyName archive -NotePropertyValue $PreviousArchive
+        }
+        $Proof|Add-Member -NotePropertyName archive -NotePropertyValue $Archive
+        $Actual=Invoke-SuccessorControllerPeer $Source $B.intentDigest -Readback
+        if($Actual.result -ceq 'PROTECTED_PAIR_BEGIN_NOT_APPLIED' -and
+           $Actual.intentDigest -ceq $B.intentDigest -and $Actual.revoked -eq $true -and
+           $Actual.expired -eq $true -and $Actual.exactPredecessor -eq $false -and $null -eq $Actual.receipts){
+            $Marker=Invoke-OrdinaryResourceAuthority $Source -RetireJob $Old.job -AcceptedProof $Proof -AcceptedReadback $Actual -ContextPredecessor $Predecessor
+            if(-not $Marker){throw 'RELEASE_PREPARATION_RETIREMENT_CHANGED'}
+            return (Complete-OrdinaryPreparationRetirement $Old $Marker $Source $Windows)
+        }
+        if(-not (Same-ExpandingJson $Actual $Archive.absence) -or $Actual.exactPredecessor -ne $true){
+            throw 'RELEASE_HANDOFF_REPLACEMENT_READBACK_CHANGED'
+        }
+        $Path=Join-Path $ReleaseBase ('ordinary-preparation-'+$Release+'.json')
+        $ResourcePath=Join-Path $ReleaseBase ('ordinary-resources-'+$Release+'.json')
+        $Prior=Read-Private $Path;$Resources=Read-Private $ResourcePath
+        if($Prior.phase -cne 'PUBLISHED' -or $Resources.phase -cne 'PUBLISHED' -or
+           -not (Same-ExpandingJson $Prior.prepared.checkMaterial.executor $Old) -or
+           $Resources.candidate.releaseId -cne $Release -or $Resources.targetNonce -cne $M.targetNonce -or
+           $Resources.sourceRecordDigest -cne $M.sourceRecordDigest -or $Resources.controllerSha256 -cne $Old.job.controllerSha256){
+            throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'
+        }
+        $Pins=$Prior.pins
+        $SourceStatus=Read-OrdinaryResourceSourceStatus $Resources.candidate
+        if($SourceStatus.condition -cne 'EXACT'){
+            return @{state='WAIT_SOURCE';releaseId=$Release;sourceWait=$SourceStatus;deploymentAuthorized=$false}
+        }
+        Assert-OrdinaryPreparationAuthority $Pins $Source
+        $script:Image=$Pins.gatewayImage;$Image=$script:Image
+        $Base=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$Release;windows=$Inventory;replacement=$Proof}
+        if(-not $Archive.context -and $Old.PSObject.Properties['replacement']){
+            $OldArchive=Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$Old.replacementAttemptId+'.json'))
+            if($OldArchive.context -and -not $Predecessor){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+        }
+        if($Predecessor){
+            $Marker=Invoke-OrdinaryResourceAuthority $Source -RetireJob $Old.job -AcceptedProof $Proof -AcceptedReadback $Actual -ContextPredecessor $Predecessor
+            if(-not $Marker -or $Marker.readback.exactPredecessor -ne $true -or -not (Same-ExpandingJson $Marker.contextPredecessor $Predecessor)){
+                throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'
+            }
+            $ContextPaths=Read-OrdinaryContextSettlement $Old $Marker
+            Complete-OrdinaryContextSettlement $Old $Marker $ContextPaths 'settle-replacement'
+            if(-not (Same-ExpandingJson (Invoke-SuccessorControllerPeer $Source $B.intentDigest -Readback) $Archive.absence)){
+                throw 'RELEASE_HANDOFF_REPLACEMENT_READBACK_CHANGED'
+            }
+        }
+
+        $SuccessorRegistryImage=$Pins.registryImage;$SourceSha=$Pins.sourceSha
+        $RegistryReleaseNonce=$Pins.targetNonce;$script:RegistryBoundReleaseNonce=$RegistryReleaseNonce
+        $script:RegistryReaderVolume='fortis-r7-registry-reader-'+$RegistryReleaseNonce.Replace('-','')
+        $script:RegistryGatewaySourceDigest=$Old.intent.compatibility.gateway.sourceDigest
+        $SuccessorRegistryProfileSha256=$M.registryProfileDigest
+        $Auth=@{attemptId=[Guid]::NewGuid().ToString('D');sourceRecordDigest=$M.sourceRecordDigest
+            targetNonce=$M.targetNonce;recordedAt=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            targetGeneration=(Sha256-Utf8 ([Guid]::NewGuid().ToString('D')+[Guid]::NewGuid().ToString('D'))).ToLowerInvariant()}
+        $Fresh=Read-OrdinarySuccessorCompatibility $Source $Normal -RegisteredReleaseId $Release -PreparationAuthorization $Auth -PreparationIntentVersion 2 -PreparedRoots $Prior.plan.roots
+        $Material=$Fresh.checkMaterial
+        $Material.executor|Add-Member -NotePropertyName replacement -NotePropertyValue $Archive.absence
+        $Material.executor|Add-Member -NotePropertyName replacementAttemptId -NotePropertyValue $B.attemptId
+        Assert-OrdinaryResourceSource $Resources.candidate
+        Assert-OrdinaryPreparationAuthority $Pins $Source
+        if(-not (Same-ExpandingJson (Invoke-SuccessorControllerPeer $Source $B.intentDigest -Readback) $Archive.absence) -or
+           -not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal)){
+            throw 'RELEASE_HANDOFF_REPLACEMENT_READBACK_CHANGED'
+        }
+        $Request=@{mode='plan';windows=(Read-Private $Windows);material=$Material;baseDigest=$Base.baseDigest;replacement=$Proof}
+        if((Invoke-OrdinaryMaterialPublication $Request).windowsDone){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+        Assert-Release-Production
+        # Archive both exact original records before installing the fresh
+        # PREPARED pointer. A crash before it changes leaves the original
+        # eligible; after it changes, only retained publication may resume.
+        foreach($Item in @(@(('ordinary-replacement-preparation-'+$Id+'.json'),$Prior),
+                           @(('ordinary-replacement-resources-'+$Id+'.json'),$Resources))){
+            $SavedPath=Join-Path $ReleaseBase $Item[0]
+            if(-not (Test-Path -LiteralPath $SavedPath)){Write-Private $SavedPath $Item[1] -FlushToDisk}
+            if(-not (Same-ExpandingJson (Read-Private $SavedPath) $Item[1])){throw 'RELEASE_HANDOFF_REPLACEMENT_EVIDENCE_CHANGED'}
+        }
+        $Prepared=$Prior.prepared
+        $Prepared.checkMaterial=$Material
+        $Next=[pscustomobject]@{schema=$Prior.schema;phase='PREPARED';pins=$Pins;baseDigest=$Base.baseDigest
+            plan=@{roots=$Prior.plan.roots;authorization=$Auth;intentSchemaVersion=2}
+            prepared=$Prepared;replacement=$Proof}
+        Write-Private $Path $Next -FlushToDisk
+        $Result=Publish-OrdinaryPreparedMaterial (Read-Private $Path) $Path $Windows
+        return @{state='PUBLISHED';releaseId=$Release;actionId=$Result.checkMaterial.executor.job.actionId;deploymentAuthorized=$false}
+    }
+}
+function Invoke-RegisteredOrdinaryPreparation {
+    param($Source,$HostRoot)
+    $Profile=Read-Private (Join-Path $HostRoot 'profile.json')
+    if($Profile.controllerSha256 -cne (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()){throw 'RELEASE_HANDOFF_PREPARATION_CONTROLLER_CHANGED'}
+    $Records=@(Get-ChildItem -LiteralPath $ReleaseBase -Filter 'ordinary-resources-*.json' -File)
+    if($Records.Count -gt 4096){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    $Open=@()
+    foreach($File in $Records){
+        $Saved=Read-Private $File.FullName
+        if($Saved.schema -cne 'fortis-ordinary-resource-preparation-v1' -or $Saved.phase -cnotin @('RESOURCING','READY','PUBLISHED','CANCELLED') -or
+           $File.Name -cne ('ordinary-resources-'+$Saved.candidate.releaseId+'.json')){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        if($Saved.phase -cnotin @('PUBLISHED','CANCELLED')){$Open+=@($Saved)}
+    }
+    if($Open.Count -gt 1){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+    if(-not $Open.Count){
+        $Retired=Invoke-OrdinaryPreparationRetirement $Source $HostRoot
+        if($Retired){return $Retired}
+        if([Environment]::GetEnvironmentVariable('FORTIS_ORDINARY_REPLACEMENTS')){
+            $Replacement=Invoke-OrdinaryProtectedReplacement $Source $HostRoot
+            if($Replacement){return $Replacement}
+        }
+    }
+    if($Open.Count){
+        $Record=$Open[0];$Path=Join-Path $ReleaseBase ('ordinary-resources-'+$Record.candidate.releaseId+'.json')
+        $PreparedPath=Join-Path $ReleaseBase ('ordinary-preparation-'+$Record.candidate.releaseId+'.json')
+        if($Record.phase -ceq 'READY' -and (Test-Path -LiteralPath $PreparedPath)){
+            $Prepared=Read-Private $PreparedPath
+            if($Prepared.phase -cne 'PUBLISHED' -or $Prepared.pins.releaseId -cne $Record.candidate.releaseId -or
+               $Prepared.pins.targetNonce -cne $Record.targetNonce -or $Prepared.pins.sourceSha -cne $Record.candidate.sourceSha -or
+               $Prepared.pins.controllerSha256 -cne $Record.controllerSha256){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+            $script:Image=$Prepared.pins.gatewayImage
+            $Probe=Invoke-OrdinaryMaterialPublication @{mode='verify';windows=(Read-Private (Join-Path $HostRoot 'materials.json'));material=$Prepared.prepared.checkMaterial;baseDigest=$Prepared.baseDigest}
+            if($Probe.published -ne $true){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+            $Record.phase='PUBLISHED';Write-Private $Path $Record -FlushToDisk
+            return @{state='PUBLISHED';releaseId=$Record.candidate.releaseId;actionId=$Prepared.prepared.checkMaterial.executor.job.actionId;deploymentAuthorized=$false}
+        }
+    }
+    $Candidate=Invoke-OrdinaryResourceAuthority $Source
+    if(-not $Candidate){
+        if($Open.Count){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+        return @{state='NONE';deploymentAuthorized=$false}
+    }
+    if($Candidate.releaseId -cnotmatch '^[0-9a-f-]{36}$'){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL' -or $Candidate.normalDigest -cne $Normal.digest){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    $null=Read-OrdinarySuccessorSource $Source
+    if($Open.Count){
+        if($Record.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+           $Record.controllerSha256 -cne $Profile.controllerSha256 -or
+           (Test-Path -LiteralPath $PreparedPath)){
+            throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+        }
+        if(-not (Same-ExpandingJson $Record.candidate $Candidate)){
+            # Both exact material inventories prove that this prefix has
+            # never published CHECK material. The host checks both ledgers
+            # under the same lease before calling this controller.
+            $null=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$Record.candidate.releaseId;windows=(Read-Private (Join-Path $HostRoot 'materials.json'))}
+            $Resolved=Resolve-OrdinaryResourceCandidateChange $Record $Path $Candidate $Source
+            if($Resolved -ceq 'SUPERSEDED'){
+                return @{state='SUPERSEDED';releaseId=$Record.candidate.releaseId;deploymentAuthorized=$false}
+            }
+        }
+    }
+    $SourceStatus=Read-OrdinaryResourceSourceStatus $Candidate
+    if($SourceStatus.condition -cne 'EXACT'){
+        if($Open.Count -and @($Record.steps|Where-Object {$_.state -ceq 'DISPATCHED'}).Count){
+            throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
+        }
+        return @{state='WAIT_SOURCE';releaseId=$Candidate.releaseId;sourceWait=$SourceStatus;deploymentAuthorized=$false}
+    }
+    if(-not $Open.Count){
+        $Path=Join-Path $ReleaseBase ('ordinary-resources-'+$Candidate.releaseId+'.json')
+        if(Test-Path -LiteralPath $Path){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+        $Record=[pscustomobject]@{schema='fortis-ordinary-resource-preparation-v1';phase='RESOURCING';candidate=$Candidate
+            sourceRecordDigest=$Source.hash.ToLowerInvariant();controllerSha256=$Profile.controllerSha256
+            targetNonce=[Guid]::NewGuid().ToString('D');steps=@()}
+        Write-Private $Path $Record -FlushToDisk
+    }
+    if(-not (Same-ExpandingJson $Record.candidate $Candidate) -or $Record.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
+       $Record.controllerSha256 -cne $Profile.controllerSha256){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+    $Names=Get-OrdinaryResourceNames $Record.targetNonce
+    $Receipts=@{}
+    # Inventory admission is before any new costly effect, not merely
+    # before publication. Keep the final exact byte and prefix checks.
+    $null=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$Candidate.releaseId;windows=(Read-Private (Join-Path $HostRoot 'materials.json'))}
+    foreach($Role in $Names.Keys){
+        $Name=$Names[$Role]
+        $Receipts[$Role]=Invoke-OrdinaryResourceStep $Record $Path $Role $Source {Read-OrdinaryNamedResource $Record $Role $Name} {New-OrdinaryNamedResource $Record $Role $Name} {
+            Assert-OrdinaryResourceSource $Record.candidate
+            if($Role.EndsWith('-image')){
+                $null=Assert-OrdinaryResourceCapacity $Source $Candidate 4GB
+            }elseif($Role -ceq 'registry-prepared'){
+                $null=Assert-OrdinaryResourceCapacity $Source $Candidate 0
+            }
+        }
+    }
+    $GatewayImage=$Receipts['gateway-image'].image
+    $Roots=Invoke-OrdinaryResourceStep $Record $Path 'initialize-roots' $Source {Invoke-OrdinaryResourceRoots $Record $Source $Names $GatewayImage} {Invoke-OrdinaryResourceRoots $Record $Source $Names $GatewayImage -Initialize} {
+        Assert-OrdinaryResourceSource $Record.candidate
+        $null=Assert-OrdinaryResourceCapacity $Source $Candidate 0
+    }
+    $Record.phase='READY';Write-Private $Path $Record -FlushToDisk
+    $OrdinaryReleaseId=$Candidate.releaseId;$SourceSha=$Candidate.sourceSha;$RegistryReleaseNonce=$Record.targetNonce
+    $Image=$GatewayImage;$script:Image=$Image;$SuccessorRegistryImage=$Receipts['registry-image'].image
+    $OrdinaryPeerKeySha256=$Roots.peerKeyDigest;$OrdinaryFrameKeySha256=$Roots.frameKeyDigest
+    Assert-OrdinaryPreparationAdmission
+    $Result=Invoke-ProtectedOrdinaryPreparation $Source $HostRoot -FromResources
+    $Record.phase='PUBLISHED';Write-Private $Path $Record -FlushToDisk
+    return @{state='PUBLISHED';releaseId=$OrdinaryReleaseId;actionId=$Result.checkMaterial.executor.job.actionId;deploymentAuthorized=$false}
+}
+function Invoke-ProtectedOrdinaryPreparation {
+    param($Source,$HostRoot,[switch]$FromResources)
+    # Caller holds the stock and protected host leases. Original owner
+    # PrepareOrdinary admission is unchanged; this is not a new grant.
+    $Profile=Read-Private (Join-Path $HostRoot 'profile.json')
+    if($Profile.controllerSha256 -cne (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()){
+        throw 'RELEASE_HANDOFF_PREPARATION_CONTROLLER_CHANGED'
+    }
+    $WindowsPath=Join-Path $HostRoot 'materials.json'
+    $RecordPath=Join-Path $ReleaseBase ('ordinary-preparation-'+$OrdinaryReleaseId+'.json')
+    $Normal=(Read-SuccessorPublication $Source).anchor
+    if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL'){
+        throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'
+    }
+    $Pins=@{releaseId=$OrdinaryReleaseId;sourceRecordDigest=$Source.hash.ToLowerInvariant()
+        normalDigest=$Normal.digest;sourceSha=$SourceSha;gatewayImage=$script:Image;registryImage=$SuccessorRegistryImage
+        targetNonce=$RegistryReleaseNonce;peerKeyDigest=$OrdinaryPeerKeySha256;frameKeyDigest=$OrdinaryFrameKeySha256
+        controllerSha256=$Profile.controllerSha256}
+    if($script:TypedPreparation){
+        if(-not $FromResources -and -not (Test-Path -LiteralPath $RecordPath)){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+        Assert-OrdinaryPreparationAuthority $Pins $Source
+    }
+    if(Test-Path -LiteralPath $RecordPath){
+        $Record=Read-Private $RecordPath
+        if($Record.schema -cne 'fortis-ordinary-preparation-publication-v1' -or
+           -not (Same-ExpandingJson $Record.pins $Pins) -or $Record.phase -cnotin @('PREPARING','PREPARED','PUBLISHED') -or
+           ($Record.phase -ceq 'PREPARING' -and -not $Record.PSObject.Properties['plan'])){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+    }else{
+        $Preflight=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$OrdinaryReleaseId;windows=(Read-Private $WindowsPath)
+            normalDigest=$Pins.normalDigest;sourceRecordDigest=$Pins.sourceRecordDigest}
+        $Record=[pscustomobject]@{schema='fortis-ordinary-preparation-publication-v1';phase='PREPARING'
+            pins=$Pins;baseDigest=$Preflight.baseDigest;plan=$null;prepared=$null}
+        if($Preflight.PSObject.Properties['driftPredecessor']){
+            $Record|Add-Member -NotePropertyName driftPredecessor -NotePropertyValue $Preflight.driftPredecessor
+        }
+        Write-Private $RecordPath $Record -FlushToDisk
+    }
+    if($Record.phase -ceq 'PREPARING'){
+        $Preflight=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$OrdinaryReleaseId;windows=(Read-Private $WindowsPath)}
+        if($Preflight.baseDigest -cne $Record.baseDigest){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_INPUT_CHANGED'}
+        $Record.prepared=Invoke-OrdinaryPreparation $Source -PublishProtected -PreparationRecord $Record -PreparationPath $RecordPath
+        if($Record.PSObject.Properties['driftPredecessor']){
+            foreach($Entry in @($Record.prepared.checkMaterial.gateway,$Record.prepared.checkMaterial.executor)){
+                $Entry|Add-Member -NotePropertyName driftPredecessor -NotePropertyValue $Record.driftPredecessor
+            }
+        }
+        $Record.phase='PREPARED'
+        Write-Private $RecordPath $Record -FlushToDisk
+    }
+    $Record=Read-Private $RecordPath
+    if(-not (Same-ExpandingJson (Read-SuccessorPublication $Source).anchor $Normal)){
+        throw 'RELEASE_ORDINARY_PREPARE_SOURCE_CHANGED'
+    }
+    if($script:TypedPreparation){Assert-OrdinaryPreparationAuthority $Pins $Source}
+    return (Publish-OrdinaryPreparedMaterial $Record $RecordPath $WindowsPath)
+}
+function Publish-OrdinaryPreparedMaterial {
+    param($Record,[string]$RecordPath,[string]$WindowsPath)
+    if($Record.phase -cnotin @('PREPARED','PUBLISHED') -or
+       $Record.prepared.deploymentAuthorized -ne $false -or
+       -not $Record.plan -or -not $Record.prepared.checkMaterial){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
+    $Request=@{mode='plan';windows=(Read-Private $WindowsPath);material=$Record.prepared.checkMaterial;baseDigest=$Record.baseDigest}
+    if($Record.PSObject.Properties['replacement']){$Request.replacement=$Record.replacement}
+    $Next=Invoke-OrdinaryMaterialPublication $Request
+    if(-not $Next.windowsDone){Write-Private $WindowsPath $Next.windows -FlushToDisk}
+    $Request.windows=Read-Private $WindowsPath
+    $Request.mode='publish'
+    $Published=Invoke-OrdinaryMaterialPublication $Request
+    if(-not $Published.published){throw 'RELEASE_MATERIAL_PUBLICATION_UNKNOWN'}
+    $Record.phase='PUBLISHED'
+    Write-Private $RecordPath $Record -FlushToDisk
+    return $Record.prepared
+}
+function Settle-OrdinaryPreparedMaterial {
+    # No live Gateway, no new registration/prepare, no new roots. Windows
+    # already holds this exact prepared material. The strict loader is not
+    # used by this offline bounded publication helper.
+    param($Handoff)
+    $ReleaseId=$Handoff.job.releaseId
+    $Root=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    $Path=Join-Path $ReleaseBase ('ordinary-preparation-'+$ReleaseId+'.json')
+    $Record=Read-Private $Path
+    $Source=Read-TypedHandoffSource $Handoff
+    $Current=Get-SourceRecord
+    $Normal=(Read-SuccessorPublication $Current).anchor
+    $Pins=$Record.pins;$M=$Handoff.manifest
+    if($Record.schema -cne 'fortis-ordinary-preparation-publication-v1' -or
+       $Record.phase -cnotin @('PREPARED','PUBLISHED') -or
+       $Pins.releaseId -cne $ReleaseId -or $Source.hash -ine $Current.hash -or
+       $Pins.sourceRecordDigest -cne $M.sourceRecordDigest -or $Normal.state -cne 'Committed' -or
+       $Normal.record.phase -cne 'NORMAL' -or $Pins.normalDigest -cne $Normal.digest -or
+       $M.normalDigest -cne $Normal.digest -or $Pins.sourceSha -cne $M.sourceSha -or
+       $Pins.gatewayImage -cne ('sha256:'+$M.artifacts.gateway) -or
+       $Pins.registryImage -cne ('sha256:'+$M.artifacts.registry) -or
+       $Pins.controllerSha256 -cne $M.controllerSha256 -or $Pins.targetNonce -cne $M.targetNonce -or
+       -not (Same-ExpandingJson $Record.prepared.checkMaterial.executor $Handoff.entry) -or
+       $Record.plan.authorization.attemptId -cne $Handoff.contextBinding.attemptId){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_INPUT_CHANGED'
+    }
+    $script:Image=$Pins.gatewayImage
+    $Windows=Join-Path $Root 'materials.json'
+    # Windows-first ordering is positive evidence this is a retained
+    # publication. No fresh insertion of an unregistered/unknown action.
+    $Request=@{mode='plan';windows=(Read-Private $Windows);material=$Record.prepared.checkMaterial;baseDigest=$Record.baseDigest}
+    if($Record.PSObject.Properties['replacement']){$Request.replacement=$Record.replacement}
+    $Probe=Invoke-OrdinaryMaterialPublication $Request
+    if(-not $Probe.windowsDone){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+    $null=Publish-OrdinaryPreparedMaterial $Record $Path $Windows
+    return @{releaseId=$ReleaseId;actionId=$Handoff.job.actionId;state='PUBLISHED';deploymentAuthorized=$false}
+}
+function Assert-OrdinaryPreparationAdmission {
     foreach($Key in $ForwardParameters.Keys){
         if($Key -notin @('Action','Image','SourceSha','RegistryReleaseNonce','SuccessorRegistryImage',
-                        'OrdinaryPeerKeySha256','OrdinaryFrameKeySha256','ConfirmWorkerQuiescent')){
+                        'OrdinaryPeerKeySha256','OrdinaryFrameKeySha256','OrdinaryReleaseId','ConfirmWorkerQuiescent')){
             throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'
         }
     }
-    if(-not $ConfirmWorkerQuiescent -or $Image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
+    if(($OrdinaryReleaseId -and $OrdinaryReleaseId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$') -or
+       -not $ConfirmWorkerQuiescent -or $Image -cnotmatch '^sha256:[0-9a-f]{64}$' -or
        $SuccessorRegistryImage -cnotmatch '^sha256:[0-9a-f]{64}$' -or $Image -ceq $SuccessorRegistryImage -or
        $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or
        $RegistryReleaseNonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
        $OrdinaryPeerKeySha256 -cnotmatch '^[0-9a-f]{64}$' -or $OrdinaryFrameKeySha256 -cnotmatch '^[0-9a-f]{64}$' -or
        $OrdinaryPeerKeySha256 -ceq $OrdinaryFrameKeySha256){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
+}
+if($Action -ceq 'SettleOrdinaryMaterial'){
+    if(-not $script:TypedHandoff -or $HandoffMode -cne 'MaterialSettlement'){
+        throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+    }
+    Assert-DirectoryAcl $ReleaseBase
+    $ControllerLock=Open-ReleaseControllerLock
+    try{Write-TypedHandoffResult (Settle-OrdinaryPreparedMaterial $script:TypedHandoff)}
+    finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($Action -ceq 'ProbeOrdinaryShellAdmission'){
+    if(@($ForwardParameters.Keys | Where-Object {$_ -cne 'Action'}).Count){throw 'RELEASE_SHELL_ADMISSION_ARGUMENT_INVALID'}
+    Assert-TypedHandoffLifetime
+    $script:TypedPreparation=$true
+    Assert-DirectoryAcl $ReleaseBase
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        # Failure/UNKNOWN is denial, never a successful shell admission.
+        $Allowed=$false
+        try{$Allowed=Read-OrdinaryShellAdmission $PSCommandPath}catch{$Allowed=$false}
+        Write-TypedHandoffResult @{shellAllowed=($Allowed -is [bool] -and $Allowed)}
+    }finally{$ControllerLock.Dispose()}
+    return
+}
+if($Action -ceq 'PrepareRegisteredOrdinary'){
+    if(@($ForwardParameters.Keys | Where-Object {$_ -cne 'Action'}).Count){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
+    Assert-TypedHandoffLifetime
+    $script:TypedPreparation=$true;$ConfirmWorkerQuiescent=$true
+    Assert-DirectoryAcl $ReleaseBase
+    $HostRoot=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
+        $Source=Get-SourceRecord;$script:Image=$Source.runtime.image
+        $Result=Invoke-RegisteredOrdinaryPreparation $Source $HostRoot
+        Assert-Release-Production
+        Write-TypedHandoffResult $Result
+    }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($Action -ceq 'ResumeOrdinaryPreparation'){
+    if($OrdinaryReleaseId -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' -or
+       @($ForwardParameters.Keys | Where-Object {$_ -cnotin @('Action','OrdinaryReleaseId')}).Count){
+        throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'
+    }
+    Assert-TypedHandoffLifetime
+    $script:TypedPreparation=$true
+    Assert-DirectoryAcl $ReleaseBase
+    $HostRoot=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    $ControllerLock=Open-ReleaseControllerLock
+    try{
+        $Record=Read-Private (Join-Path $ReleaseBase ('ordinary-preparation-'+$OrdinaryReleaseId+'.json'))
+        if($Record.schema -cne 'fortis-ordinary-preparation-publication-v1' -or
+           $Record.phase -cnotin @('PREPARING','PREPARED') -or $Record.pins.releaseId -cne $OrdinaryReleaseId){
+            throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
+        }
+        $Pins=$Record.pins
+        $Image=$Pins.gatewayImage;$script:Image=$Image
+        $SuccessorRegistryImage=$Pins.registryImage;$SourceSha=$Pins.sourceSha
+        $RegistryReleaseNonce=$Pins.targetNonce
+        $OrdinaryPeerKeySha256=$Pins.peerKeyDigest;$OrdinaryFrameKeySha256=$Pins.frameKeyDigest
+        # The inherited protected host owns the quiescence guard.
+        $ConfirmWorkerQuiescent=$true
+        Assert-OrdinaryPreparationAdmission
+        $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
+        $Source=Get-SourceRecord
+        $Retired=Retire-StaleUnpublishedOrdinaryPreparation $Record $Source $HostRoot
+        if($Retired){Assert-Release-Production;Write-TypedHandoffResult $Retired;return}
+        $Readback=Invoke-ProtectedOrdinaryPreparation $Source $HostRoot
+        Assert-Release-Production
+        Write-TypedHandoffResult @{releaseId=$OrdinaryReleaseId;actionId=$Readback.checkMaterial.executor.job.actionId;state='PUBLISHED';deploymentAuthorized=$false}
+    }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
+    return
+}
+if($Action -ceq 'PrepareOrdinary'){
+    Assert-OrdinaryPreparationAdmission
     Assert-DirectoryAcl $ReleaseBase
     $ControllerLock=Open-ReleaseControllerLock
     try{
         $script:R=[pscustomobject]@{productionBaseline=(Release-Production-Baseline)}
         $Source=Get-SourceRecord
         $script:Image=$Image
-        $Readback=Invoke-OrdinaryPreparation $Source
+        $HostRoot=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+        $Readback=if($OrdinaryReleaseId -and (Test-Path -LiteralPath $HostRoot)){
+            Invoke-ProtectedOrdinaryPreparation $Source $HostRoot
+        }else{Invoke-OrdinaryPreparation $Source}
         Assert-Release-Production
         ConvertTo-BoundedReleaseJson $Readback
     }finally{$ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END'}
     return
 }
-if($OrdinaryPeerKeySha256 -or $OrdinaryFrameKeySha256){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
+if($OrdinaryPeerKeySha256 -or $OrdinaryFrameKeySha256 -or $OrdinaryReleaseId){throw 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'}
 if($Action -ceq 'ReadEnrollmentAdmission'){
     foreach($Key in $ForwardParameters.Keys){
         if($Key -notin @('Action','ConfirmWorkerQuiescent')){throw 'RELEASE_ADMISSION_ARGUMENT_INVALID'}
@@ -11297,7 +13727,8 @@ if($Action -ceq 'ReadEnrollmentAdmission'){
 if($Action -ceq 'PreviewEnrollment'){
     foreach($Key in $ForwardParameters.Keys){
         if($Key -notin @('Action','Image','SourceSha','RegistryReleaseNonce','SuccessorRegistryImage',
-                        'SuccessorRegistryProfileSha256','EnrollmentPreviewRecord','EnrollmentPreviewSha256','IncumbentAdmissionRecord','IncumbentAdmissionSha256','ConfirmWorkerQuiescent')){
+                        'SuccessorRegistryProfileSha256','EnrollmentPreviewRecord','EnrollmentPreviewSha256','IncumbentAdmissionRecord','IncumbentAdmissionSha256','ConfirmWorkerQuiescent',
+                        'MachineMaterialAdoptionRecord','MachineMaterialAdoptionSha256')){
             throw 'RELEASE_EXPANDING_PREMERGE_ARGUMENT_INVALID'
         }
     }
@@ -11576,6 +14007,10 @@ $script:RegistryPrebuiltCheck=([bool]$EnableRegistryMount -and $Action -ceq 'Che
 $ApprovedImageSource=($Build -or [bool]$CheckedImageRecord -or $script:RegistryPrebuiltCheck)
 $ExpandingPairRequested=[bool]$ExpandingEnrollmentRecord
 $OrdinaryPairRequested=[bool]($SuccessorRegistryImage -or $SuccessorRegistryProfileSha256) -and -not $ExpandingPairRequested
+if($EnableReleaseHandoff -and (-not ($OrdinaryPairRequested -or $ExpandingPairRequested) -or
+    $Action -cnotin @('Check','Apply') -or $Auto -or $HandoffMode)){
+    throw 'RELEASE_HANDOFF_PAIRED_DELIVERY_REQUIRED'
+}
 if(($OrdinaryPairRequested -or $ExpandingPairRequested) -and ((-not $script:RegistryPrebuiltCheck -and
    -not ($Action -ceq 'Apply' -and $CheckedImageRecord -and $EnableRegistryMount -and -not $Auto)) -or -not $ConfirmWorkerQuiescent -or
    $Bootstrap289 -or $Corrective288 -or $RegistryReturnContainerId -or $RegistryReturnNonce -or
@@ -11790,14 +14225,23 @@ if($Build){
 if($CheckedImageRecord -or $script:RegistryPrebuiltCheck){
     # Pinned Apply and prebuilt Registry Check require exact clean source.
     $Git=(Get-Command git.exe -CommandType Application).Source
-    if((Private-Process @('-C',$SourceRoot,'status','--porcelain') '' $Git)){
-        throw 'RELEASE_WINDOWS_SOURCE_DIRTY'
-    }
-    if((Private-Process @('-C',$SourceRoot,'branch','--show-current') '' $Git) -cne 'main'){
-        throw 'RELEASE_WINDOWS_MAIN_REQUIRED'
-    }
-    if((Private-Process @('-C',$SourceRoot,'rev-parse','HEAD') '' $Git) -cne $SourceSha){
-        throw 'RELEASE_WINDOWS_SHA_MISMATCH'
+    if($script:TypedHandoff){
+        # A registered source-only suffix can advance main without changing
+        # the paired Desired. Its exact source commit still pins the image.
+        $M=$script:TypedHandoff.manifest
+        $Tree=Private-Process @('--no-optional-locks','-C',$SourceRoot,'rev-parse',($SourceSha+'^{tree}')) '' $Git
+        Assert-OrdinaryResourceSource @{sourceSha=$SourceSha;sourceCursor=$M.checkpoint.sourceCursor;
+            treeSha=$Tree;catalogSha256=$M.items.gateway.source.catalogSha256}
+    }else{
+        if((Private-Process @('-C',$SourceRoot,'status','--porcelain') '' $Git)){
+            throw 'RELEASE_WINDOWS_SOURCE_DIRTY'
+        }
+        if((Private-Process @('-C',$SourceRoot,'branch','--show-current') '' $Git) -cne 'main'){
+            throw 'RELEASE_WINDOWS_MAIN_REQUIRED'
+        }
+        if((Private-Process @('-C',$SourceRoot,'rev-parse','HEAD') '' $Git) -cne $SourceSha){
+            throw 'RELEASE_WINDOWS_SHA_MISMATCH'
+        }
     }
 }
 if($Action -eq 'Return' -or $AttemptRecord){
@@ -11851,6 +14295,7 @@ if($Action -eq 'RegistrySourceDigest'){
 $ControllerLock=Open-ReleaseControllerLock
 try {
 if($Action -eq 'Return' -or $AttemptRecord){
+    if(-not (Same-Json (Read-Private $script:RecordPath) $script:R)){throw 'RELEASE_ATTEMPT_IDENTITY_MISMATCH'}
     Assert-ReleaseStateAttemptAvailable
     $SourceField=$script:R.PSObject.Properties['source']
     if($SourceField -and $SourceField.Value){Assert-ReleaseStateSourceAvailable $SourceField.Value.runtime}
@@ -11859,8 +14304,26 @@ if($Action -eq 'Return' -or $AttemptRecord){
 } elseif($Action -cin @('Check','Apply')){
     Get-SourceRecord -RetirementCheckOnly
 }
-if($Action -eq 'Credential' -and $Service){Put-ProviderCredential $Service;return}
-Ensure-Vault
+if($script:TypedHandoff){
+    $Exact=Read-TypedHandoffSource $script:TypedHandoff
+    if($HandoffMode -ceq 'Evidence'){
+        Write-TypedHandoffResult (Read-TypedHandoffEvidence $Exact $script:TypedHandoff);return
+    }
+    if($HandoffMode -ceq 'Settle'){
+        Write-TypedHandoffResult (Settle-TypedContext $Exact $script:TypedHandoff);return
+    }
+    if($HandoffMode -ceq 'DeliveryEvidence'){
+        Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff);return
+    }
+    if($HandoffMode -cin @('Apply','Backup','Promote')){
+        $Declined=Confirm-TypedDeliveryPhase $script:TypedHandoff $HandoffMode
+        if($Declined){Write-TypedHandoffResult $Declined;return}
+    }
+    Assert-Volume $VaultVolume
+}else{
+    if($Action -eq 'Credential' -and $Service){Put-ProviderCredential $Service;return}
+    Ensure-Vault
+}
 if($Action -eq 'Credential'){
     Put-Credential $CredentialName -Rotation:$Rotate
     return
@@ -11874,8 +14337,16 @@ if($Action -cin @('Backup','Promote')){
         throw 'RELEASE_CLAIMED_BACKUP_PROMOTE_REQUIRES_QUIESCENCE'
     }
 }
-if($Action -eq 'Backup'){Backup-Primary;return}
-if($Action -eq 'Promote'){Promote-Primary;return}
+if($Action -eq 'Backup'){
+    Backup-Primary
+    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}
+    return
+}
+if($Action -eq 'Promote'){
+    Promote-Primary
+    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}
+    return
+}
 if($Action -eq 'Return' -or $AttemptRecord){
     if($Action -eq 'Return'){Return-Source;return}
     if($script:PreserveClaimedJobs -and -not $ConfirmWorkerQuiescent){
@@ -11899,8 +14370,10 @@ if($Action -eq 'Return' -or $AttemptRecord){
 }
 if(-not $Config -and -not $Auto){throw 'RELEASE_PUBLIC_CONFIG_REQUIRED'}
 $SourceForOwnerShell=Get-SourceRecord
+if($script:TypedHandoff -and ($SourceForOwnerShell.runtime.runId -cne $M.sourceRunId -or
+    $SourceForOwnerShell.hash -ine $M.sourceRecordDigest)){throw 'RELEASE_HANDOFF_SOURCE_CHANGED'}
 $SuccessorContext=if(-not $OrdinaryPairRequested -or $Action -ceq 'Apply' -or
-   (Test-Path -LiteralPath (Join-Path $ReleaseBase ('maintenance-'+$SourceForOwnerShell.runtime.runId+'.json')))){
+   (($null -eq $script:TypedHandoff -or $HandoffMode -ceq 'Resume') -and (Test-Path -LiteralPath (Join-Path $ReleaseBase ('maintenance-'+$SourceForOwnerShell.runtime.runId+'.json'))))){
     Read-SuccessorMaintenanceContext $SourceForOwnerShell
 }
 $OrdinaryCandidate=$null
@@ -11974,7 +14447,12 @@ if($EnableRegistryMount){
             $OrdinaryCandidate=@{intent=$SuccessorContext.intent;intentDigest=$SuccessorContext.intentDigest
                 pairDigest=$SuccessorContext.pairDigest}
         }else{
-            $OrdinaryCandidate=Read-OrdinarySuccessorCompatibility $SourceForOwnerShell (Read-SuccessorPublication $SourceForOwnerShell).anchor
+            if($script:TypedHandoff -and $HandoffMode -ceq 'Recover'){
+                $B=$script:TypedHandoff.contextBinding
+                $OrdinaryCandidate=@{intent=$script:TypedHandoff.intent;intentDigest=$B.intentDigest;pairDigest=$B.pairDigest}
+            }else{
+                $OrdinaryCandidate=Read-OrdinarySuccessorCompatibility $SourceForOwnerShell (Read-SuccessorPublication $SourceForOwnerShell).anchor $script:TypedHandoff
+            }
         }
         $script:RegistrySocketVolume='fortis-registry-read-'+$script:RegistryBoundReleaseNonce.Replace('-','')
         $script:RegistryProfileDigest=$OrdinaryCandidate.intent.compatibility.gateway.profileDigest
@@ -12001,12 +14479,25 @@ if($EnableRegistryMount){
 }
 $script:MachinePowerShellVolume=Read-MachinePowerShellVolume $SourceForOwnerShell.runtime
 $PreviousMachineDigest=Read-MachinePowerShellDigest $SourceForOwnerShell.runtime
-if($EnableMachinePowerShell){$script:MachinePowerShellVolume='fortis-r7-machine-powershell'}
+$script:MachineMaterialNonce=(Read-MachinePowerShellBinding $SourceForOwnerShell.runtime).nonce
+if($EnableMachinePowerShell){
+    if($script:MachineMaterialNonce){throw 'RELEASE_MACHINE_POWERSHELL_BINDING_CHANGED'}
+    $script:MachinePowerShellVolume='fortis-r7-machine-powershell'
+}
+$MachineAdoption=if($script:ExpandingCheck -and $script:ExpandingCheck.Contains('machineMaterialAdoption')){
+    $script:ExpandingCheck.machineMaterialAdoption
+}else{$null}
+if($MachineAdoption){
+    if($EnableMachinePowerShell -or $script:MachineMaterialNonce){throw 'RELEASE_MACHINE_POWERSHELL_BINDING_CHANGED'}
+    $script:MachinePowerShellVolume=$MachineAdoption.successor.volume
+    $script:MachineMaterialNonce=$MachineAdoption.successor.nonce
+}
 $script:MachinePowerShellDigest=''
 if($script:MachinePowerShellVolume){
     Step 'MACHINE_POWERSHELL_MATERIAL_PREFLIGHT'
-    $script:MachinePowerShellDigest=Image-MachinePowerShell-Preflight -ImageId $script:Image
-    if($PreviousMachineDigest -and $script:MachinePowerShellDigest -cne $PreviousMachineDigest){
+    $script:MachinePowerShellDigest=Image-MachinePowerShell-Preflight -ImageId $script:Image -Name $script:MachinePowerShellVolume
+    $ExpectedMachineDigest=if($MachineAdoption){$MachineAdoption.successor.digest}else{$PreviousMachineDigest}
+    if($ExpectedMachineDigest -and $script:MachinePowerShellDigest -cne $ExpectedMachineDigest){
         throw 'RELEASE_MACHINE_POWERSHELL_SOURCE_MATERIAL_CHANGED'
     }
 }
@@ -12096,13 +14587,58 @@ if($Bootstrap289 -and $Action -ceq 'Apply'){
     }
 }
 if($Action -eq 'Check' -and $OrdinaryPairRequested){
-    Assert-Previous-Image-Retained $SourceForOwnerShell
-    if(Test-Path -LiteralPath $AttemptPointer){
-        $Last=Read-Private (Read-Private $AttemptPointer).record
-        if($Last.phase -cnotin @('Complete','Returned')){throw 'RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN'}
-    }
-    $Result=Prepare-SuccessorMaintenanceContext $SourceForOwnerShell $OrdinaryCandidate -Report $Report
-    $Result|ConvertTo-Json -Depth 12
+    if($script:TypedHandoff){
+        $T=$script:TypedHandoff;$B=$T.contextBinding
+        if($HandoffMode -ceq 'Probe'){
+            $Anchor=Read-TypedContextAnchor $T
+            if($Anchor.state -cne 'COMMITTED' -or -not (Same-Json $Anchor.record $T.intent.normal)){throw 'RELEASE_HANDOFF_PHASE_CHANGED'}
+            $null=Read-OrdinaryNativePreflight $SourceForOwnerShell $OrdinaryCandidate
+            Assert-Previous-Image-Retained $SourceForOwnerShell
+            if(Test-Path -LiteralPath $AttemptPointer){
+                $Last=Read-Private (Read-Private $AttemptPointer).record
+                if($Last.phase -cnotin @('Complete','Returned')){throw 'RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN'}
+            }
+            Write-TypedHandoffResult @{job=$T.job;artifacts=$T.manifest.artifacts;rootsReady=$true;upstreamsReady=$true
+                prepared=@{gatewayProfileDigest=$T.manifest.gatewayProfileDigest;registryProfileDigest=$T.manifest.registryProfileDigest;deploymentAuthorized=$false}}
+            return
+        }
+        if($HandoffMode -ceq 'Resume'){
+            $Result=Invoke-OrdinaryCheck $SourceForOwnerShell $null $Report -HandoffIntentDigest $B.intentDigest -HandoffResume
+        }else{
+            $Candidate=[pscustomobject]@{intent=$OrdinaryCandidate.intent;intentDigest=$OrdinaryCandidate.intentDigest;pairDigest=$OrdinaryCandidate.pairDigest;checkAuthorization=$T.authorization}
+            if($T.entry.PSObject.Properties['replacement']){
+                $Candidate|Add-Member -NotePropertyName replacement -NotePropertyValue $T.entry.replacement
+                $Candidate|Add-Member -NotePropertyName replacementAttemptId -NotePropertyValue $T.entry.replacementAttemptId
+            }
+            if($T.entry.PSObject.Properties['driftPredecessor']){
+                $Candidate|Add-Member -NotePropertyName driftPredecessor -NotePropertyValue $T.entry.driftPredecessor
+            }
+            if($HandoffMode -ceq 'Recover'){
+                $Proof=Read-OrdinaryUnusedHandoff $SourceForOwnerShell $Candidate $Report -RecoveryAdmission {param($C) $C.intentDigest -ceq $script:TypedHandoff.contextBinding.intentDigest}
+                $Archive=Read-Private (Join-Path $ReleaseBase ('maintenance-unused-'+$B.attemptId+'.json'))
+                if(-not (Same-Json $Archive.absence $Proof)){throw 'RELEASE_HANDOFF_RECOVERY_ARCHIVE_CHANGED'}
+                Write-TypedHandoffResult $Archive
+                return
+            }
+            if($HandoffMode -cne 'Check'){throw 'RELEASE_HANDOFF_MODE_INVALID'}
+            $Permit={
+                param($C,$Stage,$Context,$Prior)
+                if($C.intentDigest -cne $script:TypedHandoff.contextBinding.intentDigest){throw 'RELEASE_HANDOFF_INTENT_CHANGED'}
+                if($Stage -cin @('context-open','context-seal')){
+                    $Mounts=@('--mount','type=volume,source=fortis-r7-maintenance-interlock-v3,target=/run/r7-maintenance,readonly,volume-nocopy',
+                        '--mount','type=volume,source=fortis-r7-maintenance-anchor-v3,target=/run/r7-maintenance-anchor,volume-nocopy')
+                    $Mode=if($Stage -ceq 'context-open'){'open'}else{'seal'}
+                    return (State-Helper @{action='successor_context_fence';mode=$Mode;context=$Context} $Mounts -Root)
+                }
+                # The owning State-Helper and Registry peer enforce current
+                # authority independently under their own exclusions.
+                return ($Stage -cin @('projection','begin'))
+            }
+            $Result=Invoke-OrdinaryCheck $SourceForOwnerShell $Candidate $Report -HandoffIntentDigest $B.intentDigest -HandoffAdmission $Permit
+        }
+        Write-TypedHandoffResult $Result
+    }else{$Result=Invoke-OrdinaryCheck $SourceForOwnerShell $OrdinaryCandidate $Report
+        $Result|ConvertTo-Json -Depth 12}
     return
 }
 if($Action -eq 'Check'){
@@ -12262,7 +14798,13 @@ if($script:RegistryCrash){Assert-RegistryCrashReceipt $PreStopReceipt}
 Step 'SOURCE_STATE_PREFLIGHT_COMPLETE'
 $Baseline=Release-Production-Baseline
 Step 'PRODUCTION_BASELINE_CAPTURED'
-$RunId=[Guid]::NewGuid().ToString('N')
+$RunId=if($script:TypedDeliveryGate -and $HandoffMode -ceq 'Apply'){
+    $script:TypedHandoff.contextBinding.attemptId.Replace('-','')
+}else{[Guid]::NewGuid().ToString('N')}
+if($script:TypedDeliveryGate -and $HandoffMode -ceq 'Apply' -and
+   (Test-Path -LiteralPath (Join-Path $ReleaseBase $RunId))){
+    throw 'RELEASE_HANDOFF_ORIGINAL_RECOVERY_REQUIRED'
+}
 $ConfigObject=ConvertFrom-Json -InputObject $ConfigText
 $CompactConfig=ConvertTo-Json -InputObject $ConfigObject -Compress -Depth 20
 $ProbeText='[]';if($Probes){$ProbeText=Get-Content -LiteralPath $Probes -Raw}
@@ -12308,6 +14850,8 @@ $Runtime=[ordered]@{pilotId='';pilotName=('fortis-github-pilot-'+$RunId);image=$
     registryReleaseNonce=$script:RegistryBoundReleaseNonce
     registryProfileDigest=$script:RegistryProfileDigest
     ownerShell=$OwnerShellEnabled;runId=$RunId}
+    if($script:MachineMaterialNonce){$Runtime['machineMaterialNonce']=$script:MachineMaterialNonce}
+if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){$Runtime['releaseHandoff']=$true}
 if($script:RegistryDelivery){
     $Runtime.registryDelivery=$script:RegistryDelivery
     $Runtime.maintenanceGeneration=$script:RegistryDelivery.generation
@@ -12490,7 +15034,14 @@ try {
     }
     if($Runtime.machinePowerShellVolume){
         $Arguments+=@('--mount',('type=volume,source='+$Runtime.machinePowerShellVolume+
-            ',target=/run/fortis-machine-powershell,readonly'))
+            ',target=/run/fortis-machine-powershell,readonly,volume-nocopy'))
+    }
+    if(Read-ReleaseHandoffFlag $Runtime){
+        if(-not (Test-SuccessorLatestDelivery $script:RegistryDelivery)){throw 'RELEASE_HANDOFF_PAIRED_DELIVERY_REQUIRED'}
+        foreach($V in @('fortis-release-handoff','fortis-check-authority','fortis-check-peer')){Assert-Volume $V;Assert-OnlyWriter $V}
+        $Arguments+=@('--mount','type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-check-authority,target=/run/fortis-check-authority,readonly,volume-nocopy',
+            '--mount','type=volume,source=fortis-check-peer,target=/run/fortis-check-peer,volume-nocopy')
     }
     if($script:RegistryDelivery){
         $Evidence='fortis-registry-source-evidence-'+$Runtime.registryReleaseNonce.Replace('-','')
@@ -12536,4 +15087,7 @@ try {
     throw ('RELEASE_FAILED: '+$Failure+'; record='+$script:RecordPath)
 }
 
+if($script:TypedHandoff -and $HandoffMode -ceq 'Apply'){
+    Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)
+}
 } finally { $ControllerLock.Dispose();Write-ReleaseTiming 'ACTION_END' }

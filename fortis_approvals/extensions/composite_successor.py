@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from ..core import Denied, canonical, loads_strict
 from ..integrations.registry_contracts.semantic_contract import digest, hex_id, need
-from .composite_authority import reviewed_additive_authority
+from .composite_authority import reviewed_additive_authority, enrollment_choices
 from .composite_executor import CompositeCoreMixin, GroupAdapter
 from .maintenance_core import MaintenanceCoreMixin
 from .composite_preservation import inspect_companion
@@ -144,11 +144,12 @@ class ReviewedHistory:
 class ReviewedHistoryEvidence:
     """Protected incumbent evidence, replayed against the composed Gateway."""
 
-    def __init__(self, value, *, expected_digest):
+    def __init__(self, value, *, expected_digest, _depth=0):
+        need(_depth<_MAX_EPOCHS,'COMPOSITE_HISTORY_LIMIT')
         from ..integrations.registry_contracts.semantic_contract import fields, revision
         need(type(value) is dict and type(value.get('schemaVersion')) is int
-             and value['schemaVersion'] in (1,2), 'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
-        expanded=value['schemaVersion']==2
+             and value['schemaVersion'] in (1,2,3), 'COMPOSITE_HISTORY_EVIDENCE_CHANGED')
+        expanded=value['schemaVersion'] in (2,3)
         fields(value, ('schemaVersion', 'witness', 'policyEvents', 'legacyDigest')
                + (('enrollmentAddition',) if expanded else ()))
         hex_id(expected_digest, 64)
@@ -184,9 +185,9 @@ class ReviewedHistoryEvidence:
             fields(addition,('previousHistory','previousHistoryDigest','previousContext','previousContextDigest',
                              'previousSemantic','previousSemanticDigest','review','reviewDigest')
                    +( ('reviewedWitness','deliverySync') if sync_mode else ()))
-            need(type(addition['previousHistory']) is dict and addition['previousHistory'].get('schemaVersion')==1,
+            need(type(addition['previousHistory']) is dict and addition['previousHistory'].get('schemaVersion') in ((2,3) if value['schemaVersion']==3 else (1,)),
                  'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
-            self.previous=ReviewedHistoryEvidence(addition['previousHistory'],expected_digest=addition['previousHistoryDigest'])
+            self.previous=ReviewedHistoryEvidence(addition['previousHistory'],expected_digest=addition['previousHistoryDigest'],_depth=_depth+1)
             def enrollment(name,kind):
                 meta=addition[name]
                 fields(meta,('schemaVersion','sourceDigest','grants'))
@@ -200,6 +201,14 @@ class ReviewedHistoryEvidence:
                 review=addition['review'],expected_digest=addition['reviewDigest'])
             review=loads_strict(self.expansion._review)
             old=addition['previousHistory']['witness']
+            if value['schemaVersion']==3:
+                need(review['schemaVersion']==3 and self.previous.expansion is not None
+                     and review['predecessorEdge']['reviewDigest']==self.previous.expansion.sha
+                     and loads_strict(self.previous.expansion._review)['successorAuthorityDigest']==review['predecessorAuthorityDigest']
+                     and loads_strict(self.previous.expansion._review)['contextDigest']==self.expansion.previous_context.sha
+                     and loads_strict(self.previous.expansion._review)['semanticDigest']==self.expansion.previous_semantic.sha,
+                     'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
+            else:need(review['schemaVersion'] in (1,2),'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
             reviewed=addition['reviewedWitness'] if sync_mode else witness
             if sync_mode:
                 from ..integrations.registry_contracts.bootstrap_continuation import receipt_pin_contract
@@ -207,7 +216,7 @@ class ReviewedHistoryEvidence:
                 fields(proof,('binding','sync','witness'))
                 binding=proof['binding']
                 from .bootstrap_delivery_history import enrollment_sync_binding
-                need(enrollment_sync_binding(binding)==(review['schemaVersion']==2),
+                need(enrollment_sync_binding(binding)==(review['schemaVersion']>=2),
                      'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
                 receipt_pin_contract(proof['sync'])
                 need(proof['witness']==witness
@@ -231,7 +240,16 @@ class ReviewedHistoryEvidence:
         Called before new coordinates are composed and before serving.
         """
         need(self.expansion is not None, 'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
-        prior=self.previous.restore(core,db,current=current,previous_scope=previous_scope,predecessor=predecessor)
+        # Reconstruct a bounded, independently pinned historical chain.
+        # The old delivery sync is retained evidence, not the current tip.
+        if self.previous.expansion is None:
+            prior=self.previous.restore(core,db,current=current,previous_scope=previous_scope,predecessor=predecessor)
+            previous_expansion=None
+        else:
+            prior,_,_=self.previous.restore_enrollment(core,db,current=current,
+                previous_scope=previous_scope,predecessor=predecessor,release_active=True)
+            current=prior.incumbent
+            previous_expansion=self.previous.expansion
         context=self.expansion.previous_context
         semantic=self.expansion.previous_semantic
         coords=semantic.coordinates() | {tuple(row[key]) for row in context.metadata()['grants']
@@ -239,12 +257,12 @@ class ReviewedHistoryEvidence:
         choices=dict(current.choices)
         for coord in coords-set(core.policies):
             core.policies[coord]='DENY'
-            choices[coord]={'DENY','ASK','ALLOW'}
+            choices[coord]=enrollment_choices(coord)
         scope={**current.scope_binding,'compositeContext':context.sha,'semanticScope':semantic.sha}
         review=loads_strict(self.expansion._review)
         admitted=reviewed_additive_authority(core,predecessor=current,enrollment=context,
             choices=choices,scope_binding=scope,expected_predecessor_digest=current.sha,
-            expected_successor_digest=review['predecessorAuthorityDigest'],semantic_enrollment=semantic)
+            expected_successor_digest=review['predecessorAuthorityDigest'],semantic_enrollment=semantic,expansion=previous_expansion)
         restored=self.restore(core,db,current=admitted,previous_scope=None,predecessor=None,prior_history=prior,release_active=release_active)
         return restored,choices,scope
 
@@ -566,7 +584,7 @@ class ReviewedRegistrySuccessor:
 
     def install(self, *, core, portal, ingress, machine_base, native, reader,
                 incumbent_choices, incumbent_scope, opt_in, registry_predecessor=None,
-                release_active=False):
+                release_active=False, release_handoff=None):
         from .composite_authority import ContextAdmission
         from .maintenance_ingress import (MaintenanceIngress, RouteAdmission,
                                           machine_health_probe, owner_passive_route)
@@ -622,13 +640,18 @@ class ReviewedRegistrySuccessor:
                     history = history.restore(core,db,current=current,predecessor=registry_predecessor,
                                               previous_scope=previous_scope)
         need(current.sha == history.incumbent.sha, 'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED')
+        if expansion is not None:
+            reviewed=loads_strict(expansion._review)
+            if reviewed['schemaVersion']==3:
+                need(reviewed['ownerPrincipal']==self.owner_principal,
+                     'COMPOSITE_HANDOFF_ADDITION_CHANGED')
         coords=self.semantic.coordinates() | {
             tuple(row[key]) for row in self.context.metadata()['grants']
             for key in ('parent','child')}
         choices=dict(incumbent_choices)
         for coord in coords-set(core.policies):
             core.policies[coord]='DENY'
-            choices[coord]={'DENY','ASK','ALLOW'}
+            choices[coord]=enrollment_choices(coord)
 
         def grant(actor,operation,subject):
             return (core.auth.active(actor) and self.semantic.allows(
@@ -746,7 +769,18 @@ class ReviewedRegistrySuccessor:
             except (ApprovalError,OSError,TypeError,KeyError,ValueError):
                 return RouteAdmission(False)
 
-        owner_guard=MaintenanceIngress(owner,self.gate,classify=owner_route)
+        from .owner_release_handoff import (compose_release_owner,
+            require_release_handoff_startup, require_release_handoff_authority)
+        if release_handoff is not None:
+            require_release_handoff_startup(release_handoff,reviewed=True)
+            require_release_handoff_authority(core,self.owner_principal,self.target)
+        peer=None
+        if release_handoff is not None:
+            from .release_handoff_owner_mount import ProtectedReleaseMount
+            if type(release_handoff) is ProtectedReleaseMount:
+                release_handoff,peer=release_handoff.bind(core,portal,self,opt_in.credential_generation)
+        owner_guard=compose_release_owner(portal,owner,access,self.gate,owner_route,release_handoff)
+        owner_guard._release_authority_peer=peer
         owner_guard._reply=portal._reply
         owner_guard._extension_runtime=portal._extension_runtime
         machine_guard=MaintenanceIngress(ingress,self.gate,classify=machine_route)

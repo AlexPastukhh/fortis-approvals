@@ -140,7 +140,11 @@ Expect-Guard {Read-ExpandingPremergeInput $Source} 'FIXTURE_PREVIEW_INPUT_GUARDS
 $script:PreviewSpec.delivery.edges[1].observation.mergeSha='4'*40
 Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
 $script:PreviewSpec.delivery.edges[1].observation.mergeSha=$SourceSha
+# v3 continuation permits a new well-formed predecessor at this local input
+# boundary. Actual predecessor/contiguous proof belongs to protected_transition.
 $script:PreviewSpec.delivery.edges[0].proposal.baseSha='9'*40
+Expect-Guard {Read-ExpandingPremergeInput $Source} 'FIXTURE_PREVIEW_INPUT_GUARDS_PASSED'
+$script:PreviewSpec.delivery.edges[0].proposal.baseSha='9'*39
 Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_EXPANDING_PREMERGE_INPUT_CHANGED'
 $script:PreviewSpec.delivery.edges=@()
 Expect-Guard {Read-ExpandingPremergeInput $Source} 'RELEASE_MANUAL_DELIVERY_CHAIN_CHANGED'
@@ -330,8 +334,12 @@ Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
 # Actual admission branch preserves the strict State-Helper container DTO
 # while preventing credential recovery from becoming another release route.
 & {
-    $Node=$ast.Find({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Admit'},$false)
-    . ([scriptblock]::Create($Node.Extent.Text))
+    foreach($FunctionName in @('Admit','Read-MachinePowerShellBinding','Read-MachinePowerShellVolume',
+        'Read-MachinePowerShellDigest','Read-ReleaseHandoffFlag')){
+        $Node=$ast.Find({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $FunctionName},$false)
+        if(-not $Node){throw ('MISSING_FUNCTION '+$FunctionName)}
+        . ([scriptblock]::Create($Node.Extent.Text))
+    }
     $Action='Credential';$Service='github';$Rotate=$true
     $RunId='a'*32;$Name='fortis-github-pilot-'+$RunId
     $P=[ordered]@{runId=$RunId;pilotId=('b'*64);pilotName='fortis-gateway';originalPilotName=$Name;restartPolicy='unless-stopped'
@@ -341,18 +349,23 @@ Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
         maintenanceGeneration='fixture-generation'}
     $C=[pscustomobject]@{Id=$P.pilotId;Name='/fortis-gateway';Image=$P.image;State=@{Status='exited'}
         Config=@{Labels=@{'io.fortis.review-update'=$RunId}};HostConfig=@{RestartPolicy=@{Name='unless-stopped';MaximumRetryCount=0}}}
-    $script:RecoveryAdmission=@{phase='NORMAL';calls=0}
+    $script:RecoveryAdmission=@{phase='NORMAL';state='Committed';calls=0;materialCalls=0;badMaterial=$false;badStatic=$false}
     function Public-Inspect {param($C) [pscustomobject]@{Name=$C.Name;Config=@{Env=@('FORTIS_RELEASE_NONCE=fixture-nonce')};HostConfig=@{RestartPolicy=@{Name='unless-stopped';MaximumRetryCount=0}}}}
     function Read-DynamicRepositoriesFlag {$false}
     function Read-CiControlRepositories {''}
     function Read-CdReadRepositories {''}
     function Read-OwnerShellFlag {$false}
     function Read-PublisherActivationVolume {''}
-    function Read-MachinePowerShellVolume {''}
+    function Image-MachinePowerShell-Preflight {param($ImageId,$Name)
+        if($ImageId -cne $P.image -or $Name -cne $P.machinePowerShellVolume){throw 'FIXTURE_WRONG_MATERIAL_READER'}
+        $script:RecoveryAdmission.materialCalls++
+        if($script:RecoveryAdmission.badMaterial){return ('e'*64)}
+        return $P.machinePowerShellDigest
+    }
     function Read-GatewayNetworks {$null}
     function Read-RegistryMountBinding {@{readerVolume='fixture-reader';socketVolume='fixture-socket';releaseNonce='fixture-nonce';profileDigest='fixture-profile'}}
     function Test-SuccessorLatestDelivery {$true}
-    function Read-SuccessorRuntimePublication {@{state='Committed';digest=('f'*64);record=@{phase=$script:RecoveryAdmission.phase}}}
+    function Read-SuccessorRuntimePublication {@{state=$script:RecoveryAdmission.state;digest=('f'*64);record=@{phase=$script:RecoveryAdmission.phase}}}
     function Image-RegistrySuccessor-Preflight {throw 'FIXTURE_LIVE_REGISTRY_PRECHECK'}
     function State-Helper {param($Payload)
         if($Payload.action -cne 'admit' -or $Payload.expected.requireHealthy -ne $false -or
@@ -361,15 +374,42 @@ Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
             throw 'FIXTURE_STATIC_ADMISSION_NOT_PRESERVED'
         }
         $script:RecoveryAdmission.calls++
+        if($P.Contains('machineMaterialNonce')){
+            if($Payload.expected.machinePowerShellVolume -cne $P.machinePowerShellVolume -or
+               $Payload.expected.machinePowerShellDigest -cne $P.machinePowerShellDigest -or
+               $Payload.expected.machineMaterialNonce -cne $P.machineMaterialNonce -or
+               $Payload.expected.releaseHandoff -ne $true){throw 'FIXTURE_SUCCESSOR_MATERIAL_ADMISSION_NOT_PRESERVED'}
+        }
+        if($script:RecoveryAdmission.badStatic){throw 'FIXTURE_STATIC_ADMISSION_DENIED'}
     }
+    # Keep the existing no-machine incumbent fixture and test the adopted successor.
+    Admit $C $P -AllowUnhealthy -CredentialRecovery
+    $P.machineMaterialNonce='12345678-1234-4234-8234-123456789abc'
+    $P.machinePowerShellVolume='fortis-r7-machine-powershell-'+$P.machineMaterialNonce.Replace('-','')
+    $P.machinePowerShellDigest='d'*64;$P.releaseHandoff=$true
     Admit $C $P -AllowUnhealthy -CredentialRecovery
     $script:RecoveryAdmission.phase='DRAINING'
     Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_MAINTENANCE_ACTIVE'
+    $script:RecoveryAdmission.phase='NORMAL';$script:RecoveryAdmission.state='Prepared'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_MAINTENANCE_ACTIVE'
+    $script:RecoveryAdmission.state='Committed';$script:RecoveryAdmission.badMaterial=$true
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'RELEASE_MACHINE_POWERSHELL_CONTENT_CHANGED'
+    $script:RecoveryAdmission.badMaterial=$false;$script:RecoveryAdmission.badStatic=$true
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'FIXTURE_STATIC_ADMISSION_DENIED'
+    $script:RecoveryAdmission.badStatic=$false
     $Action='Apply'
     Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
-    $Action='Credential';$script:RecoveryAdmission.phase='NORMAL'
+    $Action='Credential';$Service='other'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    $Service='github';$Rotate=$false
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    $Rotate=$true
+    Expect-Guard {Admit $C $P -CredentialRecovery} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery -RegistryReturnSource} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery -AllowPendingIngress} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery -MountPreflightImageId $P.image} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
     Expect-Guard {Admit $C $P -AllowUnhealthy} 'FIXTURE_LIVE_REGISTRY_PRECHECK'
-    if($script:RecoveryAdmission.calls -ne 3){throw 'FIXTURE_STATIC_ADMISSION_COUNT'}
+    if($script:RecoveryAdmission.calls -ne 7 -or $script:RecoveryAdmission.materialCalls -ne 5){throw 'FIXTURE_STATIC_ADMISSION_COUNT'}
     'FORTIS_CREDENTIAL_RECOVERY_ADMISSION_FIXTURES_PASS'
 }
 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'

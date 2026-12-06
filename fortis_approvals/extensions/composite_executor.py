@@ -131,7 +131,8 @@ class GroupAdapter:
             actor = scoped[0]
         return actor
 
-    def _context(self, row, step, authority):
+    @staticmethod
+    def _context(row, step, authority):
         payload = loads_strict(row['payload'])
         return StepContext(row['actor'], row['id'], row['fingerprint'], row['policy_version'],
                            row['owner'], payload['target'], step['definitionDigest'],

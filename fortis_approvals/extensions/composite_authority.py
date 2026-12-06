@@ -15,7 +15,7 @@ from .composite_executor import Admission
 from .owner_policy_engine_v2 import PolicyAdmission, UnifiedPolicyCore
 
 from ..integrations.registry_contracts.semantic_wire import (
-    ContextGrant, MergeContextGrant, ContextEnrollment,
+    ContextGrant, MergeContextGrant, ContextEnrollment, enrollment_choices, HANDOFF_CHOICES,
 )
 
 
@@ -94,7 +94,7 @@ class ReviewedEnrollmentAddition:
         need(type(previous_context) is ContextEnrollment
              and type(previous_semantic) is SemanticEnrollment,
              'COMPOSITE_ENROLLMENT_PREDECESSOR_REQUIRED')
-        if review.get('schemaVersion')==2:
+        if review.get('schemaVersion') in (2,3):
             from ..integrations.registry_contracts.transition_contract import enrollment_review_fields
             enrollment_review_fields(review)
             hex_id(expected_digest,64)
@@ -129,10 +129,11 @@ class ReviewedEnrollmentAddition:
              and enrollment.sha==review['contextDigest'] and semantic.sha==review['semanticDigest']
              and scope=={**old_scope,'compositeContext':enrollment.sha,'semanticScope':semantic.sha},
              'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
-        return enrollment_addition_coordinates(self.previous_context,self.previous_semantic,enrollment,semantic)
+        return enrollment_addition_coordinates(self.previous_context,self.previous_semantic,enrollment,semantic,
+                                               review=review)
 
 
-def enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic):
+def enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic,*,review=None):
     """Common finite additive scope relation, also used before owner review."""
     old_context=previous_context.metadata()['grants']
     old_semantic=previous_semantic.metadata()['grants']
@@ -150,11 +151,32 @@ def enrollment_addition_coordinates(previous_context,previous_semantic,enrollmen
          and all(row['parent'][0] in principals and row['child'][0] in principals
                  and row.get('repository',row.get('subject',{}).get('repository')) in repositories
                  for row in new_context),'COMPOSITE_ENROLLMENT_IDENTITY_CHANGED')
+    additions=[r for r in new_semantic if canonical(r) not in rows(old_semantic)]
+    handoff=[r for r in additions if (r['service'],r['operation']) in HANDOFF_CHOICES]
+    if handoff or (review is not None and review['schemaVersion']==3):
+        from ..integrations.registry_contracts.semantic_wire import HANDOFF_EPOCHS
+        need(review is not None and review['schemaVersion']==3
+             and rows(old_context)==rows(new_context) and len(additions)==len(handoff),
+             'COMPOSITE_HANDOFF_ADDITION_CHANGED')
+        owner=review['ownerPrincipal']
+        def coordinates(rs):
+            return {(r['actor'],r['service'],r['operation'],r['target']) for r in rs
+                    if (r['service'],r['operation']) in HANDOFF_CHOICES}
+        epochs=tuple({(owner,*action,'fortis-approvals') for action in e} for e in HANDOFF_EPOCHS)
+        before=coordinates(old_semantic);after=coordinates(new_semantic)
+        # Only exact owner additive epochs. New phase decisions are ASK
+        # coordinates, never a consequence of CHECK or PREPARE.
+        need((not before or before in epochs) and after in epochs and before<after
+             and coordinates(handoff)==after-before
+             and len(handoff)==len(after-before)
+             and owner in principals and all(r['subject']=={'repository':'AlexPastukhh/fortis-approvals'}
+                                               for r in handoff),
+             'COMPOSITE_HANDOFF_ADDITION_CHANGED')
     return previous_semantic.coordinates()
 
 
 def project_enrollment_review_authority(incumbent, *, expected_predecessor_digest,
-        previous_context, previous_semantic, enrollment, semantic):
+        previous_context, previous_semantic, enrollment, semantic, review=None):
     """Exact preimage of the installed authority digest, never a grant.
 
     The protected owner caller independently verifies the sealed old
@@ -169,7 +191,7 @@ def project_enrollment_review_authority(incumbent, *, expected_predecessor_diges
          and incumbent['scope'].get('compositeContext')==previous_context.sha
          and incumbent['scope'].get('semanticScope')==previous_semantic.sha,
          'COMPOSITE_INCUMBENT_AUTHORITY_CHANGED')
-    old_coords=enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic)
+    old_coords=enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic,review=review)
     baseline={_coordinate(tuple(k)):v for k,v in incumbent['baseline']}
     choices={_coordinate(tuple(k)):v for k,v in incumbent['choices']}
     need(incumbent['baseline']==[[list(k),v] for k,v in sorted(baseline.items(),key=lambda row:repr(row[0]))]
@@ -185,7 +207,7 @@ def project_enrollment_review_authority(incumbent, *, expected_predecessor_diges
     enrolled=semantic_coords | {tuple(row[key]) for row in enrollment.metadata()['grants']
                                for key in ('parent','child')}
     for k in enrolled-set(baseline):
-        baseline[k]='DENY';choices[k]=['ALLOW','ASK','DENY']
+        baseline[k]='DENY';choices[k]=sorted(enrollment_choices(k))
     need(enrolled<=set(choices),'COMPOSITE_SUCCESSOR_ADDITION_DENIED')
     successor={'baseline':[[list(k),v] for k,v in sorted(baseline.items(),key=lambda row:repr(row[0]))],
                'choices':[[list(k),v] for k,v in sorted(choices.items())],
@@ -228,6 +250,8 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
              and {k: v for k, v in scope_binding.items() if k not in added_scope} == old_scope,
              'COMPOSITE_SUCCESSOR_SCOPE_CHANGED')
         old_semantic_coords=set()
+        need(not any(k[1:3] in HANDOFF_CHOICES for k in semantic_coords),
+             'COMPOSITE_HANDOFF_REVIEW_REQUIRED')
     else:
         need(type(expansion) is ReviewedEnrollmentAddition,'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
         old_semantic_coords=expansion.validate(predecessor,enrollment,semantic_enrollment,
@@ -247,7 +271,7 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
     need(added == set(choices) - set(old_choices)
          and added <= enrolled and enrolled <= set(choices)
          and all(core.policies[k] == 'DENY'
-                 and frozenset(choices[k]) == frozenset(('DENY', 'ASK', 'ALLOW'))
+                 and frozenset(choices[k]) == enrollment_choices(k)
                  for k in added),
          'COMPOSITE_SUCCESSOR_ADDITION_DENIED')
     successor = PolicyAdmission(core, choices, scope_binding=scope_binding)

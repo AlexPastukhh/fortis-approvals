@@ -276,14 +276,14 @@ def owner_semantic_reader(config,root,*,corrective_preview_sha=None):
                 'SEMANTIC_ENROLLMENT_STARTUP_DENIED')
         enrollment=pins['enrollment']
         semantic,context=registry_enrollment(enrollment,authority=config['sourceWrite']['policyAuthorityDigest'],
-            repository=repo,target=config['sourceWrite']['target'],internal_actor=internal)
+            repository=repo,target=config['sourceWrite']['target'],internal_actor=internal,owner_actor=config['sourceWrite']['ownerActor'])
         verify_registry_enrollment_edge(enrollment,current,root=root)
         sc.need(all('targetId' not in row['subject'] or key(row['subject']) in current['states']
                     for row in semantic.metadata()['grants'] if row['service']=='registry')
                 and all('subject' not in row or key(row['subject']) in current['states']
                         for row in context.metadata()['grants']),
                 'SEMANTIC_ENROLLMENT_DOMAIN_SCOPE_CHANGED')
-        def latest():return read_latest_interlock(**source_writer._pins)
+        def latest():return read_latest_interlock(**source_writer._pins,allow_context_fence=True)
         def phase():
             record,projection=latest()
             return record,projection['interlockDigest']

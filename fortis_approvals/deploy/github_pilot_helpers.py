@@ -3,6 +3,7 @@
 No Docker access. No provider or database bytes are printed. Token input is
 accepted only on the private provisioning pipe, never in command arguments.
 """
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -1072,8 +1073,16 @@ def admit(container, expected, *, pilot):
     # A new PowerShell machine identity is only a protected owner release
     # mount. Never admit a caller-supplied host path, arbitrary volume or RW.
     machine_volume = expected.get('machinePowerShellVolume', '')
-    require(type(machine_volume) is str and machine_volume in
-            ('', 'fortis-r7-machine-powershell'), 'PILOT_MACHINE_POWERSHELL_VOLUME_INVALID')
+    machine_nonce = expected.get('machineMaterialNonce', '')
+    machine_digest = expected.get('machinePowerShellDigest', '')
+    require(type(machine_volume) is str and type(machine_nonce) is str and
+            type(machine_digest) is str and
+            ((machine_volume in ('', 'fortis-r7-machine-powershell') and not machine_nonce
+              and ((not machine_volume and not machine_digest) or (bool(machine_volume) and re.fullmatch('[0-9a-f]{64}', machine_digest))))
+             or (bool(re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', machine_nonce))
+                 and machine_volume == 'fortis-r7-machine-powershell-' + machine_nonce.replace('-', '')
+                 and bool(re.fullmatch('[0-9a-f]{64}', machine_digest)))),
+            'PILOT_MACHINE_POWERSHELL_VOLUME_INVALID')
     if machine_volume:
         require(pilot, 'PILOT_MACHINE_POWERSHELL_REQUIRES_PROTECTED_RELEASE')
         desired.add(('volume', machine_volume, '/run/fortis-machine-powershell', False))
@@ -1115,6 +1124,13 @@ def admit(container, expected, *, pilot):
             desired.add(('volume', interlock, '/run/r7-maintenance', False))
             if reg_latest:
                 desired.add(('volume','fortis-r7-maintenance-anchor-v3','/run/r7-maintenance-anchor',False))
+    release_handoff=expected.get('releaseHandoff',False)
+    require(type(release_handoff) is bool and (not release_handoff or pilot and reg_latest and bool(reg_profile)),
+            'PILOT_RELEASE_HANDOFF_MOUNT_DENIED')
+    if release_handoff:
+        desired.update({('volume','fortis-release-handoff','/run/fortis-release-handoff',False),
+                        ('volume','fortis-check-authority','/run/fortis-check-authority',False),
+                        ('volume','fortis-check-peer','/run/fortis-check-peer',True)})
     if pilot:
         require(bool(re.fullmatch('fortis-github-pilot-state-[0-9a-f]{32}', expected['stateVolume'])), 'PILOT_DEDICATED_STATE_REQUIRED')
         require(bool(re.fullmatch('fortis-github-pilot-token-[0-9a-f]{32}', expected['tokenVolume'])), 'PILOT_DEDICATED_TOKEN_REQUIRED')
@@ -1378,7 +1394,7 @@ def expanding_gateway_return(value, *, source=Path('/source'), target=Path('/tar
     from fortis_approvals.integrations.registry_contracts.maintenance_seal import require_quiescent_companion
     from fortis_approvals.r7_registry_reader_mount import _check_owner_readonly_mount
 
-    sync_mode=value['authorization']['schemaVersion']==2
+    sync_mode=value['authorization']['schemaVersion'] in (2,3)
     sc.fields(value,('action','authorization','authorityWitness','companionDigest',
                      'configurationDigest','targetPresent','preserveUncertainIds','preserveClaimedIds')
               +( ('deliverySync',) if sync_mode else ()))
@@ -1602,7 +1618,177 @@ def _replace_interlock_record(dirfd, data, *, target='record.json'):
         raise
 
 
-def successor_begin_intent(value, *, root=None, latest_root=None):
+def successor_context_fence(value, *, root=None, latest_root=None,
+                            authorize=None, protected_readback=None):
+    """Persist exclusion on the existing latest-pin volume across host IO.
+
+    Both callbacks are source-owned capabilities, not input fields. Opening
+    needs current authority under the owning exclusive inode. Settlement
+    requires actual protected stock readback; expiry or a lost ACK is not
+    settlement. This function does not install an authority peer.
+    """
+    from fortis_approvals.extensions.maintenance_interlock_reader import (
+        MOUNT,LATEST_MOUNT,_read_record,read_owner_interlock,InterlockReservations)
+    from fortis_approvals.r7_registry_reader_mount import _exact_mountinfo
+    from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+    from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+    root=MOUNT if root is None else root
+    latest_root=LATEST_MOUNT if latest_root is None else latest_root
+    sc.fields(value,('action','mode','context')+(('fence',) if 'fence' in value else ()))
+    mode=value['mode']
+    require(value['action']=='successor_context_fence' and mode in ('open','seal'),
+            'PILOT_CONTEXT_FENCE_INVALID')
+    context=value['context']
+    if 'fence' not in value:
+        auth=context['checkAuthorization'];claims=auth.get('effectProof',auth['handoffProof'])['claims']
+        fence={'schemaVersion':2 if 'effectProof' in auth else 1,**{k:claims[k] for k in ('approvalId','jobDigest','admissionDigest',
+              'decisionDigest','owner','actor','issuedAt','expiresAt')},
+              **{k:auth['job'][k] for k in ('releaseId','actionId')},
+              **{k:context[k] for k in ('intentDigest','pairDigest')},'contextDigest':sc.digest(context)}
+    else:fence=value['fence']
+    sc.fields(context,('schema','sourceRecordHash','targetSourceSha','targetImageId',
+        'targetRegistryImage','targetNonce','intent','intentDigest','pairDigest',
+        'begin','registryDigest','draining','payload','replacement','nativeRead','preflightBinding',
+        'handoffIntentDigest')+(('checkAuthorization',) if 'checkAuthorization' in context else ())+
+        (('driftPredecessor',) if 'driftPredecessor' in context else ()))
+    intent=context['intent'];pair=mc.ordinary_pair_intent(intent);normal=intent['normal']
+    if 'checkAuthorization' in context:
+        from fortis_approvals.extensions.ordinary_handoff_readback import resolve_launch_context
+        auth=context['checkAuthorization']
+        sc.fields(auth,('job','manifest','owner','actor','approvalId','admissionDigest','decisionDigest')+
+                  (('handoffProof',) if 'handoffProof' in auth else ())+
+                  (('effectProof',) if 'effectProof' in auth else ()))
+        resolve_launch_context(auth['job'],auth['manifest'],intent)
+    pending=mc.context_fence_projection(normal,fence)
+    committed=mc.latest_projection(normal,committed=True,registry_digest=None)
+    require(context['schema']=='fortis-successor-maintenance-check-v2'
+            and sc.digest(context)==fence['contextDigest']
+            and sc.digest(intent)==context['intentDigest']==fence['intentDigest']==context['handoffIntentDigest']
+            and sc.digest(pair)==context['pairDigest']==fence['pairDigest']
+            and context['sourceRecordHash'].lower()==intent['authorization']['sourceRecordDigest']
+            and context['targetNonce']==intent['authorization']['targetNonce']
+            and context['targetSourceSha']==pair['items']['gateway']['source']['sourceSha']
+            and context['targetImageId']=='sha256:'+pair['artifacts']['gateway']
+            and context['targetRegistryImage']=='sha256:'+pair['artifacts']['registry']
+            and all(context[k] is None for k in ('begin','registryDigest','draining','payload')),
+            'PILOT_CONTEXT_FENCE_CONTEXT_CHANGED')
+    check=authorize if mode=='open' else protected_readback
+    typed='checkAuthorization' in context
+    anchor=None
+    if typed:
+        from fortis_approvals.extensions.maintenance_interlock_reader import context_anchor
+        from fortis_approvals.extensions.release_authority_peer import authorize as peer_authorize
+        anchor=context_anchor({'context':context,'fence':fence},record=normal,projection=pending)
+        if check is None:
+            def check(f,c):
+                peer_authorize(intent,c['checkAuthorization'],operation='current' if mode=='open' else 'settle',
+                               context_link=c.get('driftPredecessor'))
+                return True
+    require(callable(check),'PILOT_CONTEXT_FENCE_AUTHORITY_REQUIRED')
+    require(os.geteuid()==0 and _exact_mountinfo(Path('/proc/self/mountinfo').read_bytes(),latest_root,b'rw'),
+            'PILOT_CONTEXT_FENCE_MOUNT_REQUIRED')
+    # DRAINING publication uses publish.lock even when it deliberately
+    # does not take the directory exclusion. Serialize with that writer too.
+    # Never create a substitute lock on an unproven read-only mount.
+    from contextlib import contextmanager
+    import fcntl
+    @contextmanager
+    def publication_lock():
+        directory=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            lock=os.open('publish.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=directory)
+            try:
+                meta=os.fstat(lock)
+                require(stat.S_ISREG(meta.st_mode) and meta.st_uid==0 and meta.st_nlink==1
+                        and stat.S_IMODE(meta.st_mode)==0o600,'PILOT_CONTEXT_FENCE_LOCK_INVALID')
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                current=os.stat('publish.lock',dir_fd=directory,follow_symlinks=False)
+                require((current.st_dev,current.st_ino)==(meta.st_dev,meta.st_ino),
+                        'PILOT_CONTEXT_FENCE_LOCK_CHANGED')
+                root_meta=os.fstat(directory)
+                yield ((root_meta.st_dev,root_meta.st_ino),(meta.st_dev,meta.st_ino))
+            finally:os.close(lock)
+        finally:os.close(directory)
+    with publication_lock() as identities,InterlockReservations(root).exclusive() as exclusive:
+        require(exclusive,'PILOT_CONTEXT_FENCE_BUSY')
+        fd=os.open(latest_root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            meta=os.fstat(fd);old=root.stat(follow_symlinks=False)
+            require(meta.st_uid==0 and stat.S_IMODE(meta.st_mode)==0o555
+                    and (meta.st_dev,meta.st_ino)!=(old.st_dev,old.st_ino)
+                    and not os.fstatvfs(fd).f_flag & os.ST_RDONLY,
+                    'PILOT_CONTEXT_FENCE_MOUNT_REQUIRED')
+            def verify(expected):
+                actual=read_owner_interlock(instance_id=normal['registryInstanceId'],
+                    scope_digest=normal['scopeDigest'],generation=normal['generation'],
+                    expected_digest=sc.digest(normal),root=root)
+                current=latest_root.stat(follow_symlinks=False)
+                owning=root.stat(follow_symlinks=False)
+                lockmeta=(root/'publish.lock').stat(follow_symlinks=False)
+                require(actual==normal and (current.st_dev,current.st_ino)==(meta.st_dev,meta.st_ino)
+                        and ((owning.st_dev,owning.st_ino),(lockmeta.st_dev,lockmeta.st_ino))==identities
+                        and _read_record(fd)==expected,'PILOT_CONTEXT_FENCE_CHANGED')
+            before,after=(committed,pending) if mode=='open' else (pending,committed)
+            verify(before)
+            import time
+            if mode=='open':
+                require(fence['issuedAt']<=int(time.time())<fence['expiresAt'],
+                        'PILOT_CONTEXT_FENCE_EXPIRED')
+            require(check(fence,context) is True,'PILOT_CONTEXT_FENCE_AUTHORITY_DENIED')
+            verify(before)
+            if mode=='open':
+                require(fence['issuedAt']<=int(time.time())<fence['expiresAt'],
+                        'PILOT_CONTEXT_FENCE_EXPIRED')
+            if typed:
+                if mode=='open':
+                    # The exact original DTO is durable before Pending.
+                    # It is evidence for recovery, not a second job journal.
+                    try:prior=context_anchor(_read_record(fd,name='context.json',maximum=262144))
+                    except FileNotFoundError:prior=None
+                    if 'driftPredecessor' in context:
+                        link=context['driftPredecessor']
+                        from fortis_approvals.extensions.maintenance_interlock_reader import authorize_accepted_anchor,retired_anchor_begin
+                        require(authorize_accepted_anchor(context['checkAuthorization']['job'],link['retirementDigest'])==
+                                link['retirementDigest'],'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        require(prior is None or prior==anchor,'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        previous=retired_anchor_begin(fd,link,normal)
+                        require(_read_record(fd,name='begin.json',maximum=65536)==previous,
+                                'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                    if prior is not None and prior!=anchor and prior['context']['intent']['normal']==normal:
+                        previous=mc.controller_begin_projection(_read_record(fd,name='begin.json',maximum=65536))
+                        require(previous['intent']==prior['context']['intent'] and previous['revoked']
+                                and context['replacement'] is not None
+                                and context['replacement']['exactPredecessor'] is True
+                                and context['replacement']['expired'] is True,
+                                'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        mc.begin_replacement(previous,context['replacement'],intent)
+                    if prior is None and context['replacement'] is not None:
+                        previous=mc.controller_begin_projection(_read_record(fd,name='begin.json',maximum=65536))
+                        require(context['replacement']['exactPredecessor'] is True
+                                and context['replacement']['expired'] is True,
+                                'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        mc.begin_replacement(previous,context['replacement'],intent)
+                    raw=sc.canonical(anchor).encode()
+                    require(len(raw)<=262144,'PILOT_CONTEXT_FENCE_LIMIT')
+                    _replace_interlock_record(fd,raw,target='context.json')
+                    os.fsync(fd)
+                require(_read_record(fd,name='context.json',maximum=262144)==anchor,
+                        'PILOT_CONTEXT_FENCE_CONTEXT_CHANGED')
+                if 'driftPredecessor' in context:
+                    from fortis_approvals.extensions.maintenance_interlock_reader import retired_anchor_begin
+                    require(_read_record(fd,name='begin.json',maximum=65536)==
+                            retired_anchor_begin(fd,context['driftPredecessor'],normal),
+                            'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+            _replace_interlock_record(fd,sc.canonical(after).encode())
+            os.fsync(fd)
+            verify(after)
+            return {'state':'FENCED' if mode=='open' else 'SEALED',
+                    **{k:fence[k] for k in ('intentDigest','pairDigest','contextDigest','expiresAt')},
+                    'fenceDigest':sc.digest(fence)}
+        finally:os.close(fd)
+
+
+def successor_begin_intent(value, *, root=None, latest_root=None, effect_admission=None):
     """Project one protected host intent onto the existing owner anchor.
 
     Only the fixed root-owned volume is writable; the live Registry and
@@ -1621,9 +1807,12 @@ def successor_begin_intent(value, *, root=None, latest_root=None):
     latest_root=LATEST_MOUNT if latest_root is None else latest_root
     import time
     mode=value.get('mode','project')
-    require(mode in ('project','revoke','replace'),'PILOT_CONTROLLER_BEGIN_INVALID')
+    require(mode in ('project','revoke','replace','revoke-expired-handoff','retire-drift','settle-replacement'),'PILOT_CONTROLLER_BEGIN_INVALID')
     fields={'action','intent'} | ({'mode'} if 'mode' in value else set())
-    if mode=='replace':fields.add('absence')
+    if mode in ('retire-drift','settle-replacement'):fields.update(('job','retirement'))
+    if mode=='replace' or (mode=='revoke-expired-handoff' and 'absence' in value):fields.add('absence')
+    if 'checkAuthorization' in value:fields.add('checkAuthorization')
+    if 'driftPredecessor' in value and mode=='revoke-expired-handoff':fields.add('driftPredecessor')
     sc.fields(value,fields)
     require(value['action']=='successor_begin_intent','PILOT_CONTROLLER_BEGIN_INVALID')
     intent=value['intent'];pair=mc.ordinary_pair_intent(intent);normal=intent['normal']
@@ -1644,10 +1833,207 @@ def successor_begin_intent(value, *, root=None, latest_root=None):
                     and not os.fstatvfs(fd).f_flag & os.ST_RDONLY,
                     'PILOT_CONTROLLER_BEGIN_MOUNT_REQUIRED')
             phase(fd)
+            if mode in ('retire-drift','settle-replacement'):
+                # Drift is already committed to both inventories; an exact
+                # same-checkpoint settlement precedes the next publication.
+                # Both preserve the same original anchor bytes. Neither
+                # supplies a new NORMAL, projection or begin.
+                job=mc.job_checked(value['job']);marker=value['retirement']
+                status=marker['proof']['status'];ctx=status['contextBinding']
+                require(status['actionId']==job['actionId'] and status['jobDigest']==sc.digest(job)
+                        and ctx['intentDigest']==sc.digest(intent)
+                        and ctx['attemptId']==pair['attemptId'],'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                mc.protected_unused_absence(marker['proof']['archive']['absence'],intent)
+                mc.protected_unused_absence(marker['readback'],intent)
+                same=mode=='settle-replacement'
+                require(marker['readback']['exactPredecessor'] is same
+                        and (not same or ('contextPredecessor' in marker
+                             and marker['readback']==marker['proof']['archive']['absence'])),
+                        'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                from fortis_approvals.extensions.maintenance_interlock_reader import authorize_accepted_anchor,context_anchor
+                md=sc.digest(marker)
+                extra={'replacement_marker':marker} if same else {}
+                require(authorize_accepted_anchor(job,md,**extra)==md,'PILOT_CONTROLLER_BEGIN_EFFECT_DENIED')
+                phase(fd)
+                ident=pair['attemptId']
+                original_context=marker['proof']['archive']['context']
+                context_ident=ident
+                if 'contextPredecessor' in marker:
+                    # The peer authenticated the exact ledger predecessor and
+                    # historical terminal archive under this marker digest.
+                    predecessor=marker['contextPredecessor']
+                    link=predecessor['link'];proof=predecessor['proof']
+                    original_context=proof['archive']['context']
+                    context_ident=link['priorAttemptId']
+                    require(marker['proof']['archive']['context'] is None
+                            and original_context is not None
+                            and context_ident!=ident and link['actionId']==job['actionId']
+                            and original_context['intent']['authorization']['attemptId']==context_ident
+                            and original_context['checkAuthorization']['job']['actionId']==link['priorActionId'],
+                            'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                # Archive identity is original-attempt based. A distinct
+                # authorization receipt for drift must not collide with an
+                # already completed exact settlement if publication stopped.
+                exact_terminal='retired-anchor-'+ident+'-replacement.json'
+                terminal=exact_terminal if same else 'retired-anchor-'+ident+'.json'
+                original_digest=sc.digest({'proof':marker['proof'],
+                                           'contextPredecessor':marker.get('contextPredecessor')})
+                archive='context-retired-'+context_ident+'.json'
+                begin_archive='begin-retired-'+ident+'.json'
+                def read_optional(name,maximum):
+                    try:return _read_record(fd,name=name,maximum=maximum)
+                    except FileNotFoundError:return None
+                saved=read_optional(terminal,262144)
+                active_begin=read_optional('begin.json',65536)
+                active_context=read_optional('context.json',262144)
+                if saved is None:
+                    require(active_begin is not None,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                    begin=mc.controller_begin_projection(active_begin)
+                    require(begin['intent']==intent and begin['revoked'] is True,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                    context_pin=None
+                    if active_context is not None:
+                        a=context_anchor(active_context)
+                        require(a['context']==original_context,
+                                'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        context_pin=sc.digest(active_context)
+                    elif original_context is not None:
+                        # Only a positive already settled exact original
+                        # can precede a later authenticated drift retirement.
+                        require(not same and context_ident!=ident,'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        settled=read_optional(exact_terminal,262144)
+                        sc.fields(settled,('markerDigest','beginDigest','contextDigest','contextAttemptId','originalDigest'))
+                        sc.hex_id(settled['markerDigest'],64)
+                        archived=read_optional(archive,262144)
+                        require(settled['originalDigest']==original_digest
+                                and settled['contextAttemptId']==context_ident
+                                and settled['beginDigest']==sc.digest(active_begin)
+                                and read_optional(begin_archive,65536)==active_begin
+                                and archived is not None and settled['contextDigest']==sc.digest(archived)
+                                and context_anchor(archived)['context']==original_context,
+                                'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                        context_pin=settled['contextDigest']
+                    saved={'markerDigest':md,'beginDigest':sc.digest(active_begin),'contextDigest':context_pin}
+                    if context_ident!=ident:saved['contextAttemptId']=context_ident
+                    if same:saved['originalDigest']=original_digest
+                    _replace_interlock_record(fd,sc.canonical(saved).encode(),target=terminal)
+                    os.fsync(fd)
+                sc.fields(saved,('markerDigest','beginDigest','contextDigest')+
+                          (('contextAttemptId',) if context_ident!=ident else ())+
+                          (('originalDigest',) if same else ()))
+                require(saved['markerDigest']==md and saved.get('contextAttemptId',ident)==context_ident
+                        and (not same or saved['originalDigest']==original_digest),
+                        'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                # Preserve the revoked live begin until the next exact
+                # authorized projection. Archive its original bytes first;
+                # a lost ACK cannot expose an unfenced empty predecessor.
+                require(active_begin is not None and sc.digest(active_begin)==saved['beginDigest']
+                        and mc.controller_begin_projection(active_begin)['intent']==intent
+                        and active_begin['revoked'] is True,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                old=read_optional(begin_archive,65536)
+                if old is None:
+                    _replace_interlock_record(fd,sc.canonical(active_begin).encode(),target=begin_archive)
+                    os.fsync(fd)
+                require(read_optional(begin_archive,65536)==active_begin,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                old=read_optional(archive,262144);pin=saved['contextDigest']
+                if pin is None:
+                    require(active_context is None and old is None,'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                else:
+                    require((active_context is None)!=(old is None),'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                    observed=active_context if active_context is not None else old
+                    require(sc.digest(observed)==pin and context_anchor(observed)['context']==original_context,'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                    if active_context is not None:
+                        os.rename('context.json',archive,src_dir_fd=fd,dst_dir_fd=fd)
+                        os.fsync(fd)
+                    require(read_optional('context.json',262144) is None and read_optional(archive,262144)==observed,
+                            'PILOT_CONTEXT_FENCE_ORIGINAL_REQUIRED')
+                phase(fd)
+                return {'retired':True,'intentDigest':sc.digest(intent),'markerDigest':md}
             try:previous=mc.controller_begin_projection(_read_record(fd,name='begin.json',maximum=65536))
             except FileNotFoundError:previous=None
             proposed={'intent':intent,'revoked':False}
-            if mode=='revoke':
+            typed=value.get('checkAuthorization')
+            from fortis_approvals.extensions.maintenance_interlock_reader import context_anchor
+            try:anchor=context_anchor(_read_record(fd,name='context.json',maximum=262144))
+            except FileNotFoundError:anchor=None
+            drift=value.get('driftPredecessor')
+            if anchor is not None and anchor['context']['intent']==intent:
+                linked=anchor['context'].get('driftPredecessor')
+                require(drift is None or drift==linked,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                drift=linked
+            drift_transition=False
+            if drift is not None and previous is not None and previous['intent']!=intent:
+                from fortis_approvals.extensions.maintenance_interlock_reader import authorize_accepted_anchor,retired_anchor_begin
+                require(typed is not None and mode in ('project','revoke-expired-handoff')
+                        and 'absence' not in value and previous==retired_anchor_begin(fd,drift,normal),
+                        'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                require(authorize_accepted_anchor(typed['job'],drift['retirementDigest'])==
+                        drift['retirementDigest'],'PILOT_CONTROLLER_BEGIN_EFFECT_DENIED')
+                drift_transition=True
+            if anchor is not None and anchor['context']['intent']['normal']==normal:
+                original=anchor['context']
+                if original['intent']==intent:
+                    # Neither an old CLI nor a caller-supplied callback can
+                    # strip the typed authority from the original projection.
+                    require(typed is not None,'PILOT_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+                    if mode!='revoke-expired-handoff':
+                        require(typed==original['checkAuthorization'],'PILOT_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+                else:
+                    # Only protected unused readback can replace this same
+                    # NORMAL predecessor. A retained old context is no GO.
+                    require(previous is not None and previous['revoked'] and 'absence' in value,
+                            'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                    if previous['intent']!=original['intent']:
+                        # Only retry original recovery after the exact
+                        # replacement begin was already durably revoked.
+                        require(mode=='revoke-expired-handoff' and previous['intent']==intent,
+                                'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                        proof=value['absence']
+                        require(proof['exactPredecessor'] is True and proof['expired'] is True,
+                                'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                        mc.begin_replacement({'intent':original['intent'],'revoked':True},proof,intent,historical_only=True)
+            if typed is not None:
+                require(mode!='revoke','PILOT_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+                from fortis_approvals.extensions.release_authority_peer import authorize as peer_authorize
+                proposed['checkAuthorization']=typed
+                if mode=='revoke-expired-handoff':proposed['revoked']=True
+                mc.controller_begin_projection(proposed)
+                if effect_admission is None:
+                    def effect_admission(i,p):
+                        peer_authorize(i,typed,operation='retire' if mode=='revoke-expired-handoff' else 'current')
+                        return True
+                if mode not in ('revoke-expired-handoff','revoke'):
+                    require(anchor is not None and anchor['context']['intent']==intent
+                            and anchor['context']['checkAuthorization']==typed,
+                            'PILOT_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+            if previous is not None and previous['intent']==intent and 'checkAuthorization' in previous:
+                require(typed is not None,'PILOT_CONTROLLER_BEGIN_AUTHORITY_REQUIRED')
+                proposed['checkAuthorization']=previous['checkAuthorization']
+            if mode=='revoke-expired-handoff':
+                # Recovery can fence the *exact expired original* even if
+                # no projection was ever written. Never project it live.
+                # This is not a no-effect proof: the protected Registry
+                # readback after revocation must still establish absence.
+                if intent['schemaVersion']==2:
+                    # Prefer the exact original accept authority even if
+                    # the context was written but begin projection was not.
+                    # Never use the recovery proof as a live effect clock.
+                    if previous is None or previous['intent']!=intent:
+                        if anchor is not None and anchor['context']['intent']==intent:
+                            proposed['checkAuthorization']=anchor['context']['checkAuthorization']
+                    window=mc.ordinary_effect_window(intent,proposed.get('checkAuthorization'))
+                    expired=window is None or int(time.time())>=window[1]
+                else:expired=int(time.time())>intent['authorization']['recordedAt']+300
+                require(effect_admission is not None and expired,
+                        'PILOT_CONTROLLER_BEGIN_REVOKE_DENIED')
+                if previous is not None and previous['intent']!=intent and not drift_transition:
+                    require('absence' in value,'PILOT_CONTROLLER_BEGIN_REVOKE_DENIED')
+                    mc.begin_replacement(previous,value['absence'],intent)
+                elif previous is None:
+                    require('absence' not in value,'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+                require(effect_admission(intent,pair) is True,
+                        'PILOT_CONTROLLER_BEGIN_EFFECT_DENIED')
+                proposed['revoked']=True
+            elif mode=='revoke':
                 require(previous is not None and previous['intent']==intent
                         and (previous['revoked'] or int(time.time())>intent['authorization']['recordedAt']+300),
                         'PILOT_CONTROLLER_BEGIN_REVOKE_DENIED')
@@ -1658,12 +2044,24 @@ def successor_begin_intent(value, *, root=None, latest_root=None):
             elif previous is not None:
                 if mode=='replace':
                     mc.begin_replacement(previous,value['absence'],intent)
-                else:
+                elif not drift_transition:
                     require(previous['intent']['normal']['sequence']<normal['sequence'],
                             'PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
             elif mode=='replace':
                 raise RuntimeError('PILOT_CONTROLLER_BEGIN_INTENT_EXISTS')
+            if previous!=proposed and intent['schemaVersion']==2 and not proposed['revoked']:
+                window=mc.ordinary_effect_window(intent,proposed.get('checkAuthorization'))
+                require(window is not None and window[0]<=int(time.time())<window[1],
+                        'PILOT_CONTROLLER_BEGIN_EFFECT_DENIED')
             if previous!=proposed:
+                # Internal trusted composition only; never supplied by a DTO.
+                if effect_admission is not None and mode!='revoke-expired-handoff':
+                    require(effect_admission(intent,pair) is True,
+                            'PILOT_CONTROLLER_BEGIN_EFFECT_DENIED')
+                phase(fd)
+                current=latest_root.stat(follow_symlinks=False)
+                require((current.st_dev,current.st_ino)==(meta.st_dev,meta.st_ino),
+                        'PILOT_CONTROLLER_BEGIN_MOUNT_REQUIRED')
                 raw=sc.canonical(proposed).encode()
                 require(len(raw)<=65536,'PILOT_CONTROLLER_BEGIN_LIMIT')
                 _replace_interlock_record(fd,raw,target='begin.json')
@@ -1709,6 +2107,10 @@ def successor_freeze_inspect(value):
     if prepare:
         require(dynamic and not apply,'PILOT_SUCCESSOR_FREEZE_BINDING_INVALID')
         fields=(fields-{'stateDigest','workerAttestationDigest'})|{'prepare'}
+    typed='checkAuthorization' in value
+    if typed:
+        require(dynamic,'PILOT_SUCCESSOR_FREEZE_BINDING_INVALID')
+        fields.add('checkAuthorization')
     require(set(value)==fields,'PILOT_SUCCESSOR_FREEZE_BINDING_INVALID')
     root=Path('/source')
     _check_owner_readonly_mount(root)
@@ -1747,11 +2149,39 @@ def successor_freeze_inspect(value):
                     and begin['intentDigest']==owner['intentDigest'] and begin['pair']==pair
                     and begin['draining']==before==mc.paired_draining_record(intent['normal'],pair,
                         begin['receipts'],begin['holdSnapshot'],target_generation=auth['targetGeneration'],
-                        recorded_at=auth['recordedAt'])
+                        recorded_at=mc.ordinary_begin_recorded_at(intent,projection.get('checkAuthorization')))
                     and begin['registryDigest']==value['registryDigest']==sc.digest(begin['holdSnapshot'])
                     and intent['compatibility']['gateway']['companion']['schemaDigest']==value['coreSchemaDigest']
                     and intent['compatibility']['gateway']['companion']['companionDigest']==value['companionDigest'],
                     'PILOT_SUCCESSOR_FREEZE_BEGIN_CHANGED')
+        if dynamic:
+            # Older dynamic single-hold checks need no controller begin
+            # projection. A matching typed projection cannot be stripped;
+            # a different historical attempt is not current authority.
+            try:projection=read_controller_begin()
+            except FileNotFoundError:
+                if prepare or typed:raise
+                projection=None
+            matching=(projection is not None and
+                      projection['intent']['authorization']['attemptId']==value['attemptId'])
+            sc.need((not (prepare or typed) or matching)
+                    and (not matching or ('checkAuthorization' in projection)==typed)
+                    and (not typed or projection['checkAuthorization']==value['checkAuthorization']),
+                    'PILOT_SUCCESSOR_FREEZE_BEGIN_CHANGED')
+        history=None
+        if typed:
+            from fortis_approvals.extensions.release_check_approval import sealed_check_history
+            if not prepare:
+                projection=read_controller_begin()
+                intent=projection['intent']
+            sc.need(intent['authorization']['attemptId']==value['attemptId']
+                    and intent['compatibility']['gateway']['companion']['schemaDigest']==value['coreSchemaDigest']
+                    and intent['compatibility']['gateway']['companion']['companionDigest']==value['companionDigest'],
+                    'PILOT_SUCCESSOR_FREEZE_BEGIN_CHANGED')
+            with closing(sqlite3.connect((root/'private/approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+                db.row_factory=sqlite3.Row
+                db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+                history=sealed_check_history(db,intent,value['checkAuthorization'])
         state=inspect_state(root,github=True,native=True,require_exact_uncertain=True,
             preserve_uncertain_ids=value['preserveUncertainIds'],require_exact_claimed=True,
             preserve_claimed_ids=value['preserveClaimedIds'],require_exact_approved=True)
@@ -1780,14 +2210,14 @@ def successor_freeze_inspect(value):
             binding=seal.verify_apply_binding(value['checkSeal'],value['draining'],
                 value['frozen'],checked,state,companion,
                 expected_registry_digest=value['registryDigest'],
-                worker_attestation_digest=value['workerAttestationDigest'])
+                worker_attestation_digest=value['workerAttestationDigest'],handoff_history=history)
         else:
             binding=seal.freeze_binding(before,value['drain'],state,companion,
                 expected_registry_digest=value['registryDigest'],expected_state_digest=value['stateDigest'],
                 expected_companion_digest=value['companionDigest'],
                 worker_attestation_digest=value['workerAttestationDigest'],
                 preserved_uncertain_ids=value['preserveUncertainIds'],
-                preserved_claimed_ids=value['preserveClaimedIds'])
+                preserved_claimed_ids=value['preserveClaimedIds'],handoff_history=history)
         require(binding['stateReceiptDigest']==value['stateDigest']
                 and binding['companionDigest']==value['companionDigest'],
                 'PILOT_SUCCESSOR_FREEZE_BINDING_INVALID')
@@ -1797,6 +2227,31 @@ def successor_freeze_inspect(value):
         if 'prepareStop' in value:
             result['stopIntent']=seal.apply_stop_plan(before,binding,value['prepareStop'])
         return result
+
+
+def conditional_phase_readback(value):
+    # Only the owning stock controller supplies this exact fresh predecessor
+    # and mounts the current state read-only. No authority/session writes.
+    import time
+    from contextlib import closing
+    from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+    from fortis_approvals.r7_registry_reader_mount import _check_owner_readonly_mount
+    from fortis_approvals.extensions.release_check_approval import frozen_phase_authorization,owner_credential_digest
+    sc.fields(value,('action','intent','authorization','history','phase','predecessor','ownerDbSha256'))
+    root=Path('/source')
+    _check_owner_readonly_mount(root)
+    private=root/'private'
+    owner_db=private/'owner.sqlite'
+    sc.hex_id(value['ownerDbSha256'],64)
+    require(file_hash(owner_db)==value['ownerDbSha256'],'PILOT_PHASE_OWNER_CHANGED')
+    credential=owner_credential_digest(owner_db,value['authorization']['owner'])
+    with closing(sqlite3.connect((private/'approvals.sqlite').as_uri()+'?mode=ro',uri=True)) as db:
+        db.row_factory=sqlite3.Row
+        db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+        result=frozen_phase_authorization(db,value['intent'],value['authorization'],value['history'],
+            value['phase'],value['predecessor'],now=int(time.time()),credential_digest=credential)
+    require(file_hash(owner_db)==value['ownerDbSha256'],'PILOT_PHASE_OWNER_CHANGED')
+    return result
 
 
 def main():
@@ -1830,6 +2285,20 @@ def main():
         result=expanding_gateway_return(value)
     elif action == 'successor_interlock_publish':
         result=successor_interlock_publish(value)
+    elif action == 'successor_context_fence':
+        if __name__=='__main__':sys.path.insert(0,'/opt/fortis')
+        result=successor_context_fence(value)
+    elif action == 'successor_context_readback':
+        if __name__=='__main__':sys.path.insert(0,'/opt/fortis')
+        from fortis_approvals.extensions.maintenance_interlock_reader import read_context_anchor,read_latest_interlock
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        sc.fields(value,('action','instanceId','scopeDigest','generation'))
+        record,projection=read_latest_interlock(instance_id=value['instanceId'],scope_digest=value['scopeDigest'],
+            generation=value['generation'],allow_context_fence=True)
+        result={'state':'PENDING','anchor':read_context_anchor(record=record,projection=projection)} if 'contextFence' in projection else {'state':'COMMITTED','record':record}
+    elif action == 'conditional_phase_readback':
+        if __name__=='__main__':sys.path.insert(0,'/opt/fortis')
+        result=conditional_phase_readback(value)
     elif action == 'successor_begin_intent':
         result=successor_begin_intent(value)
     elif action == 'successor_interlock_seed':

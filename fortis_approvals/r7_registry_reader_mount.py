@@ -89,8 +89,13 @@ def _check_owner_readonly_mount(root):
 
 
 
-def inspect_bootstrap_empty_profile_target(root=Path('/target')):
-    """Pre-effect Check: exact pre-owned RO final root, not provisioned here."""
+def inspect_bootstrap_empty_profile_target(root=Path('/target'), *, resume_identity=None):
+    """RO root identity; nonempty only for a retained preparation plan.
+
+    The caller must pass the original durable prepared-root pin. The actual
+    material writer still verifies every existing byte/pending prefix before
+    modifying the target. Final/state/reserve roots keep the empty contract.
+    """
     from .integrations.registry_contracts import semantic_contract as sc
     _check_owner_readonly_mount(root)
     sc.need(root.is_absolute() and root.resolve()==root,
@@ -98,8 +103,13 @@ def inspect_bootstrap_empty_profile_target(root=Path('/target')):
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
     try:
         row=os.fstat(fd)
+        identity={'device':row.st_dev,'inode':row.st_ino}
         sc.need((row.st_uid,row.st_gid)==(os.geteuid(),os.getegid())
-                and stat.S_IMODE(row.st_mode)==0o700 and not os.listdir(fd),
+                and stat.S_IMODE(row.st_mode)==0o700
+                and (not os.listdir(fd) if resume_identity is None else (
+                    type(resume_identity) is dict and set(resume_identity)==set(identity)
+                    and all(type(v) is int for v in resume_identity.values())
+                    and identity==resume_identity)),
                 'R7_REGISTRY_BOOTSTRAP_MATERIAL_TARGET_NOT_FRESH')
         after=root.stat(follow_symlinks=False)
         sc.need((row.st_dev,row.st_ino)==(after.st_dev,after.st_ino),
@@ -127,7 +137,7 @@ def _bootstrap_material_bytes(dirfd, name, maximum, *, empty=False):
         return raw
 
 
-def _seal_bootstrap_material(source, target, limits, source_pins, replacements, *, verify_only, expected_target, enrollment_evidence=None):
+def _seal_bootstrap_material(source, target, limits, source_pins, replacements, *, verify_only, expected_target, enrollment_evidence=None, enrollment_additions=None):
     """Copy exact inactive profile material; return only file digests.
 
     Fixed role callers supply the allowlist and final projected files.
@@ -145,8 +155,12 @@ def _seal_bootstrap_material(source, target, limits, source_pins, replacements, 
     additions=set()
     roots=(source,target)
     if enrollment_evidence is not None:
-        additions={'enrollment-review.json','enrollment-evidence.json','enrollment-owner-review.json',
-                   'enrollment-main.bundle'}
+        fixed={'enrollment-review.json','enrollment-evidence.json','enrollment-owner-review.json',
+               'enrollment-main.bundle'}
+        mapping={n:n for n in fixed} if enrollment_additions is None else enrollment_additions
+        sc.need(type(mapping) is dict and len(mapping)==len(fixed) and set(mapping.values())==fixed,
+                'R7_REGISTRY_BOOTSTRAP_MATERIAL_SCOPE')
+        additions=set(mapping)
         sc.need(additions<=set(limits) and not additions&set(replacements),
                 'R7_REGISTRY_BOOTSTRAP_MATERIAL_SCOPE')
         _check_owner_readonly_mount(enrollment_evidence)
@@ -177,9 +191,10 @@ def _seal_bootstrap_material(source, target, limits, source_pins, replacements, 
                 'R7_REGISTRY_BOOTSTRAP_MATERIAL_TARGET_CHANGED')
         def source_files():
             return (set(os.listdir(src))==set(limits)-additions
-                    and (not additions or set(os.listdir(fds[2]))==additions))
+                    and (not additions or set(os.listdir(fds[2]))==set(mapping.values())))
         def source_file(n):
-            return _bootstrap_material_bytes(fds[2] if n in additions else src,n,limits[n])
+            return _bootstrap_material_bytes(fds[2] if n in additions else src,
+                                             mapping[n] if n in additions else n,limits[n])
         sc.need(source_files(),'R7_REGISTRY_BOOTSTRAP_MATERIAL_FILES')
         original={n:source_file(n) for n in limits}
         sc.need(all(hashlib.sha256(raw).hexdigest()==source_pins[n] for n,raw in original.items()),
@@ -444,7 +459,7 @@ def reviewed_successor_delivery(*, expected_release_nonce, expected_source_diges
 def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest,
                                incumbent_nonce, incumbent_source_digest, incumbent_profile_digest,
                                incumbent_core, root=MOUNT,
-                               incumbent_root=Path('/run/r7-registry-incumbent-reader'),ordinary=False,delivery_proof=None):
+                               incumbent_root=Path('/run/r7-registry-incumbent-reader'),ordinary=False,delivery_proof=None,check_handoff=None,history_capture=None):
     """Inspect two sealed profiles and the existing companion, without a listener.
 
     Both bootstrap and ordinary successor controllers use this pre-effect
@@ -477,7 +492,8 @@ def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest
                      old['plannerKeySha256'],old['semanticFrameKeySha256']})==4,
             'R7_REGISTRY_BOOTSTRAP_PROFILE_CHANGED')
     _check_owner_readonly_mount(Path(incumbent_core).parent.parent)
-    projection={}
+    projection={};check_history={}
+    sc.need(check_handoff is None or ordinary and delivery_proof is None,'SOURCE_CHECK_HANDOFF_INVALID')
     sc.need(not ordinary or delivery_proof is None,'SOURCE_BOOTSTRAP_HISTORY_CONTINUITY_CHANGED')
     def verify_history(db):
         existing=target[0]._policy_history.verify_successor_storage(db,composition['successorDigest'])
@@ -489,9 +505,50 @@ def reviewed_bootstrap_gateway(*, expected_release_nonce, expected_source_digest
             verifier=(verify_postmerge_delivery_history if version==5 else
                       verify_rebind_delivery_history if version==4 else verify_delivery_history)
             projection.update(verifier(db,**delivery_proof))
+        if history_capture is not None:
+            from .extensions.bootstrap_delivery_history import _tip
+            sc.need(ordinary and check_handoff is None and type(history_capture) is dict,'SOURCE_CHECK_HANDOFF_INVALID')
+            rowid,seq=(x or 0 for x in _tip(db))
+            history_capture.update(requestRowid=rowid,eventSeq=seq)
+        if check_handoff is not None:
+            from .extensions.release_check_approval import verify_check_history,sealed_check_history,CHECK_STATES
+            from .extensions.ordinary_handoff_readback import resolve_launch_context
+            sc.fields(check_handoff,('job','manifest','intent','owner','actor','authorization'))
+            job,m,intent=(check_handoff[k] for k in ('job','manifest','intent'))
+            resolve_launch_context(job,m,intent)
+            auth=check_handoff['authorization']
+            if auth is None:
+                rows=db.execute("SELECT DISTINCT policy_version FROM requests WHERE json_extract(payload,'$.params.job.actionId')=?",(job['actionId'],)).fetchall()
+                sc.need(len(rows)<=1,'SOURCE_CHECK_HANDOFF_INVALID')
+                version=rows[0][0] if rows else 'PRE-ASK'
+                if not rows and intent['schemaVersion']==2:
+                    # No own rows yet; the exact unchanged policy witness
+                    # anchors every independent suffix row to the version
+                    # observed by the live Core. Derive only from suffix.
+                    versions=db.execute('SELECT DISTINCT policy_version FROM requests WHERE rowid>?',
+                        (intent['authorization']['historyPrefix']['requestRowid'],)).fetchall()
+                    sc.need(len(versions)<=1,'SOURCE_CHECK_HANDOFF_INVALID')
+                    if versions:version=versions[0][0]
+                checked=verify_check_history(db,job=job,owner=check_handoff['owner'],actor=check_handoff['actor'],
+                    policy_version=version,
+                    pre_witness_digest=intent['compatibility']['gateway']['companion']['authorityWitnessDigest'],
+                    states=('ABSENT',*CHECK_STATES),attempt_id=intent['authorization']['attemptId'],allow_partial=True,
+                    history_prefix=intent['authorization'].get('historyPrefix'))
+            else:
+                sc.need(auth['job']==job and auth['manifest']==m and auth['owner']==check_handoff['owner']
+                        and auth['actor']==check_handoff['actor'],'SOURCE_CHECK_HANDOFF_INVALID')
+                checked=sealed_check_history(db,intent,auth)
+            check_history.update(checked)
         return existing
     witness=inspect_staged_successor(incumbent_core,expected_digest=composition['companionDigest'],
         verify_history=verify_history,require_empty=False,require_quiescent=True)
+    if check_handoff is not None:
+        # Only the checked compatibility projection is normalized to the
+        # exact proven immutable prefix; the real storage witness remains
+        # the full suffix-inclusive witness and is sealed at freeze.
+        sc.need(witness['authorityWitnessDigest']==check_history['postWitnessDigest'],
+                'SOURCE_CHECK_HANDOFF_HISTORY_CHANGED')
+        witness={**witness,'authorityWitnessDigest':check_history['preWitnessDigest']}
     if delivery_proof is not None:
         sc.need(witness['authorityWitnessDigest']==projection['deliveryWitnessDigest'],
                 'SOURCE_BOOTSTRAP_HISTORY_CONTINUITY_CHANGED')
@@ -597,7 +654,8 @@ def preview_expanding_gateway_authority(*, incumbent_nonce, incumbent_source_dig
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
     reader,profile,_=loaded
     old=sc.loads_strict(reader._successor_config._raw)
-    sc.need(old['schemaVersion']==3 and old['transition'] is False and 'enrollmentEdge' not in old,
+    expanded='enrollmentEdge' in old
+    sc.need(old['schemaVersion']==3 and (expanded or old['transition'] is False),
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
     sc.fields(enrollment,('sourceDigest','semantic','semanticDigest','context','contextDigest'))
     sc.need(enrollment['sourceDigest']==new_source_digest,'R7_REGISTRY_EXPANDING_IMAGE_CHANGED')
@@ -622,7 +680,8 @@ def preview_expanding_gateway_authority(*, incumbent_nonce, incumbent_source_dig
             successor=project_enrollment_review_authority(incumbent_admission,
                 expected_predecessor_digest=stored['policy']['authorityDigest'],
                 previous_context=reader._successor_config.context,previous_semantic=reader._successor_config.semantic,
-                enrollment=context,semantic=semantic)
+                enrollment=context,semantic=semantic,
+                review={'schemaVersion':3,'ownerPrincipal':old['ownerPrincipal']} if expanded else None)
             witness={**stored,'choicesDigest':sc.digest(incumbent_admission['choices'])}
             companion=inspect_companion(db);require_quiescent_companion(companion)
         phase()
@@ -659,12 +718,12 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
             and sc.digest(incumbent_registry)==incumbent_registry_digest
             and sc.digest(registry_profile)==registry_profile_digest,
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
-    sync_mode=auth['schemaVersion']==2
+    sync_mode=auth['schemaVersion'] in (2,3)
     sc.need(sync_mode==(delivery_sync is not None),'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
     if sync_mode:
         from .extensions.bootstrap_delivery_history import verify_enrollment_delivery,enrollment_sync_binding
         binding=delivery_sync['binding']
-        sc.need(enrollment_sync_binding(binding)==(review['schemaVersion']==2),'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
+        sc.need(enrollment_sync_binding(binding)==(review['schemaVersion']>=2),'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
         sc.need(all(binding[k]==review['proposal'][k] for k in ('number','baseSha','headSha'))
                 and binding['mergeSha']==auth['edgeReceipt']['sourceCursor']
                 and sc.digest(delivery_sync['witness'])==auth['deliveryWitnessDigest'],
@@ -675,10 +734,17 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
     reader,profile,_=loaded
     old=sc.loads_strict(reader._successor_config._raw)
     previous=sc.loads_strict(reader._policy_history._raw)
-    sc.need(old['schemaVersion']==3 and 'enrollmentEdge' not in old and old['transition'] is False
-            and previous['schemaVersion']==1 and old['successorDigest']==auth['predecessorAuthorityDigest']
+    expanded='enrollmentEdge' in old
+    sc.need(old['schemaVersion']==3 and (expanded or old['transition'] is False)
+            and previous['schemaVersion'] in ((2,3) if expanded else (1,))
+            and expanded==(review['schemaVersion']==3)==(auth['schemaVersion']==3)
+            and old['successorDigest']==auth['predecessorAuthorityDigest']
             and profile['releaseNonce']!=auth['targetNonce'],
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
+    if expanded:
+        sc.need(review['predecessorEdge']==auth['predecessorEdge']==old['enrollmentEdge']
+                and review['ownerPrincipal']==old['ownerPrincipal'],
+                'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
     _assert_retained_profile_pair(profile,incumbent_registry,old)
     pins=registry_profile['semantic'];enrollment=pins['enrollment']
     sc.need(enrollment['sourceDigest']==new_source_digest
@@ -692,6 +758,15 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
     old_context=reader._successor_config.context.metadata()
     old_semantic=reader._successor_config.semantic.metadata()
+    if expanded:
+        from .extensions.composite_authority import ContextEnrollment, enrollment_addition_coordinates
+        from .extensions.semantic_enrollment import SemanticEnrollment
+        context=ContextEnrollment.from_reviewed_rows(enrollment['context'],source_digest=new_source_digest,
+                         expected_digest=enrollment['contextDigest'])
+        semantic=SemanticEnrollment(enrollment['semantic'],source_digest=new_source_digest,
+                         expected_digest=enrollment['semanticDigest'])
+        enrollment_addition_coordinates(reader._successor_config.context,reader._successor_config.semantic,
+                                        context,semantic,review=review)
     def rows(value):return {sc.canonical(row) for row in value}
     sc.need(rows(old_context['grants'])<=rows(enrollment['context'])
             and rows(old_semantic['grants'])<=rows(enrollment['semantic'])
@@ -728,7 +803,7 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
                     binding=binding,expected=delivery_sync)['witness']
             sc.need(stored=={k:v for k,v in delivery_witness.items() if k!='choicesDigest'},
                     'R7_REGISTRY_EXPANDING_AUTHORITY_CHANGED')
-            history={'schemaVersion':2,'witness':delivery_witness,
+            history={'schemaVersion':3 if expanded else 2,'witness':delivery_witness,
                 'policyEvents':ReviewedHistory._policy_prefix(db,stored['policy']['revision']),
                 'legacyDigest':db.execute('SELECT legacy_digest FROM owner_local_policy_v2_meta').fetchone()[0],
                 'enrollmentAddition':{'previousHistory':previous,'previousHistoryDigest':sc.digest(previous),
@@ -789,10 +864,21 @@ def seal_bootstrap_gateway_material(*, checked, authorization, seed, begin, publ
     reader,profile,_=loaded
     composition=sc.loads_strict(reader._successor_config._raw)
     _check_owner_readonly_mount(Path(incumbent_core).parent.parent)
+    expected_companion=g['companion']
+    handoff_history=ordinary['check'].get('handoffHistory') if ordinary is not None else None
+    def verify_history(db):
+        stored=reader._policy_history.verify_successor_storage(db,composition['successorDigest'])
+        if handoff_history is not None:
+            from .extensions.release_check_approval import sealed_check_history
+            sc.need(sealed_check_history(db,ordinary['intent'],handoff_history['authorization'])==handoff_history
+                    and handoff_history['preWitnessDigest']==g['companion']['authorityWitnessDigest'],
+                    'R7_REGISTRY_ORDINARY_CHECK_HISTORY_CHANGED')
+        return stored
+    if handoff_history is not None:
+        expected_companion={**expected_companion,'authorityWitnessDigest':handoff_history['postWitnessDigest']}
     witness=inspect_staged_successor(incumbent_core,expected_digest=composition['companionDigest'],
-        verify_history=lambda db:reader._policy_history.verify_successor_storage(db,composition['successorDigest']),
-        require_empty=False,require_quiescent=True)
-    sc.need(witness==g['companion'],'R7_REGISTRY_BOOTSTRAP_FINAL_PROFILE_CHANGED')
+        verify_history=verify_history,require_empty=False,require_quiescent=True)
+    sc.need(witness==expected_companion,'R7_REGISTRY_BOOTSTRAP_FINAL_PROFILE_CHANGED')
     def phase():
         actual,projection=read_latest_interlock(instance_id=profile['instanceId'],
             scope_digest=profile['scopeDigest'],generation=profile['semanticGeneration'])

@@ -57,49 +57,7 @@ def _private_socket_dir(path, gid):
           'REGISTRY_PRIVATE_READ_SOCKET_DIRECTORY_DENIED')
 
 
-def _canonical_frame(connection, limit=_MAX_FRAME):
-    previous = connection.gettimeout()
-    try:
-        deadline = time.monotonic() + _TIMEOUT
-        connection.settimeout(_TIMEOUT)
-        collected = bytearray()
-        while True:
-            remaining = deadline - time.monotonic()
-            _need(remaining > 0, 'REGISTRY_PRIVATE_READ_FRAME_TIMEOUT')
-            connection.settimeout(remaining)
-            data = connection.recv(min(4096, limit + 2 - len(collected)))
-            _need(bool(data) and len(collected) + len(data) <= limit + 1,
-                  'REGISTRY_PRIVATE_READ_FRAME_DENIED')
-            collected.extend(data)
-            if b'\n' in data:
-                _need(collected[-1:] == b'\n'
-                      and collected.count(b'\n') == 1,
-                      'REGISTRY_PRIVATE_READ_FRAME_DENIED')
-                break
-        # Client must half-close; no request pipelining or trailing junk.
-        remaining = deadline - time.monotonic()
-        _need(remaining > 0, 'REGISTRY_PRIVATE_READ_FRAME_TIMEOUT')
-        connection.settimeout(remaining)
-        _need(connection.recv(1) == b'',
-              'REGISTRY_PRIVATE_READ_TRAILING_REQUEST')
-        raw = bytes(collected[:-1])
-        _need(0 < len(raw) <= limit,
-              'REGISTRY_PRIVATE_READ_FRAME_DENIED')
-        try:
-            value = loads_strict(raw)
-            _need(canonical(value).encode('utf-8') == raw,
-                  'REGISTRY_PRIVATE_READ_NONCANONICAL')
-        except (TypeError, ValueError, UnicodeError, OverflowError,
-                RecursionError):
-            raise Denied('REGISTRY_PRIVATE_READ_FRAME_DENIED') from None
-        return value
-    except (OSError, TimeoutError):
-        raise Denied('REGISTRY_PRIVATE_READ_TRANSPORT_UNAVAILABLE') from None
-    finally:
-        try:
-            connection.settimeout(previous)
-        except OSError:
-            pass
+from ..integrations.registry_contracts.semantic_wire import canonical_frame as _canonical_frame
 
 
 def _request(value, store):

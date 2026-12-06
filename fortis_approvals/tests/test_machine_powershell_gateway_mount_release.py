@@ -62,6 +62,39 @@ class MachineMountDigestTests(unittest.TestCase):
             (self.root / name).write_bytes(old)
         self.assertNotIn("SYNTHETIC_", digest)
 
+    def test_successor_private_comparison_and_legacy_reader_denial(self):
+        import hashlib
+        from fortis_approvals.powershell_owner_mount import verify_machine_material_successor
+        old_sha="3a455fd34c9b442e3480729b377680a895c5399c"
+        old=self.root.parent/"predecessor"
+        old.mkdir(mode=0o700)
+        for k in FILES:
+            p=old/k;p.write_bytes((self.root/k).read_bytes());p.chmod(0o600)
+        (old/"profile.json").write_text(json.dumps({**PROFILE,"executorGitSha":old_sha}))
+        def raw_digest(root):
+            h=hashlib.sha256(b"fortis-machine-powershell-mount-v1\x00")
+            for k in sorted(FILES):
+                name=k.encode();v=(root/k).read_bytes()
+                h.update(len(name).to_bytes(2,"big"));h.update(name)
+                h.update(len(v).to_bytes(4,"big"));h.update(v)
+            return h.hexdigest()
+        def verify(prior=old,sha=old_sha,old_digest=None,new_digest=None):
+            with patch("fortis_approvals.powershell_owner_mount.MachineShellTransport",return_value=FakeTransport()):
+                return verify_machine_material_successor(expected_actor=ACTOR,predecessor_root=prior,
+                    predecessor_sha=sha,predecessor_digest=old_digest or raw_digest(old),
+                    successor_digest=new_digest or raw_digest(self.root),root=self.root)
+        self.assertEqual(verify(),self.digest())
+        with patch("fortis_approvals.powershell_owner_mount.MachineShellTransport",return_value=FakeTransport()):
+            with self.assertRaises(RuntimeError):reviewed_machine_mount_digest(expected_actor=ACTOR,root=old)
+        for kwargs in ({"prior":self.root},{"sha":ACCEPTED_EXECUTOR_GIT_SHA},{"old_digest":"a"*64},{"new_digest":"b"*64}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(RuntimeError):verify(**kwargs)
+        for k in FILES-{"profile.json"}:
+            f=old/k;v=f.read_bytes();f.write_bytes(v+b"x")
+            with self.subTest(k=k), self.assertRaises(RuntimeError):verify()
+            f.write_bytes(v)
+        (old/"profile.json").write_text(json.dumps({**PROFILE,"executorGitSha":old_sha,"actor":"other"}))
+        with self.assertRaises(RuntimeError):verify()
+
     def test_absent_or_bad_mount_fails_closed(self):
         self.root.rename(self.root.parent / "gone")
         with self.assertRaises(RuntimeError):
@@ -98,6 +131,7 @@ class DockerMountAdmissionTests(unittest.TestCase):
         self.assertEqual(helpers.admit(container, expected, pilot=True),
                          {"admission": "PASS"})
         expected["machinePowerShellVolume"] = VOLUME
+        expected["machinePowerShellDigest"] = "a" * 64
         with self.assertRaises(RuntimeError):
             helpers.admit(container, expected, pilot=True)
         mount = dict(Type="volume", Name=VOLUME,
@@ -107,6 +141,7 @@ class DockerMountAdmissionTests(unittest.TestCase):
         self.assertEqual(helpers.admit(container, expected, pilot=True),
                          {"admission": "PASS"})
         expected["machinePowerShellVolume"] = ""
+        expected["machinePowerShellDigest"] = ""
         with self.assertRaises(RuntimeError):
             helpers.admit(container, expected, pilot=True)
 
@@ -118,6 +153,7 @@ class DockerMountAdmissionTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
                 helpers.admit(container, expected, pilot=True)
         expected["machinePowerShellVolume"] = VOLUME
+        expected["machinePowerShellDigest"] = "a" * 64
         mount = dict(Type="volume", Name=VOLUME,
                      Destination="/run/fortis-machine-powershell", RW=False,
                      Source="/var/lib/docker/volumes/" + VOLUME + "/_data")
@@ -132,6 +168,33 @@ class DockerMountAdmissionTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     helpers.admit(container, expected, pilot=True)
                 mount[field] = old
+
+
+    def test_successor_binding_inheritance_and_exact_mount(self):
+        (container, expected), helpers = self.fixture()
+        nonce = "12345678-1234-4234-8234-123456789abc"
+        name = VOLUME + "-" + nonce.replace("-", "")
+        expected.update(machinePowerShellVolume=name, machineMaterialNonce=nonce,
+                        machinePowerShellDigest="b"*64)
+        mount = dict(Type="volume", Name=name, Destination="/run/fortis-machine-powershell",
+                     RW=False, Source="/var/lib/docker/volumes/"+name+"/_data")
+        container["Mounts"].append(mount)
+        self.assertEqual(helpers.admit(container, expected, pilot=True), {"admission":"PASS"})
+        for key, bad in (("machineMaterialNonce", ""), ("machineMaterialNonce", "87654321-1234-4234-8234-123456789abc"),
+                         ("machinePowerShellDigest", ""), ("machinePowerShellDigest", "x"*64),
+                         ("machinePowerShellVolume", VOLUME), ("machinePowerShellVolume", name+"-extra")):
+            good=expected[key];expected[key]=bad
+            with self.subTest(key=key,bad=bad), self.assertRaises(RuntimeError):
+                helpers.admit(container,expected,pilot=True)
+            expected[key]=good
+        mount["RW"]=True
+        with self.assertRaises(RuntimeError):helpers.admit(container,expected,pilot=True)
+        mount["RW"]=False
+        # Original legacy image/runtime rollback pair stays separate.
+        mount["Name"]=VOLUME;mount["Source"]="/var/lib/docker/volumes/"+VOLUME+"/_data"
+        with self.assertRaises(RuntimeError):helpers.admit(container,expected,pilot=True)
+        expected.update(machinePowerShellVolume=VOLUME,machineMaterialNonce="",machinePowerShellDigest="a"*64)
+        self.assertEqual(helpers.admit(container,expected,pilot=True),{"admission":"PASS"})
 
 
 class CheckedReleaseWiringTests(unittest.TestCase):

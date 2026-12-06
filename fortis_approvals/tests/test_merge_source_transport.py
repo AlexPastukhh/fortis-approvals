@@ -33,7 +33,7 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
         # The original fixture uses super(); initialize via a separate
         # fixture instance and reuse its isolated resources.
         f=fixture.MergeRegisterTests('test_one_owner_ask_exact_merge_receipt_and_source_cursor')
-        f.setUp()
+        f.setUp(paired=self._testMethodName in ('test_protected_gateway_mount_binds_registered_parent_without_grants','test_registered_resource_candidate'))
         self.addCleanup(f.doCleanups)
         self.__dict__.update({k:v for k,v in vars(f).items() if not k.startswith('_')})
         self.source_allowed=True
@@ -74,6 +74,257 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
         self.make_core()
         self.assertEqual(self.core.execute(parent['requestId'])['state'],'EXECUTED')
         self.assertEqual(self.provider.calls,1)
+
+    def test_completed_registration_reads_original_over_wire(self):
+        self.owner.owner='test-owner'
+        parent=self.submit()
+        args=('test-owner','agent-1',parent['requestId'],self.proposed['proposal']['repository'],'scope')
+        with self.assertRaises(Denied):self.binding.completed_registration(*args)
+        self.assertEqual(self.approve(parent)['state'],'EXECUTED')
+        calls=[]
+        def passive(frame,**kw):
+            calls.append(frame['request']['action'])
+            return self.exchange(frame,**kw)
+        self.transport._exchange=passive
+        receipt=self.binding.completed_registration(*args)
+        self.assertEqual(receipt['sourceCursor'],self.domain.snapshot()['sourceCursor'])
+        self.assertEqual(calls,['SOURCE_LOOKUP'])
+        self.assertEqual(self.provider.calls,1)
+        self.source_allowed=False
+        with self.assertRaises(Denied):self.binding.completed_registration(*args)
+        self.assertEqual(self.provider.calls,1)
+
+    def test_registered_resource_candidate(self):
+        self._protected_gateway_mount(resources=True)
+
+    def test_protected_gateway_mount_binds_registered_parent_without_grants(self):
+        self._protected_gateway_mount()
+
+    def _protected_gateway_mount(self,resources=False):
+        import hashlib
+        from types import SimpleNamespace
+        from fortis_approvals.extensions import composite_journal as journal
+        from fortis_approvals.extensions.composite_executor import CompositeCoreMixin
+        from fortis_approvals.extensions.owner_policy_engine_v2 import UnifiedPolicyCore
+        from fortis_approvals.extensions.semantic_enrollment import OwnerPrincipalAuth
+        from fortis_approvals.extensions.semantic_access import SemanticAccess
+        from fortis_approvals.extensions.owner_release_handoff import compose_release_owner
+        from fortis_approvals.extensions.maintenance_ingress import RouteAdmission
+        from fortis_approvals.extensions import release_handoff_owner_mount as mount
+        from fortis_approvals.extensions import release_authority_peer as peer
+        from fortis_approvals.owner_portal import OwnerPortal
+
+        class LocalCore(CompositeCoreMixin,UnifiedPolicyCore):
+            pass
+
+        actor='owner-actor';target='fortis-approvals';repository=self.proposed['proposal']['repository']
+        self.owner.owner='test-owner';self.owner.origin='http://localhost:18990'
+        auth=OwnerPrincipalAuth(self.auth,owners={self.owner.owner:actor},active_owner=lambda _:True)
+        coordinates={(actor,'release','merge_and_register',target):'ASK',
+                     (actor,'release','check_ordinary',target):'DENY',
+                     (actor,'release','read_handoff',target):'DENY'}
+        if resources:
+            coordinates.update({(actor,'release','prepare_ordinary',target):'ALLOW',
+                (actor,'release','prepare_ordinary_resources',target):'ALLOW',
+                (actor,'registry','get_component',target):'ALLOW',
+                (actor,'registry','plan_batch',target):'ALLOW'})
+        core=LocalCore(self.root/'protected-startup-core.sqlite',adapters={'release':self.adapter,**({'registry':object()} if resources else {})},
+              policies=coordinates,authenticator=auth,owner_verifier=self.owner,clock=lambda:100)
+        core.install_policy_authority({key:({'DENY','ALLOW'} if key[2] in ('read_handoff','prepare_ordinary','prepare_ordinary_resources','get_component','plan_batch') else {'DENY','ASK'})
+                                       for key in coordinates})
+        with core._db() as db:
+            db.execute('BEGIN IMMEDIATE');journal.install_schema(db)
+        self.core=core;self.adapter.core=core
+        self.binding.policy_authority_digest=core.authority.sha
+        self.binding.admission=lambda a,t,s:Admission('ASK',a==actor and t==target,
+                    'ASK' if s['ordinal']==0 else 'ALLOW','a'*64)
+        self.frames.authorize=lambda a,act,b:a in (actor,'internal')
+        from fortis_approvals.registry.protected_source_write import ProtectedSourceWrite
+        writer=object.__new__(ProtectedSourceWrite)
+        writer._config={'ownerActor':actor,'ownerName':self.owner.owner,'target':target,
+                        'policyAuthorityDigest':core.authority.sha}
+        writer._repository=repository;writer._profile_digest=sc.digest(self.successor)
+        writer._internal='internal';writer._phase=lambda:self.ctrl.record
+        self.frames.source_authorize=lambda a,act,b:self.source_allowed and writer.authorize(a,act,b)
+        parent=core.submit(actor,{**self.request(),'target':target})
+        self.assertEqual(self.approve(parent)['state'],'EXECUTED')
+        base=OwnerPortal(core,self.owner)
+        successor=SimpleNamespace(target=target,repository=repository,owner_principal=actor,
+            successor_digest=core.authority.sha,gate=self.gate,transport=self.transport,
+            semantic=SimpleNamespace(allows=lambda a,s,o,t,subject:
+                a==actor and s=='release' and o in ('prepare_ordinary','prepare_ordinary_resources') and t==target and subject=={'repository':repository}))
+        root=self.root/'owner-release-mount'
+        self.assertIsNone(mount.load_release_handoff_mount(root))
+        root.mkdir(mode=0o700)
+        profile={'schemaVersion':1,'owner':self.owner.owner,'actor':actor,'authorityDigest':core.authority.sha,
+                 'credentialGeneration':'c'*64,'port':10443,'peerKeyDigest':hashlib.sha256(b'p'*32).hexdigest()}
+        material={'schemaVersion':1,'actions':[],'current':{}}
+        files={'profile.json':sc.canonical(profile),'materials.json':sc.canonical(material),
+               'server-ca.pem':'fixture','client-cert.pem':'fixture','client-key.pem':'fixture',
+               'bearer':'b'*32,'proof-key':'s'*32}
+        for name,value in files.items():
+            (root/name).write_text(value);(root/name).chmod(0o600)
+        # Actual loader, file checks, Core and source wire. The mounted
+        # platform identity and TLS certificate loading are explicit seams.
+        with (patch.object(mount,'_check_owner_readonly_mount'),
+              patch.object(mount,'_directory'),patch.object(mount,'_key',return_value=b'p'*32),
+              patch.object(peer,'_key',return_value=b'p'*32),
+              patch('fortis_approvals.owner_shell.ssl.create_default_context')):
+            loaded=mount.load_release_handoff_mount(root)
+            binding,authority=loaded.bind(core,base,successor,lambda:'c'*64)
+            access=SemanticAccess(core,None,self.gate,grant=lambda *_:False,
+                                  owner_actor=auth.owner_actor,ready=lambda *_:False)
+            compose_release_owner(base,base,access,self.gate,lambda env:RouteAdmission(False),binding)
+            self.assertTrue(authority.credentials())
+            import uuid
+            query={'schemaVersion':1,'nonce':str(uuid.uuid4()),'operation':'ordinary_candidate'}
+            if resources:
+                candidate=authority.check(query)
+                self.assertEqual(candidate['releaseId'],parent['requestId'])
+                self.assertEqual(candidate['sourceSha'],self.domain.snapshot()['sourceCursor'])
+                self.assertEqual(candidate['sourceCursor'],candidate['sourceSha'])
+                # Advance only the Registry cursor through an accounted
+                # no-deployment event; keep original paired Desired.
+                later=self.merge(number=289,targets=[])
+                self.domain.register_source(later)
+                candidate=authority.check(query)
+                self.assertEqual(candidate['releaseId'],parent['requestId'])
+                self.assertNotEqual(candidate['sourceSha'],candidate['sourceCursor'])
+                self.assertEqual(candidate['sourceCursor'],later['observation']['mergeSha'])
+                self.assertEqual(candidate['sourceRevision'],self.domain.snapshot()['sourceRevision'])
+                request={**query,'operation':'ordinary_resource','candidate':candidate,
+                         'targetNonce':str(uuid.uuid4()),'effect':'gateway-image'}
+                self.assertEqual(len(authority.check(request)),64)
+                with self.assertRaises(Denied):authority.check({**request,'effect':'arbitrary'})
+                with self.assertRaises(Denied):authority.check({**request,'candidate':{**candidate,'sourceSha':'f'*40}})
+            else:
+                with self.assertRaises(Denied):authority.check(query)
+            self.assertTrue(binding.status_allowed(self.owner.owner,actor,'releaseId',parent['requestId']))
+            for state,reason in (('NOT_STARTED','CHECK_MATERIAL_NOT_PRODUCED'),
+                                 ('PREPARING','PREPARATION_WAIT_MAINTENANCE'),
+                                 ('PREPARING','PREPARATION_ORIGINAL_READBACK_REQUIRED')):
+                with patch.object(loaded.client,'preparation_status',return_value={
+                    'releaseId':parent['requestId'],'state':state,'reason':reason}):
+                    self.assertEqual(binding.readiness(self.owner.owner,actor,parent['requestId']),
+                        {'releaseId':parent['requestId'],'state':'STOP','reason':reason,'job':None})
+            source_wait={'requiredSha':self.domain.snapshot()['sourceCursor'],'observedSha':'e'*40,'condition':'STALE'}
+            with patch.object(loaded.client,'preparation_status',return_value={
+                'releaseId':parent['requestId'],'state':'NOT_STARTED','reason':'PREPARATION_WAIT_EXACT_SOURCE','sourceWait':source_wait}):
+                self.assertEqual(binding.readiness(self.owner.owner,actor,parent['requestId'])['sourceWait'],source_wait)
+            with patch.object(loaded.client,'preparation_status',return_value={
+                'releaseId':parent['requestId'],'state':'NOT_STARTED','reason':'PREPARATION_WAIT_EXACT_SOURCE',
+                'sourceWait':{**source_wait,'requiredSha':'f'*40}}):
+                self.assertEqual(binding.readiness(self.owner.owner,actor,parent['requestId'])['reason'],'PREPARATION_STATUS_UNKNOWN')
+            with patch.object(loaded.client,'preparation_status',side_effect=OSError):
+                self.assertEqual(binding.readiness(self.owner.owner,actor,parent['requestId'])['reason'],
+                                 'PREPARATION_STATUS_UNKNOWN')
+            for operation in ('check_ordinary','read_handoff'):
+                self.assertEqual(core._policy(actor,{'service':'release','operation':operation,
+                    'target':target,'params':{}}),'DENY')
+            with self.assertRaises(Denied):
+                binding.status_allowed(self.owner.owner,actor,'releaseId',self.request()['requestId'])
+            with self.assertRaises(Denied):
+                loaded.bind(core,base,SimpleNamespace(**{**vars(successor),'successor_digest':'f'*64}),lambda:'c'*64)
+            (_,wrong_epoch)=loaded.bind(core,base,successor,lambda:'d'*64)
+            self.assertFalse(wrong_epoch.credentials())
+            (root/'profile.json').write_text(sc.canonical({**profile,'port':10444}))
+            with self.assertRaises(Denied):authority.credentials()
+            (root/'profile.json').write_text(sc.canonical(profile))
+            self.assertTrue(authority.credentials())
+
+            from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
+            from fortis_approvals.extensions.transition_authority import stored_authority_witness
+            from fortis_approvals.extensions.composite_preservation import inspect_companion
+            import uuid
+            view=self.domain.snapshot();normal=self.ctrl.record
+            receipt=self.binding.completed_registration(self.owner.owner,actor,parent['requestId'],repository,target)
+            preparation=dict(releaseId=parent['requestId'],sourceSha=receipt['sourceCursor'],
+                             normalDigest=sc.digest(normal))
+            # The actual composition calls original registration and current
+            # Registry wire. Policy checks live in the separate private peer.
+            self.assertEqual(authority.prepare_admission(self.owner.owner,actor,preparation),sc.digest(receipt))
+            for bad in ({**preparation,'sourceSha':'f'*40},{**preparation,'normalDigest':'f'*64},
+                        {**preparation,'releaseId':str(uuid.uuid4())}):
+                with self.assertRaises(Denied):authority.prepare_admission(self.owner.owner,actor,bad)
+            with self.assertRaises(Denied):authority.prepare_admission(self.owner.owner,'different-actor',preparation)
+            self.gate._local_uncertain=True
+            with self.assertRaises(Denied):authority.prepare_admission(self.owner.owner,actor,preparation)
+            self.gate._local_uncertain=False
+            with core._db() as db:
+                db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+                witness=stored_authority_witness(db);companion=inspect_companion(db)
+            nonce=str(uuid.uuid4())
+            pins=dict(instanceId=self.instance,scopeDigest=self.witness['scopeDigest'],
+                profileDigest=view['profileDigest'],generation=maintenance.OLD,internalActor='internal',
+                peerKeyDigest='1'*64,frameKeyDigest='2'*64,socketPath='/run/registry/socket',
+                readerUid=10001,readerGid=10001,authorityDigest=core.authority.sha,interlockDigest=sc.digest(normal))
+            checked=dict(gateway=dict(result='ORDINARY_GATEWAY_MATERIAL_ONLY',profileDigest='4'*64,
+                sourceDigest='5'*64,releaseNonce=nonce,incumbentProfileDigest='6'*64,
+                companion=dict(schemaDigest=companion['schemaDigest'],companionDigest=sc.digest(companion),
+                               authorityWitnessDigest=sc.digest(witness)),binding=pins),
+                registry=dict(result='ORDINARY_REGISTRY_MATERIAL_ONLY',profileDigest='a'*64,
+                    incumbentProfileDigest='b'*64,binding=pins,
+                    checkpoint={k:view[k] for k in ('sourceRevision','sourceCursor','snapshotRevision','eventDigest','profileDigest')},
+                    items={'gateway':self.params(0),'registry':self.params(1)},holdSnapshot=self.domain.maintenance_snapshot()),
+                artifacts={'gateway':'c'*64,'registry':'d'*64},
+                roots={k:{'device':1,'inode':i+1} for i,k in enumerate(('state','gateway','registry','backup'))})
+            intent=dict(schemaVersion=1,normal=normal,compatibility=checked,authorization=dict(
+                attemptId=str(uuid.uuid4()),sourceRecordDigest='e'*64,targetGeneration=maintenance.NEW,
+                targetNonce=nonce,recordedAt=100,normalDigest=sc.digest(normal),compatibilityDigest=sc.digest(checked)))
+            # The stock PrepareOrdinary producer uses this exact shared
+            # projection, not an independently hand-assembled manifest.
+            produced=mc.ordinary_check_material(parent['requestId'],'0'*32,'c'*64,intent)
+            self.assertEqual(produced,mc.ordinary_check_material(parent['requestId'],'0'*32,'c'*64,intent))
+            entry=produced['gateway'];job=entry['job'];manifest=entry['manifest']
+            self.assertEqual(produced['executor']['contextBinding'],mc.resolve_launch_context(job,manifest,intent))
+            self.assertNotEqual(job['actionId'],intent['authorization']['attemptId'])
+            inventory=dict(schemaVersion=1,actions=[entry],current={job['releaseId']:job['actionId']})
+            (root/'materials.json').write_text(sc.canonical(inventory))
+            observations=dict(job=job,artifacts=manifest['artifacts'],rootsReady=True,upstreamsReady=True,
+                quiescence=True,ownerGateAvailable=True,prepared=dict(
+                    gatewayProfileDigest=manifest['gatewayProfileDigest'],registryProfileDigest=manifest['registryProfileDigest'],
+                    deploymentAuthorized=False))
+            with patch.object(loaded.client,'readiness',return_value=observations) as probe:
+                self.assertEqual(binding.readiness(self.owner.owner,actor,job['releaseId'])['reason'],'AUTHORITY_NOT_CONFIRMED')
+                probe.assert_not_called()
+                policy=core._policy
+                # Model a separately granted CHECK for this pure readiness
+                # query. Real protected decision/authority tests are separate.
+                with patch.object(core,'_policy',side_effect=lambda a,q:'ASK' if (a,q['operation'])==(actor,'check_ordinary') else policy(a,q)):
+                    self.assertEqual(binding.readiness(self.owner.owner,actor,job['releaseId'])['state'],'READY_FOR_CHECK')
+                    self.assertTrue(binding.admission_ready(self.owner.owner,actor,job))
+                    probe.assert_called_once_with(job['actionId'])
+                    probe.return_value={'job':job,'releasedWait':True}
+                    self.assertEqual(binding.readiness(self.owner.owner,actor,job['releaseId']),
+                        {'releaseId':job['releaseId'],'state':'STOP','reason':'RELEASE_ACTION_WAIT','job':None})
+                    probe.reset_mock()
+                    probe.side_effect=Denied('fixture readback unavailable')
+                    with self.assertRaises(Denied):
+                        binding.readiness(self.owner.owner,actor,job['releaseId'])
+                    # Same source receipt but a different Registry checkpoint
+                    # must not yield READY or start another host probe.
+                    actual=self.transport.profile
+                    def changed(**kw):
+                        r=actual(**kw)
+                        r['sourceCheckpoint']['eventDigest']='9'*64
+                        return r
+                    with patch.object(self.transport,'profile',side_effect=changed):
+                        self.assertEqual(binding.readiness(self.owner.owner,actor,job['releaseId'])['reason'],'REGISTRY_CHECKPOINT_CHANGED')
+                        self.assertFalse(binding.admission_ready(self.owner.owner,actor,job))
+                    probe.assert_called_once()
+            if resources:
+                # The actual scoped candidate detects a lawful Registry
+                # suffix, but the peer may not grant retirement without
+                # its independent existing read_handoff ALLOW.
+                self.assertIsNone(authority.retirement_candidate(self.owner.owner,actor,job))
+                self.domain.register_source(self.merge(number=290,targets=[]))
+                self.assertEqual(authority.retirement_candidate(self.owner.owner,actor,job)['reason'],
+                                 'SOURCE_CHECKPOINT_CHANGED')
+                with self.assertRaises(Denied):authority.check({**query,'operation':'ordinary_retirement','job':job})
+            (root/'materials.json').write_text(sc.canonical({**material,'current':{parent['requestId']:self.request()['requestId']}}))
+            with self.assertRaises(Denied):loaded.inventory()
+        self.assertEqual(self.provider.calls,1)
+        print('PROTECTED_GATEWAY_STARTUP_REGISTERED_PARENT_STOP_PASS',parent['requestId'],flush=True)
 
     def test_no_deployment_advances_only_source_cursor(self):
         p=self.proposed['proposal']
@@ -145,3 +396,58 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
         with self.assertRaises(Denied):
             self.transport._call('internal','SOURCE_REGISTER',{'request':self.transition()})
         self.assertEqual(self.domain.snapshot()['sourceRevision'],1)
+
+    def test_finite_resource_roots_initialize_and_original_readback(self):
+        # Real temporary dirs, local git and private key bytes; only mount
+        # and UID/GID projection are fixture seams (no host chown/Docker).
+        import os,stat,subprocess,tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from fortis_approvals.extensions import ordinary_resource_producer as producer
+        with tempfile.TemporaryDirectory() as area:
+            root=Path(area);source=root/'source';source.mkdir()
+            subprocess.run(['git','init','-q',str(source)],check=True)
+            (source/'validator.txt').write_text('fixture')
+            subprocess.run(['git','-C',str(source),'add','.'],check=True)
+            subprocess.run(['git','-C',str(source),'-c','user.name=Fixture','-c','user.email=fixture@example.invalid',
+                            'commit','-qm','fixture'],check=True)
+            pin=subprocess.check_output(['git','-C',str(source),'rev-parse','HEAD'],text=True).strip()
+            old=root/'old-validator';old.mkdir()
+            repo=old/'validator.git'
+            subprocess.run(['git','clone','-q','--bare',str(source),str(repo)],check=True)
+            old_config=root/'old-config';old_config.mkdir(mode=0o700)
+            profile=old_config/'profile.json'
+            cfg={'schemaVersion':3,'readerUid':10001,'readerGid':10001,'sourceWrite':{'validatorRevision':pin}}
+            profile.write_bytes(sc.canonical(cfg).encode());profile.chmod(0o600)
+            roots=root/'ordinary';roots.mkdir()
+            owners={old_config:(20002,20002),profile:(20002,20002)}
+            for role in producer.ROOTS:
+                path=roots/role;path.mkdir();owners[path]=(0,0)
+            def project(path,row):
+                uid,gid=owners.get(path,(0,0))
+                return SimpleNamespace(st_mode=row.st_mode,st_uid=uid,st_gid=gid,
+                    st_size=row.st_size,st_nlink=row.st_nlink,st_dev=row.st_dev,st_ino=row.st_ino)
+            actual_dir=producer._dir
+            class FS:
+                def __getattr__(self,name):return getattr(os,name)
+                def chown(self,path,uid,gid):owners[Path(path)]=(uid,gid)
+                def fchown(self,fd,uid,gid):owners[Path(os.readlink('/proc/self/fd/'+str(fd)))]=(uid,gid)
+                def fstat(self,fd):return project(Path(os.readlink('/proc/self/fd/'+str(fd))),os.fstat(fd))
+            mounts=[]
+            def run(mode):
+                return producer.resources(mode,profile_digest=sc.digest(cfg),root=roots,
+                    old_profile=profile,old_validator=repo,mount_check=lambda p,m:mounts.append((p,m)))
+            with patch.object(producer,'os',FS()),patch.object(producer,'_dir',side_effect=lambda p:project(p,actual_dir(p))):
+                self.assertEqual(run('probe'),{'state':'EMPTY'})
+                first=run('initialize')
+                self.assertEqual(set(first['roots']),set(producer.ROOTS))
+                self.assertFalse(first['deploymentAuthorized'])
+                self.assertNotEqual(first['peerKeyDigest'],first['frameKeyDigest'])
+                self.assertEqual(run('inspect'),first)
+                with self.assertRaises(Denied):run('initialize')
+                self.assertEqual(run('probe'),first)
+                (roots/'gateway-keys'/'planner.key').write_bytes(b'x'*32)
+                with self.assertRaises(Denied):run('inspect')
+            self.assertIn((old_config,b'ro'),mounts)
+            self.assertIn((roots/'gateway-reader',b'rw'),mounts)
+            self.assertIn((roots/'gateway-reader',b'ro'),mounts)

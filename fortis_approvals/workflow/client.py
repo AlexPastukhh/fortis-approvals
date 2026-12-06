@@ -15,7 +15,7 @@ from ..core import Denied
 from .error_diagnostics import category, evidence, ERROR_CODES
 from ..integrations.github.repo_client.client import GitHubClient
 from ..integrations.github.contract import validate_github_action
-from .common import require, repository_lock
+from .common import require, repository_lock, WORKSPACE_OPS
 from .ingress import NATIVE_PATHS
 from .incident_read import IncidentInspector
 from .worker import Worker
@@ -169,6 +169,24 @@ class WorkflowClient:
                                   reason=reason,wait_owner=wait_owner)
 
     def _command_once(self,operation,repository,params,*,request_id,reason,wait_owner=False):
+        # A new command has one original UUID before either network call.
+        # The intent coordinator continues to own its supplied attempt IDs.
+        if request_id is None:request_id=str(uuid.uuid4())
+        try:
+            require(type(request_id) is str and str(uuid.UUID(request_id))==request_id,
+                    'WORKFLOW_REQUEST_ID_INVALID')
+        except (ValueError,AttributeError):
+            raise Denied('WORKFLOW_REQUEST_ID_INVALID') from None
+        try:
+            return self._command_bound(operation,repository,params,request_id=request_id,
+                                       reason=reason,wait_owner=wait_owner)
+        except Exception as exc:
+            # Even a lost submit/claim/finish ACK must identify the original.
+            # Do not perform a second effect or hide the original exception.
+            exc.request_id=request_id
+            raise
+
+    def _command_bound(self,operation,repository,params,*,request_id,reason,wait_owner=False):
         response={};failure=[]
         def submit():
             try:response.update(self.gateway.post('/v1/workspace/submit',
@@ -177,7 +195,21 @@ class WorkflowClient:
         thread=Thread(target=submit,daemon=True);thread.start()
         deadline=time.monotonic()+190
         while time.monotonic()<deadline:
-            job=self.gateway.post('/v1/workspace/claim',dict(requestId=request_id))['job']
+            if failure:raise failure[0]
+            # Submit may be blocked waiting for the worker. A claim failure
+            # is not evidence that submit was denied or that no effect exists.
+            try:
+                job=self.gateway.post('/v1/workspace/claim',dict(requestId=request_id))['job']
+            except Exception as exc:
+                thread.join(timeout=1)
+                if failure:raise failure[0]
+                # Claim denial cannot prove the concurrent submit was
+                # rejected before Core. Preserve original UUID and tell
+                # caller to read it, even if a maintenance hold is known.
+                if hasattr(exc,'next_action'):
+                    exc.next_action={**exc.next_action,'kind':'READ_ORIGINAL_OR_STOP',
+                                     'requestId':request_id,'retryEffect':False}
+                raise
             if job and job.get('payload'):
                 self._finish_claim(request_id, job)
                 thread.join(timeout=3)
@@ -498,7 +530,7 @@ def main():
             parser.error('retry requires --intent-id and does not accept --request-id')
     elif args.intent_id:
         parser.error('--intent-id is only used with retry')
-    if not retry and args.operation not in WORKSPACE_COMMANDS | GITHUB_COMMANDS | {'publish','git-delivery','publish_visual_review'} and not args.request_id:
+    if not retry and args.operation not in WORKSPACE_OPS | GITHUB_COMMANDS | {'publish','git-delivery','publish_visual_review'} and not args.request_id:
         parser.error('this operation requires --request-id')
     if args.operation=='git-delivery' and args.request_id:
         parser.error('git-delivery uses a parent intent; legacy push/pr IDs belong in its JSON body')
@@ -529,7 +561,18 @@ def main():
         result=client.github.action(args.operation,args.repository,body,
                                    request_id=args.request_id,reason=args.reason)
     else:
-        result=client.command(args.operation,args.repository,body,request_id=args.request_id,reason=args.reason)
+        try:
+            result=client.command(args.operation,args.repository,body,request_id=args.request_id,reason=args.reason)
+        except Denied as exc:
+            # Closed diagnostic fields only, never raw provider/transport text.
+            code=str(exc)
+            if not re.fullmatch(r'[A-Z][A-Z0-9_]{0,119}',code):code='WORKFLOW_COMMAND_FAILED'
+            ident=getattr(exc,'request_id',None)
+            result={'requestId':ident,'code':code,'status':'STOP',
+                    'nextAction':getattr(exc,'next_action',None) or
+                    {'kind':'READ_ORIGINAL_OR_STOP' if ident else 'FIX_PRECONDITION','retryEffect':False}}
+            print(json.dumps(result,sort_keys=True))
+            sys.exit(1)
     print(json.dumps(result,sort_keys=True))
 
 

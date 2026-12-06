@@ -93,10 +93,15 @@ class SemanticAccess:
         sc.need(self.ready(actor,request) is True,'PROVIDER_UNAVAILABLE')
         return policy
 
-    def read(self,actor,query,*,credential=None):
+    def read(self,actor,query,*,credential=None,allow_only=False):
         q=validate(query,read=True)
+        sc.need(type(allow_only) is bool)
         policy=self.authorize(actor,q,read=True)
         version=self.core.policy_version
+        # Internal passive recovery reads must never materialize an ASK,
+        # even if a policy changed after an earlier readiness check.
+        if allow_only:
+            sc.need(policy=='ALLOW','POLICY_DENIED')
         if policy=='ASK':
             sc.need(self.read_approval is not None,'READ_APPROVAL_UNAVAILABLE')
             with self.gate.reserve(Coordinate('registry',q['operation'])):

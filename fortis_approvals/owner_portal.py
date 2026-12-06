@@ -33,7 +33,7 @@ class OwnerPortal:
         if decision != 'approve':
             return
         action = (row['request']['service'], row['request']['operation'])
-        if action in self.blocked_approvals:
+        if action[0]=='release-check-authorization' or action in self.blocked_approvals:
             raise Denied('OWNER_OPERATION_WRITE_NOT_ENABLED')
         if not self._approval_policy_current(row):
             raise Denied('OWNER_OPERATION_POLICY_CHANGED')
@@ -61,7 +61,7 @@ class OwnerPortal:
     def _owner_view(self, row):
         action = (row['request']['service'], row['request']['operation'])
         return {**row, 'requiresStrongProof': self._strong(row),
-                'approvalAllowed': (action not in self.blocked_approvals and
+                'approvalAllowed': (action[0]!='release-check-authorization' and action not in self.blocked_approvals and
                                     self._approval_policy_current(row))}
 
     def _cookie(self, env):

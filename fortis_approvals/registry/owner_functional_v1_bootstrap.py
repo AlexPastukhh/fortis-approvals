@@ -976,9 +976,39 @@ def _retained_registry_material(root, pins, view, expected_profile_sha256, revie
     return source_pins,limits
 
 
+def verify_ordinary_registration(view,registration,source_sha):
+    from ..integrations.registry_contracts import semantic_contract as sc
+    from ..integrations.registry_contracts.maintenance_contract import paired_subjects
+    sc.fields(registration,('releaseId','operationId','proposal','receiptDigest'))
+    sc.uuid_id(registration['releaseId']);sc.uuid_id(registration['operationId'])
+    sc.hex_id(registration['receiptDigest'],64)
+    row=view['sourceOperations'].get(registration['operationId'])
+    sc.need(row is not None,'SOURCE_ORDINARY_REGISTRATION_UNKNOWN')
+    req,receipt=row[:2]
+    proposal=registration['proposal']
+    sc.need(req['kind']=='MERGE' and req['parentRequestId']==registration['releaseId']
+            and req['proposal']==proposal and proposal['classification']=='deployment'
+            and all(any(t['subject']==subject for t in proposal['targets'])
+                    for subject in paired_subjects(proposal['repository']).values())
+            and receipt['kind']=='MERGE' and receipt['deploymentAuthorized'] is False
+            and receipt['sourceRevision']<=view['sourceRevision']
+            and receipt['sourceCursor']==source_sha
+            and sc.digest(receipt)==registration['receiptDigest'],
+            'SOURCE_ORDINARY_REGISTRATION_CHANGED')
+    from .release_domain import key
+    for subject in paired_subjects(proposal['repository']).values():
+        desired=view['states'][key(subject)]['desired']
+        sc.need(desired is not None and desired['evidenceVerified'] is True
+                and desired['sourceRevision']==receipt['sourceRevision']
+                and desired['sourceEventDigest']==receipt['eventDigest']
+                and desired['source']['sourceSha']==source_sha
+                and desired['source']['catalogSha256']==proposal['catalogSha256'],
+                'SOURCE_ORDINARY_REGISTRATION_CHANGED')
+
+
 def prepare_ordinary_registry_material(expected_profile_sha256, *, source_sha, normal,
         peer_key_digest, frame_key_digest, verify_only, expected_target,
-        target=Path('/target'), key_root=Path('/run/fortis-registry-next-keys')):
+        target=Path('/target'), key_root=Path('/run/fortis-registry-next-keys'), registration=None):
     """Produce the preliminary ordinary profile, from a stable RO replay.
 
     No domain migration, no approval, no owner-policy change. Both exact
@@ -1014,11 +1044,13 @@ def prepare_ordinary_registry_material(expected_profile_sha256, *, source_sha, n
         with _corrective_snapshot_copy(journal,live_readers=True) as copy:
             domain=staged_domain(copy,root,pins);view=domain.snapshot()
             sc.need(not view['sourceTransitionPending'] and not domain._maintenance_snapshot(view)['holds']
-                    and view['sourceCursor']==source_sha,'SOURCE_ORDINARY_PREPARE_SOURCE_CHANGED')
+                    and (registration is not None or view['sourceCursor']==source_sha),'SOURCE_ORDINARY_PREPARE_SOURCE_CHANGED')
             for subject in paired_subjects(config['scope']['repository']).values():
                 desired=view['states'][key(subject)]['desired']
                 sc.need(desired is not None and desired['evidenceVerified'] is True
                         and desired['source']['sourceSha']==source_sha,'SOURCE_ORDINARY_PAIR_DESIRED_CHANGED')
+            if registration is not None:
+                verify_ordinary_registration(view,registration,source_sha)
             review_sha,evidence_sha=_retained_bootstrap_pins(view)
             source_pins,limits=_retained_registry_material(root,pins,view,expected_profile_sha256,
                                                            review_sha,evidence_sha)
@@ -1078,7 +1110,7 @@ def inspect_expanding_receiver_roots(config, *, validator=Path('/run/fortis-regi
 
 
 def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway,
-        evidence_root=Path('/run/fortis-registry-enrollment'), key_root=Path('/run/fortis-registry-next-keys')):
+        machine_material_adoption_digest=None, evidence_root=Path('/run/fortis-registry-enrollment'), key_root=Path('/run/fortis-registry-next-keys')):
     """Existing owner image's RO premerge review and live prefix readback."""
     from .protected_transition import staged_domain,_corrective_snapshot_copy,preview_enrollment_review
     from .local_candidate_read_service import _owner_runtime_bytes
@@ -1105,7 +1137,26 @@ def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway
                 and r.get('repository',r.get('subject',{}).get('repository'))==repo
                 for r in spec['enrollment']['context']),
             'SEMANTIC_ENROLLMENT_SCOPE_CHANGED')
-    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+    from ..extensions.composite_authority import ContextEnrollment, enrollment_addition_coordinates
+    from ..extensions.semantic_enrollment import SemanticEnrollment
+    proposed=spec['enrollment']
+    semantic=SemanticEnrollment(proposed['semantic'],source_digest=proposed['sourceDigest'],
+                                expected_digest=proposed['semanticDigest'])
+    context=ContextEnrollment.from_reviewed_rows(proposed['context'],source_digest=proposed['sourceDigest'],
+                                                  expected_digest=proposed['contextDigest'])
+    if 'enrollment' in pins:
+        from ..integrations.registry_contracts.semantic_wire import registry_enrollment
+        old_sem,old_ctx=registry_enrollment(pins['enrollment'],
+            authority=config['sourceWrite']['policyAuthorityDigest'],repository=repo,target=target,
+            internal_actor=internal,owner_actor=config['sourceWrite']['ownerActor'])
+        enrollment_addition_coordinates(old_ctx,old_sem,context,semantic,
+            review={'schemaVersion':3,'ownerPrincipal':config['sourceWrite']['ownerActor']})
+    else:
+        from ..integrations.registry_contracts.semantic_wire import HANDOFF_CHOICES
+        sc.need(not any(k[1:3] in HANDOFF_CHOICES for k in semantic.coordinates()),
+                'SOURCE_EXPANDING_HANDOFF_REVIEW_REQUIRED')
+    sc.need(config['sourceWrite'].get('latestPin') is True
+            and ('enrollment' not in pins or manual)
             and len({spec['peerKeyDigest'],spec['frameKeyDigest'],pins['peerKeyDigest'],pins['frameKeyDigest']})==4
             and gateway['result']=='EXPANDING_GATEWAY_REVIEW_ONLY'
             and gateway['deploymentAuthorized'] is False
@@ -1146,7 +1197,8 @@ def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway
                 predecessor_authority=gateway['predecessorAuthorityDigest'],
                 successor_authority=gateway['successorAuthorityDigest'],
                 context_digest=spec['enrollment']['contextDigest'],semantic_digest=spec['enrollment']['semanticDigest'],
-                authority_witness_digest=sc.digest(gateway['authorityWitness']),delivery=spec.get('delivery'))
+                authority_witness_digest=sc.digest(gateway['authorityWitness']),delivery=spec.get('delivery'),
+                machine_material_adoption_digest=machine_material_adoption_digest)
         phase()
     return {**result,'profile':config,'profileDigest':expected_profile_sha256}
 
@@ -1163,7 +1215,7 @@ def inspect_expanding_registry(expected_profile_sha256, *, normal, review_digest
     from ..integrations.registry_contracts import semantic_contract as sc, maintenance_contract as mc
     from ..extensions.maintenance_interlock_reader import read_latest_interlock, InterlockReservations
     config,root,pins=_successor_inputs(expected_profile_sha256)
-    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+    sc.need(config['sourceWrite'].get('latestPin') is True
             and len({peer_key_digest,frame_key_digest,pins['peerKeyDigest'],pins['frameKeyDigest']})==4,
             'SOURCE_EXPANDING_CHECK_PROFILE_CHANGED')
     _check_owner_readonly_mount(key_root)
@@ -1187,7 +1239,7 @@ def inspect_expanding_registry(expected_profile_sha256, *, normal, review_digest
             cp=enrollment_checkpoint(domain,domain.snapshot())
             review=_pinned_bootstrap_material(evidence_root,'enrollment-review.json',review_digest)
             evidence=_pinned_bootstrap_material(evidence_root,'enrollment-evidence.json',evidence_digest)
-            manual=review['schemaVersion']==2
+            manual=review['schemaVersion'] in (2,3)
             requests=request if manual else [request]
             final=requests[-1]
             sync_binding={**{k:review['proposal'][k] for k in ('number','baseSha','headSha')},
@@ -1225,7 +1277,7 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
     the four additional evidence files through the existing seal helper.
     """
     from .protected_transition import (prepare_expanding_pair, staged_domain,
-        _corrective_snapshot_copy, verify_registry_enrollment_edge, enrollment_checkpoint)
+        _corrective_snapshot_copy, verify_registry_enrollment_edge, enrollment_checkpoint, enrollment_material_names)
     from .release_event_journal import ReleaseEventJournal
     from ..r7_registry_reader_mount import _check_owner_readonly_mount, _seal_bootstrap_material
     from ..integrations.registry.read_contract import private_planner_key
@@ -1237,7 +1289,10 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
 
     config,root,pins=_successor_inputs(expected_profile_sha256)
     auth=first['authorization'];normal=first['normal'];pair=first['pair']
-    sc.need(config['sourceWrite'].get('latestPin') is True and 'enrollment' not in pins
+    sc.need(('enrollment' in pins)==(auth['schemaVersion']==3)
+            and (auth['schemaVersion']!=3 or auth['predecessorEdge']==pins['enrollment']['edge']),
+            'SOURCE_EXPANDING_MATERIAL_PROFILE_CHANGED')
+    sc.need(config['sourceWrite'].get('latestPin') is True
             and len({peer_key_digest,frame_key_digest,pins['peerKeyDigest'],pins['frameKeyDigest']})==4,
             'SOURCE_EXPANDING_MATERIAL_PROFILE_CHANGED')
     journal=ReleaseEventJournal(STATE_PATH,instance_id=config['instanceId'],scope=config['scope'],
@@ -1251,7 +1306,18 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
         'SOURCE_EXPANDING_MATERIAL_EVIDENCE_CHANGED')
     registry_enrollment(enrollment,authority=auth['successorAuthorityDigest'],
         repository=config['scope']['repository'],target=config['sourceWrite']['target'],
-        internal_actor=pins['internalActor'])
+        internal_actor=pins['internalActor'],owner_actor=config['sourceWrite']['ownerActor'])
+    from ..extensions.composite_authority import enrollment_addition_coordinates
+    if auth['schemaVersion']==3:
+        previous_sem,previous_ctx=registry_enrollment(pins['enrollment'],
+            authority=auth['predecessorAuthorityDigest'],repository=config['scope']['repository'],
+            target=config['sourceWrite']['target'],internal_actor=pins['internalActor'],
+            owner_actor=config['sourceWrite']['ownerActor'])
+        next_sem,next_ctx=registry_enrollment(enrollment,authority=auth['successorAuthorityDigest'],
+            repository=config['scope']['repository'],target=config['sourceWrite']['target'],
+            internal_actor=pins['internalActor'],owner_actor=config['sourceWrite']['ownerActor'])
+        enrollment_addition_coordinates(previous_ctx,previous_sem,next_ctx,next_sem,
+            review={'schemaVersion':3,'ownerPrincipal':config['sourceWrite']['ownerActor']})
     _check_owner_readonly_mount(key_root)
     peer=private_planner_key(key_root/'semantic-peer.key',peer_key_digest)
     frame=private_planner_key(key_root/'semantic-frame.key',frame_key_digest)
@@ -1279,7 +1345,8 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
             domain=staged_domain(copy,root,pins);view=domain.snapshot()
             sc.need(domain.protected_pair_begin_readback(pair,actor='owner-release-controller')==first['begin'],
                     'SOURCE_EXPANDING_MATERIAL_STATE_CHANGED')
-            additions=verify_registry_enrollment_edge(enrollment,view,root=evidence_root)
+            additions=verify_registry_enrollment_edge(enrollment,view,root=evidence_root,incoming=True)
+        sc.need(not set(additions)&set(source_pins),'SOURCE_EXPANDING_MATERIAL_HISTORY_CHANGED')
         source_pins.update(additions)
         limits.update({n:MAX_BUNDLE if n.endswith('.bundle') else 262144 for n in additions})
         projected=mc.staged_registry_profile({**config,'semantic':{**pins,'enrollment':enrollment,
@@ -1288,7 +1355,8 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
             handoff=first['phasePlan']['handoff'],staged_record=first['phasePlan']['records'][-1])
         hashes=_seal_bootstrap_material(root,target,limits,source_pins,
             {'profile.json':sc.canonical(projected).encode(),'semantic-peer.key':peer,'semantic-frame.key':frame},
-            verify_only=verify_only,expected_target=expected_target,enrollment_evidence=evidence_root)
+            verify_only=verify_only,expected_target=expected_target,enrollment_evidence=evidence_root,
+            enrollment_additions=enrollment_material_names(enrollment['edge']))
         phase()
     return {'result':'EXPANDING_REGISTRY_FINAL_MATERIAL_ONLY','profile':projected,
             'profileDigest':hashes['profile.json'],'fileHashes':hashes,'deploymentAuthorized':False}

@@ -59,6 +59,55 @@ def run_read(fake):
 
 
 class AutoOwnerSourceTests(unittest.TestCase):
+    def test_stock_typed_context_cannot_be_consumed_by_manual_check(self):
+        import os
+        import subprocess
+        from tempfile import TemporaryDirectory
+        pwsh=os.getenv('FORTIS_ORDINARY_PREPARATION_PWSH')
+        if not pwsh:self.skipTest('explicit isolated PowerShell fixture required')
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'maintenance-fixture.json').write_text('{}')
+            script=r'''
+$ErrorActionPreference='Stop'
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:FORTIS_TEST_STOCK,[ref]$null,[ref]$null)
+$node=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Prepare-SuccessorMaintenanceContext'},$true)
+. ([scriptblock]::Create($node.Extent.Text))
+$ReleaseBase=$env:FORTIS_TEST_ROOT
+$Source=@{runtime=@{runId='fixture'}}
+$Digest='a'*64
+$script:Stored=[pscustomobject]@{intentDigest=$Digest;handoffIntentDigest=$Digest}
+function Read-Private {param($Path) $script:Stored}
+function Write-Private {throw 'UNEXPECTED_MUTATION'}
+function Read-Host {throw 'UNEXPECTED_PROMPT'}
+function State-Helper {throw 'UNEXPECTED_PROJECTION'}
+function Read-OrdinarySuccessorSource {throw 'UNEXPECTED_PROVIDER_READ'}
+function Assert-Failure([scriptblock]$Call,[string]$Expected) {
+    $Caught=$null
+    try {$null=& $Call} catch {$Caught=$_.Exception.Message}
+    if($Caught -cne $Expected){throw "expected $Expected got $Caught"}
+}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest ('b'*64)} 'RELEASE_HANDOFF_INTENT_CHANGED'
+$script:Stored.handoffIntentDigest='b'*64
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_HANDOFF_INTENT_CHANGED'
+$script:Stored=[pscustomobject]@{intentDigest=$Digest}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest $Digest} 'RELEASE_HANDOFF_INTENT_CHANGED'
+# The legacy untyped manual route still reaches its existing pin checks;
+# a matching typed original may likewise proceed to those checks.
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null} 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
+$script:Stored=[pscustomobject]@{intentDigest=$Digest;handoffIntentDigest=$Digest}
+Assert-Failure {Prepare-SuccessorMaintenanceContext $Source $null -HandoffResume -HandoffIntentDigest $Digest} 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
+Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
+'''
+            env={**os.environ,'FORTIS_TEST_ROOT':str(root),
+                 'FORTIS_TEST_STOCK':str(ROOT/'fortis_approvals/deploy/Manage-Integrations.ps1')}
+            r=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-Command',script],
+                env=env,capture_output=True,text=True,timeout=30)
+            self.assertEqual(0,r.returncode,r.stdout+r.stderr)
+            self.assertIn('TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT',r.stdout)
+            self.assertEqual('{}',(root/'maintenance-fixture.json').read_text())
+
     def test_ordinary_preparation_controller_adapter(self):
         import os
         import subprocess
@@ -70,6 +119,30 @@ class AutoOwnerSourceTests(unittest.TestCase):
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)
         self.assertIn('ORDINARY_PREPARE_DTO_MOUNTS_SEQUENCE_PASS',result.stdout)
         self.assertIn('ORDINARY_PREPARE_ROOT_ALIAS_PREWRITE_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARING_ORIGINAL_RESUME_PASS',result.stdout)
+        self.assertIn('TYPED_PHASE_DECLINE_AND_DRIFT_PASS',result.stdout)
+        self.assertIn('STOCK_DURABLE_PHASE_GATE_PASS',result.stdout)
+        self.assertIn('STOCK_PHASE_AUTHORIZATION_BEFORE_ORIGINAL_RECORD_PASS',result.stdout)
+        self.assertIn('STOCK_OFFLINE_MATERIAL_SETTLEMENT_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARATION_AUTHORITY_EFFECT_ORDER_PASS',result.stdout)
+        self.assertIn('FORTIS_SUCCESSOR_ORDINARY_RETURN_SELFTEST_PASS',result.stdout)
+        self.assertIn('ORDINARY_PREPARATION_LIVE_PEER_SCOPE_PASS',result.stdout)
+        self.assertIn('STOCK_RESOURCE_ORIGINAL_READBACK_PASS',result.stdout)
+        material=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+            str(ROOT/'fortis_approvals/tests/machine_material_adoption_fixture.ps1')],
+            cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(material.returncode,0,material.stdout+material.stderr)
+        self.assertIn('BINDING_INHERITANCE_AND_ROLLBACK_PASS',material.stdout)
+        self.assertIn('FROZEN_CHECK_APPLY_BINDING_PASS',material.stdout)
+        self.assertIn('EXACT_ADOPTION_LINEAGE_AND_PAIR_NEGATIVES_PASS',material.stdout)
+        shell=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+            str(ROOT/'fortis_approvals/tests/ordinary_shell_admission_fixture.ps1')],
+            cwd=ROOT,capture_output=True,text=True,timeout=30)
+        self.assertEqual(shell.returncode,0,shell.stdout+shell.stderr)
+        self.assertIn('PROTECTED_PROFILE_CAPABILITY_PASS',shell.stdout)
+        self.assertIn('SHARED_SHELL_PHASE_RESTART_RETURN_INHERITANCE_PASS',shell.stdout)
+
+
         # Compare the actual controller argv against the real loader defaults,
         # not a second literal of the controller's mount destinations.
         from fortis_approvals import powershell_owner_mount as machine
@@ -144,7 +217,7 @@ class AutoOwnerSourceTests(unittest.TestCase):
         self.assertIn("(publisher_profile is not None)==p['publisherMounted']",admission)
         self.assertIn("(machine_shell is not None)==p['machineMounted']",admission)
         self.assertIn('(Image-PublisherMount-Preflight -ImageId $script:Image) -cne (Read-PublisherActivationDigest $Source.runtime)',preview)
-        self.assertIn('(Image-MachinePowerShell-Preflight -ImageId $script:Image) -cne (Read-MachinePowerShellDigest $Source.runtime)',preview)
+        self.assertIn('(Image-MachinePowerShell-Preflight -ImageId $script:Image -Name (Read-MachinePowerShellVolume $Source.runtime)) -cne (Read-MachinePowerShellDigest $Source.runtime)',preview)
         self.assertIn('$EnablePublisherMount -or $script:PublisherActivationVolume -cne (Read-PublisherActivationVolume $SourceForOwnerShell.runtime)',SOURCE)
         self.assertIn('$RegistryCrashRecovery -or $PreserveApprovedRequest -or $EnablePublisherMount -or',SOURCE)
         self.assertNotIn('RELEASE_EXPANDING_PUBLISHER_ACTIVE',SOURCE)
@@ -225,7 +298,11 @@ class AutoOwnerSourceTests(unittest.TestCase):
     def test_ordinary_entrypoint_uses_protected_check_and_exact_stopped_source(self):
         dispatch=SOURCE[ SOURCE.index("if($Report.status -cne 'READY')"): ]
         self.assertLess(dispatch.index('Assert-PairedReleaseProbes $SourceForOwnerShell'),
-                        dispatch.index('Prepare-SuccessorMaintenanceContext $SourceForOwnerShell $OrdinaryCandidate -Report $Report'))
+                        dispatch.index('Invoke-OrdinaryCheck $SourceForOwnerShell $OrdinaryCandidate $Report'))
+        ordinary=SOURCE.split('function Invoke-OrdinaryCheck {',1)[1].split('function Complete-OrdinarySuccessorCheck {',1)[0]
+        self.assertLess(ordinary.index('Assert-Previous-Image-Retained $Source'),
+                        ordinary.index('Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report'))
+        self.assertIn('RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN',ordinary)
         self.assertIn("if(-not $OrdinaryPairRequested){",dispatch)
         self.assertIn("if($Bootstrap289 -and $Action -ceq 'Apply')",dispatch)
         preflight=dispatch.split("Step 'REPO_CLIENT_PREFLIGHT'",1)[1].split("Step 'PREVIOUS_IMAGE_RETENTION_PREFLIGHT'",1)[0]

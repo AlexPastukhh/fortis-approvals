@@ -45,8 +45,11 @@
  <button id="registry-refresh" type="button">Прочитать ревизию</button>
  <pre id="registry-functional-result" role="status" aria-live="polite"></pre>
 </details>
-<div id="semantic-discovery-status" role="status" hidden></div>
 <div class="layout" id="approval-view"><div id="requests" aria-label="Заявки"></div><article id="detail"><p>Выберите заявку.</p></article></div>
+<details id="semantic-discovery-panel" hidden><summary>PR: требуют внимания<span id="semantic-discovery-count" role="status"></span></summary>
+ <div id="semantic-discovery-status"></div>
+</details>
+<p id="semantic-discovery-error" role="status" hidden></p>
 <section id="semantic-registry-view" hidden aria-label="Registry">
  <h2>Registry</h2>
  <p id="semantic-registry-status" role="status">Данные не загружены.</p>

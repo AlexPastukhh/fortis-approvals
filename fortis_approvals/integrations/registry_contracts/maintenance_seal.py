@@ -19,7 +19,7 @@ def require_quiescent_companion(companion):
 def freeze_binding(record, drain, state_receipt, companion, *, expected_registry_digest,
                    expected_state_digest, expected_companion_digest,
                    worker_attestation_digest, preserved_uncertain_ids,
-                   preserved_claimed_ids):
+                   preserved_claimed_ids, handoff_history=None):
     rec=validate_record(record)
     sc.need(rec['phase']=='DRAINING')
     sc.fields(drain,('status','reservations','interlockDigest','registryDigest',
@@ -56,10 +56,32 @@ def freeze_binding(record, drain, state_receipt, companion, *, expected_registry
             and jobs.get('CLAIMED',0)==len(preserved_claimed_ids),
             'MAINTENANCE_WORKER_NOT_QUIESCENT')
     require_quiescent_companion(companion)
-    return {'result':'FREEZE_BINDINGS_MATCH_ONLY','interlockDigest':sc.digest(rec),
+    if handoff_history is not None:
+        _handoff_history(handoff_history)
+    return {**({'handoffHistory':handoff_history} if handoff_history is not None else {}),
+            'result':'FREEZE_BINDINGS_MATCH_ONLY','interlockDigest':sc.digest(rec),
             'registryDigest':expected_registry_digest,'stateReceiptDigest':expected_state_digest,
             'companionDigest':expected_companion_digest,'workerAttestationDigest':worker_attestation_digest,
             'attemptId':rec['attempt']['attemptId'],'restrictionDigest':rec['attempt']['restrictionDigest']}
+
+
+def _handoff_history(proof):
+    sc.fields(proof,('schemaVersion','authorization','preWitnessDigest','postWitnessDigest',
+                     'admissionDigest','approvalIds','suffixDigest','decisionDigest','state'))
+    sc.need(type(proof['schemaVersion']) is int and proof['schemaVersion']==1
+            and proof['state']=='EXECUTED','MAINTENANCE_HANDOFF_HISTORY_CHANGED')
+    for k in ('preWitnessDigest','postWitnessDigest','admissionDigest','suffixDigest','decisionDigest'):
+        sc.hex_id(proof[k],64)
+    auth=proof['authorization']
+    sc.fields(auth,('job','manifest','owner','actor','approvalId','admissionDigest','decisionDigest')+
+                  (('handoffProof',) if 'handoffProof' in auth else ())+
+                  (('effectProof',) if 'effectProof' in auth else ()))
+    ids=proof['approvalIds']
+    sc.need(type(ids) is list and 0<len(ids)<=10000 and len(set(ids))==len(ids)
+            and ids[-1]==auth['approvalId']
+            and proof['admissionDigest']==auth['admissionDigest']
+            and proof['decisionDigest']==auth['decisionDigest'],'MAINTENANCE_HANDOFF_HISTORY_CHANGED')
+    for ident in ids:sc.uuid_id(ident)
 
 
 def checked_transitions(check, draining):
@@ -79,10 +101,14 @@ def checked_transitions(check, draining):
 
 
 def verify_apply_binding(check, draining, frozen, current, state_receipt, companion, *,
-                         expected_registry_digest, worker_attestation_digest):
+                         expected_registry_digest, worker_attestation_digest, handoff_history=None):
     """Verify the original Check seal against the current protected phase."""
     sc.fields(check, ('result','interlockDigest','registryDigest','stateReceiptDigest',
-                      'companionDigest','workerAttestationDigest','attemptId','restrictionDigest'))
+                      'companionDigest','workerAttestationDigest','attemptId','restrictionDigest')
+              +(('handoffHistory',) if handoff_history is not None else ()))
+    if handoff_history is not None:
+        _handoff_history(handoff_history)
+        sc.need(check['handoffHistory']==handoff_history,'MAINTENANCE_HANDOFF_HISTORY_CHANGED')
     expected=checked_transitions(check,draining)
     sc.need(validate_record(frozen)==expected['frozen'] and validate_record(current)==expected['checked']
             and check['registryDigest']==expected_registry_digest
@@ -133,7 +159,7 @@ def _ordinary_chain(intent, begin, check, source_receipt, stop):
     The host independently verifies container exclusion and the original
     Check/Apply record hashes. This projection does not authorize either.
     """
-    from .maintenance_contract import ordinary_pair_intent, paired_draining_record, matching_holds
+    from .maintenance_contract import ordinary_pair_intent, paired_draining_record, matching_holds, ordinary_begin_recorded_at
     pair=ordinary_pair_intent(intent)
     auth=intent['authorization']
     sc.fields(begin,('result','intentDigest','pair','receipts','checkpoint','holdSnapshot','draining','registryDigest'))
@@ -141,11 +167,18 @@ def _ordinary_chain(intent, begin, check, source_receipt, stop):
             and begin['intentDigest']==sc.digest(intent) and begin['pair']==pair
             and begin['registryDigest']==sc.digest(begin['holdSnapshot'])
             and begin['draining']==paired_draining_record(intent['normal'],pair,begin['receipts'],
-                begin['holdSnapshot'],target_generation=auth['targetGeneration'],recorded_at=auth['recordedAt'])
+                begin['holdSnapshot'],target_generation=auth['targetGeneration'],recorded_at=ordinary_begin_recorded_at(intent,check.get('handoffHistory',{}).get('authorization')))
             and begin['checkpoint']['snapshotRevision']==begin['holdSnapshot']['snapshotRevision']
             and begin['checkpoint']['eventDigest']==begin['holdSnapshot']['eventDigest']
             and all(begin['checkpoint'][k]==pair['checkpoint'][k] for k in ('sourceCursor','sourceRevision','profileDigest')),
             'MAINTENANCE_ORDINARY_HANDOVER_CHANGED')
+    if 'handoffHistory' in check:
+        proof=check['handoffHistory'];_handoff_history(proof)
+        from ...extensions.ordinary_handoff_readback import resolve_launch_context
+        handoff_auth=proof['authorization']
+        resolve_launch_context(handoff_auth['job'],handoff_auth['manifest'],intent)
+        sc.need(proof['preWitnessDigest']==intent['compatibility']['gateway']['companion']['authorityWitnessDigest'],
+                'MAINTENANCE_HANDOFF_HISTORY_CHANGED')
     transitions=checked_transitions(check,begin['draining'])
     checked=transitions['checked']
     prepared={k:stop[k] for k in ('sourceRecordDigest','checkedRecordDigest','targetImageId')}

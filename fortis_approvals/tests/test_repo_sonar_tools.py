@@ -60,6 +60,50 @@ class RepoSonarToolsTransportTests(unittest.TestCase):
                 tool, target=target, grant_path=self.grant,
                 certificate_path=self.cert, transport=opener, **kwargs)
 
+    def test_exact_maintenance_denials_are_distinct_and_not_retried(self):
+        from fortis_approvals.clients.gateway_transport import GatewayTransport
+        from urllib.error import HTTPError
+        from io import BytesIO
+        from unittest.mock import Mock
+        import uuid
+        ident=str(uuid.uuid4())
+        for body,expected in (
+            (b'{"error":"RELEASE_MAINTENANCE"}','RELEASE_MAINTENANCE'),
+            (b'{"error":"MAINTENANCE_STATE_UNKNOWN"}','MAINTENANCE_STATE_UNKNOWN'),
+            (b'{"error":"POLICY_DENIED"}','POLICY_DENIED'),
+            (b'{"error":"RELEASE_MAINTENANCE","secret":"not-public"}','FORTIS_HTTP_403'),
+            (b'{"error":"POLICY_DENIED","error":"RELEASE_MAINTENANCE"}','FORTIS_HTTP_403')):
+            with self.subTest(expected=expected):
+                opener=Mock()
+                opener.open.side_effect=HTTPError('http://127.0.0.1:8080',403,'fixture',{},BytesIO(body))
+                client=GatewayTransport(endpoint='http://127.0.0.1:8080',grant_path=self.grant,
+                    certificate_path=self.cert,opener=opener)
+                with self.assertRaisesRegex(Denied,'^'+expected+'$') as failure:
+                    client.post('/v1/reads',{'requestId':ident})
+                opener.open.assert_called_once()
+                if expected=='RELEASE_MAINTENANCE':
+                    self.assertEqual(failure.exception.next_action['requestId'],ident)
+                    self.assertTrue(failure.exception.next_action['continueIndependentWork'])
+                    self.assertFalse(failure.exception.next_action['retryEffect'])
+
+    def test_pre_delegate_marker_only_proves_mutating_submit(self):
+        from fortis_approvals.clients.gateway_transport import GatewayTransport
+        from urllib.error import HTTPError
+        from io import BytesIO
+        from unittest.mock import Mock
+        import uuid
+        from fortis_approvals.workflow.client import WorkflowTransport
+        for path,proven in (('/v1/actions',True),('/v1/workspace/submit',True),
+                            ('/v1/workspace/claim',False)):
+            opener=Mock()
+            opener.open.side_effect=HTTPError('http://127.0.0.1:8080',403,'fixture',
+                {'X-Fortis-Admission':'MAINTENANCE_PRE_DELEGATE'},BytesIO(b'{"error":"RELEASE_MAINTENANCE"}'))
+            client=WorkflowTransport(endpoint='http://127.0.0.1:8080',grant_path=self.grant,
+                certificate_path=self.cert,opener=opener)
+            with self.assertRaisesRegex(Denied,'RELEASE_MAINTENANCE') as failure:
+                client.post(path,{'requestId':str(uuid.uuid4())})
+            self.assertEqual(getattr(failure.exception,'maintenance_pre_delegate',False),proven)
+
     def test_primary_endpoint_is_pinned_without_test_exception(self):
         from fortis_approvals.clients.gateway_transport import GatewayTransport, DEFAULT_ENDPOINT
         self.assertEqual(DEFAULT_ENDPOINT,'https://host.docker.internal:19204')

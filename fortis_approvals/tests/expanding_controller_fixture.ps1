@@ -10,10 +10,11 @@ if(-not $metadataNode){throw 'METADATA_GUARD_MISSING'}
 $script:FixtureConfig=Get-Content -Raw -LiteralPath $FixturePath|ConvertFrom-Json
 $ReleaseBase=$script:FixtureConfig.root;$script:RecordPath=$script:FixtureConfig.attempt;$AttemptPointer=$script:FixtureConfig.pointer;$script:Image=$script:FixtureConfig.image
 $script:PreserveApprovedRequest=$false
+$MachineMaterialAdoptionRecord='';$MachineMaterialAdoptionSha256=''
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot '../deploy/Manage-Integrations.ps1'),[ref]$null,[ref]$null)
 $names=@('Test-Release-Json-Key','Get-Release-Json-ChildScope','ConvertTo-BoundedReleaseValue','Get-BoundedReleaseTree',
 'Compare-BoundedReleaseTree','Sort-ExpandingTree','Same-ExpandingJson','Same-Json','Copy-BoundedReleaseJson',
-'Read-OrdinarySuccessorSource','Read-ExpandingCompatibility','Read-BootstrapFrozenIntent','Read-ExpandingFrozenIntent','Read-ExpandingStoppedPair','Seal-ExpandingFinalProfiles',
+'Read-MachinePowerShellBinding','Assert-MachinePowerShellBindingEqual','Assert-ReviewedMachineMaterialInput','Assert-ExpandingMachineMaterialBinding','Read-ReleaseHandoffFlag','Read-OrdinaryCompleteSourceRecord','Read-OrdinarySuccessorSource','Read-ExpandingCompatibility','Read-BootstrapFrozenIntent','Read-ExpandingFrozenIntent','Read-ExpandingStoppedPair','Seal-ExpandingFinalProfiles',
 'Publish-ExpandingFrozenPhases','Prepare-ExpandingFrozenPair','Invoke-ExpandingRegistryHelper','Invoke-ExpandingGatewayMaterial',
 'Read-ExpandingGatewayReturnProof','Read-ExpandingFenceRow','Get-ExpandingCancellationProof','Restore-ExpandingSourcePair',
 'Publish-SuccessorLatestInterlock','Publish-SuccessorInterlock','Read-SuccessorPublication','Test-SuccessorLatestDelivery',
@@ -66,7 +67,7 @@ function Image-Registry-Source-Digest($ImageId){if($ImageId -cne $script:Fixture
 function Row($Id,$Name,$Image,$Volume,$Status,$Restart,$AttemptId=''){
     [pscustomobject]@{Id=$Id;Name=$Name;Image=$Image;State=[pscustomobject]@{Status=$Status;StartedAt='0001-01-01T00:00:00Z';Health=@{Status='healthy'}};
         HostConfig=[pscustomobject]@{RestartPolicy=[pscustomobject]@{Name=$Restart;MaximumRetryCount=0}};
-        Config=[pscustomobject]@{Labels=[pscustomobject]@{'io.fortis.bootstrap-attempt'=$AttemptId;'org.opencontainers.image.revision'='a15358777a5a240ebe570baab43e26e31d6f3a46'}};
+        Config=[pscustomobject]@{Labels=[pscustomobject]@{'io.fortis.bootstrap-attempt'=$AttemptId;'org.opencontainers.image.revision'=$script:FixtureConfig.oldCommit}};
         Mounts=@([pscustomobject]@{Name=$Volume;Type='volume';RW=$true})}
 }
 $script:Rows=@{}
@@ -80,7 +81,7 @@ function Docker-Json($Arguments){
         return @{Labels=@{'io.fortis.primary-backup'=$script:R.runtime.runId}}
     }
     $image=$Arguments[-1]
-    $commit=if($image -ceq $script:FixtureConfig.source.runtime.image){'a15358777a5a240ebe570baab43e26e31d6f3a46'}else{$script:RetrySourceSha}
+    $commit=if($image -ceq $script:FixtureConfig.source.runtime.image){$script:FixtureConfig.oldCommit}else{$script:RetrySourceSha}
     [pscustomobject]@{Id=$image;Os='linux';Architecture='amd64';Config=[pscustomobject]@{User='20002:20002';Entrypoint=@();Labels=[pscustomobject]@{'org.opencontainers.image.revision'=$commit}}}
 }
 function Receipt($Volume,[switch]$Exact,[switch]$ExactClaimed,[switch]$ExactApproved){Rpc @{kind='receipt';volume=$Volume}}
@@ -214,6 +215,7 @@ if($script:FixtureConfig.forward){
     $null=Read-OrdinarySuccessorSource $src
     Write-Host 'LINKED_FORWARD_CONTROLLER_NORMAL_PASS'
     $Next=Rpc @{kind='prepare_next'}
+    if($Next.nextEpoch){return}
     $script:FixtureConfig.volumes=$Next.volumes
     $script:Image='sha256:'+('c'*64)
     $SuccessorRegistryImage='sha256:'+('d'*64)

@@ -48,10 +48,10 @@ def rootpin(path):return dict(device=path.stat().st_dev,inode=path.stat().st_ino
 def read(path):return json.loads(path.read_text())
 
 def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior_pin,
-             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False,manual_edges=0):
-    root=lin.root/'linked';root.mkdir(mode=0o700)
+             *,core,gateway_root,gateway_profile,old_composition,new_source,old_peer,validator,forward=False,manual_edges=0,next_epoch=None,prior_run=None,base_previous_scope=None,base_predecessor=None,compile_replay=None):
+    root=lin.root/('linked-v3' if prior_run else 'linked');root.mkdir(mode=0o700)
     from fortis_approvals.tests.test_registry_source_lineage import original_298_source
-    old_checkout=original_298_source(root/'original-298-source')
+    old_checkout=original_298_source(root/'original-298-source') if prior_run is None else None
     # The fixture profile binds both independently exercised components to
     # one real journal and Core. No stored authority value is replaced.
     old_g=root/'old-g';shutil.copytree(gateway_root,old_g)
@@ -74,9 +74,15 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     old_r_pin=put(old_r/'profile.json',cfg)
     old=ProtectedRegistrySuccessor(old_composition,source_digest=gp['gatewaySourceDigest'])
     old_sem=old.semantic.metadata()['grants'];ctx=old.context.metadata()['grants']
-    row=next(r for r in old_sem if r['service']=='registry' and r['operation']=='get_component')
-    addition=next({**row,'subject':s} for s in lin.subjects if {**row,'subject':s} not in old_sem)
-    sem=old_sem+[addition]
+    if prior_run is None:
+        row=next(r for r in old_sem if r['service']=='registry' and r['operation']=='get_component')
+        addition=next({**row,'subject':s} for s in lin.subjects if {**row,'subject':s} not in old_sem)
+        sem=old_sem+[addition]
+    else:
+        test.assertEqual(old_composition['target'],'fortis-approvals')
+        sem=old_sem+[{'actor':old_composition['ownerPrincipal'],'service':'release','operation':op,
+                      'target':'fortis-approvals','subject':{'repository':cfg['scope']['repository']}}
+                     for op in ('check_ordinary','read_handoff')]
     def pin(rows):return sc.digest({'schemaVersion':1,'sourceDigest':new_source,'grants':sorted(rows,key=sc.canonical)})
     next_c=ContextEnrollment.from_reviewed_rows(ctx,source_digest=new_source,expected_digest=pin(ctx))
     next_s=SemanticEnrollment(sem,source_digest=new_source,expected_digest=pin(sem))
@@ -84,13 +90,20 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         'choices':[[list(k),sorted(v)] for k,v in sorted(core.authority.choices.items())],
         'scope':core.authority.scope_binding}
     successor=project_enrollment_review_authority(admission,expected_predecessor_digest=core.authority.sha,
-        previous_context=old.context,previous_semantic=old.semantic,enrollment=next_c,semantic=next_s)
+        previous_context=old.context,previous_semantic=old.semantic,enrollment=next_c,semantic=next_s,
+        review={'schemaVersion':3,'ownerPrincipal':old_composition['ownerPrincipal']} if prior_run else None)
     witness=snapshot(core,lambda db:authority_witness(core,db))
     companion=sc.digest(snapshot(core,inspect_companion))
     history=snapshot(core,lambda db:ReviewedHistory(core,db,expected_witness_digest=sc.digest(witness)))
     v=OrphanedClaimStateTests();v.setUp();test.addCleanup(v.doCleanups)
     gs,gt=v.source,v.target
-    with sqlite3.connect(gs/'private/native-git/workflow.sqlite') as db:db.execute('DELETE FROM jobs')
+    if prior_run is None:
+        with sqlite3.connect(gs/'private/native-git/workflow.sqlite') as db:db.execute('DELETE FROM jobs')
+    else:
+        # Preserve the actual first delivered source, including sync receipts
+        # and policy history. The fixture volume itself remains isolated.
+        shutil.rmtree(gs)
+        shutil.copytree(prior_run['state'],gs)
     ident=dict(uid=os.geteuid(),gid=os.getegid())
     original=lin.store
     checkpoint=pt.enrollment_checkpoint(lin.domain,baseline)
@@ -98,16 +111,17 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     # test_enrollment_edge_on_completed_298_format_clone, no fake live facts.
     from test_native_workflow import git
     fx=lin._linked_sync_git
-    test.assertEqual(req['proposal']['baseSha'],fx.base)
+    test.assertEqual(req['proposal']['baseSha'],git(fx.primary,'rev-parse','HEAD'))
     local_seed=fx.root/'seed'
     impact={'fixture':'provider Git boundary'}
     edges=[];bundles={};provider_prs={}
-    base=fx.base
+    base=req['proposal']['baseSha']
     for index in range(manual_edges or 1):
         p,o=copy.deepcopy(req['proposal']),copy.deepcopy(req['observation'])
         task='registry-ordinary-release-ready-20261130' if index==0 else f'manual-delivery-fixture-{index+1}'
-        merged_at=2001+index
-        p.update(number=p['number']+index,baseSha=base,expectedSourceRevision=baseline['sourceRevision']+index)
+        if prior_run:task='fixture-release-handoff-epoch-'+str(index)
+        merged_at=(3001 if prior_run else 2001)+index
+        p.update(number=(301 if next_epoch else p['number'])+index,baseSha=base,expectedSourceRevision=baseline['sourceRevision']+index)
         git(local_seed,'checkout','-b','task/'+task)
         (local_seed/'enrollment.txt').write_text(f'isolated enrollment edge {index}\n')
         git(local_seed,'add','enrollment.txt')
@@ -236,25 +250,27 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         history=snapshot(core,lambda db:ReviewedHistory(core,db,expected_witness_digest=sc.digest(witness)))
     final=edges[-1];p,o=final['proposal'],final['observation'];merge=o['mergeSha']
     bundle_sha=put(evroot/'enrollment-main.bundle',bundles[merge].read_bytes())
-    review=dict(schemaVersion=2 if manual_edges else 1,checkpoint=checkpoint,proposal=p,task=final['task'],
+    review=dict(schemaVersion=3 if prior_run else 2 if manual_edges else 1,checkpoint=checkpoint,proposal=p,task=final['task'],
         actionRevision='5'*40,predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor),
         contextDigest=pin(ctx),semanticDigest=pin(sem),authorityWitnessDigest=sc.digest(witness))
     delivery=dict(edges=edges,bundleSha256=bundle_sha)
     if manual_edges:review['deliveryDigest']=sc.digest(delivery)
+    if prior_run:review.update(ownerPrincipal=old_composition['ownerPrincipal'],predecessorEdge=old_composition['enrollmentEdge'])
     version=review['schemaVersion']
     review['ownerReviewProofDigest']=put(evroot/'enrollment-owner-review.json',dict(schema=f'fortis-registry-enrollment-edge-v{version}',
         decision='APPROVE_EXACT_ENROLLMENT_EDGE',reviewContentDigest=sc.digest(review),reviewedAt=final['mergedAt']+1 if manual_edges else 2000))
     revpin=put(evroot/'enrollment-review.json',review)
-    evidence=dict(schemaVersion=2,reviewDigest=revpin,delivery=delivery) if manual_edges else dict(schemaVersion=1,
+    evidence=dict(schemaVersion=version,reviewDigest=revpin,delivery=delivery) if manual_edges else dict(schemaVersion=1,
         reviewDigest=revpin,observation=o,ci=final['ci'],body=final['body'],bundleSha256=bundle_sha,
         ownerMergeBase64=final['ownerMergeBase64'],mergedAt=final['mergedAt'])
     evpin=put(evroot/'enrollment-evidence.json',evidence)
     receipt=h.inspect_state(gs,github=True,native=True,**ident)
     en=dict(sourceDigest=new_source,semantic=sem,semanticDigest=pin(sem),context=ctx,contextDigest=pin(ctx),authorityDigest=sc.digest(successor))
     keys=root/'keys';keys.mkdir(mode=0o700)
-    for n,data in [('semantic-peer.key',b'j'*32),('planner.key',b'j'*32),('semantic-frame.key',b'k'*32)]:put(keys/n,data)
+    peer_bytes=b'm'*32 if prior_run else b'j'*32;frame_bytes=b'n'*32 if prior_run else b'k'*32
+    for n,data in [('semantic-peer.key',peer_bytes),('planner.key',peer_bytes),('semantic-frame.key',frame_bytes)]:put(keys/n,data)
     spec=dict(schema='fortis-first-enrollment-input-v2',reviewDigest=revpin,evidenceDigest=evpin,authorityWitness=witness,
-        companionDigest=companion,peerKeyDigest=sha(b'j'*32),frameKeyDigest=sha(b'k'*32),enrollment=en)
+        companionDigest=companion,peerKeyDigest=sha(peer_bytes),frameKeyDigest=sha(frame_bytes),enrollment=en)
     roots={k:root/k for k in ('state','registry','gateway','backup','validator','socket','delivery')}
     for path in roots.values():path.mkdir(mode=0o700)
     # Validator proof is real Git elsewhere; here bind exact fixture mount.
@@ -285,10 +301,11 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
     source_pointer=root/'current.json';put(source_pointer,dict(record=str(source_record)))
     spec_path=root/'enrollment-input.json';input_hash=put(spec_path,spec)
     spec={**spec,'deliverySync':sync}
-    auth=dict(schemaVersion=2,deliveryWitnessDigest=sc.digest(sync['witness']),attemptId=uid(),sourceRecordDigest=source_hash.lower(),targetNonce=new_nonce,targetGeneration='9'*64,
-        recordedAt=2002,normalDigest=sc.digest(normal),originalCheckpoint=checkpoint,gatewayReceiptDigest=sc.digest(receipt),
+    auth=dict(schemaVersion=3 if prior_run else 2,deliveryWitnessDigest=sc.digest(sync['witness']),attemptId=uid(),sourceRecordDigest=source_hash.lower(),targetNonce=new_nonce,targetGeneration=('8' if prior_run else '9')*64,
+        recordedAt=(3002 if prior_run else 2002),normalDigest=sc.digest(normal),originalCheckpoint=checkpoint,gatewayReceiptDigest=sc.digest(receipt),
         reviewDigest=revpin,evidenceDigest=evpin,authorityWitnessDigest=sc.digest(witness),
         predecessorAuthorityDigest=core.authority.sha,successorAuthorityDigest=sc.digest(successor))
+    if prior_run:auth['predecessorEdge']=old_composition['enrollmentEdge']
     def phase(**kw):
         a=mc.validate_record(read(inter/'record.json'));b=read(latest/'record.json')
         assert a['registryInstanceId']==kw['instance_id'] and a['scopeDigest']==kw['scope_digest'] and a['generation']==kw['generation']
@@ -305,7 +322,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         from fortis_approvals.integrations.registry_contracts import transition_contract as tr
         from fortis_approvals.r7_unified_server import _installed_policy_source_digest
         import fortis_approvals.r7_unified_server as server
-        st.enter_context(patch.object(tr,'ENROLLMENT_BASE',baseline['sourceCursor']))
+        if not prior_run:st.enter_context(patch.object(tr,'ENROLLMENT_BASE',baseline['sourceCursor']))
         st.enter_context(patch.object(pt,'_verify_git',return_value=impact))
         if manual_edges:
             # Keep the actual manual batch validation and bundle import; only
@@ -320,6 +337,51 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         st.enter_context(patch.object(mount,'GatewayRegistryUnixCandidateRead',side_effect=lambda **_:copy.copy(old_peer)))
         st.enter_context(patch.object(ir.InterlockReservations,'exclusive',return_value=nullcontext(True)))
         st.enter_context(patch.object(server,'_installed_policy_source_digest',return_value=new_source))
+        if prior_run:
+            linked_reader,_,_=mount._load_sealed_registry_reader(old_g,old_nonce,gp['gatewaySourceDigest'])
+            replayed=compile_replay(linked_reader,gs/'private/approvals.sqlite',core.authority.sha)
+            test.assertEqual(replayed,admission)
+            print('LINKED_V3_STOCK_INCUMBENT_ADMISSION_REPLAY_PASS',flush=True)
+            projected=mount.preview_expanding_gateway_authority(incumbent_nonce=old_nonce,
+                incumbent_source_digest=gp['gatewaySourceDigest'],incumbent_profile_digest=old_g_pin,
+                incumbent_admission=admission,enrollment={k:v for k,v in en.items() if k!='authorityDigest'},
+                new_source_digest=new_source,incumbent_core=gs/'private/approvals.sqlite',normal=normal,root=old_g)
+            test.assertEqual(projected['successorAuthorityDigest'],sc.digest(successor))
+            test.assertEqual(projected['authorityWitness'],witness)
+            preview_spec={'schema':'fortis-first-enrollment-preview-v2','proposal':p,
+                'ci':final['ci'],'body':final['body'],'actionRevision':review['actionRevision'],
+                'headBundleDigest':bundle_sha,'delivery':delivery,'incumbentAdmission':admission,
+                'enrollment':{k:v for k,v in en.items() if k!='authorityDigest'},
+                'peerKeyDigest':spec['peerKeyDigest'],'frameKeyDigest':spec['frameKeyDigest']}
+            preview_root=root/'preview';preview_root.mkdir(mode=0o700)
+            put(preview_root/'enrollment-head.bundle',bundles[merge].read_bytes())
+            preview=boot.preview_expanding_registry(old_r_pin,normal=normal,spec=preview_spec,
+                gateway={**projected,'root':str(old_g)},evidence_root=preview_root,key_root=keys)
+            test.assertEqual(preview['reviewContent'],{k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
+            test.assertFalse(preview['deploymentAuthorized'])
+            for changes in ({'predecessorEdge':{**review['predecessorEdge'],'reviewDigest':'0'*64}},
+                            {'ownerPrincipal':'unreviewed-owner'}):
+                bad={**review,**changes}
+                # Wrong epoch pin is rejected before use of its evidence.
+                with test.assertRaises(Denied):
+                    pt.reviewed_enrollment_edge(evroot,cfg,lin.domain,
+                        review_digest=sc.digest(bad),evidence_digest=evpin)
+            material_pin='9'*64
+            bound=boot.preview_expanding_registry(old_r_pin,normal=normal,spec=preview_spec,
+                gateway={**projected,'root':str(old_g)},evidence_root=preview_root,key_root=keys,
+                machine_material_adoption_digest=material_pin)
+            self_review=bound['reviewContent']
+            test.assertEqual(self_review,{**preview['reviewContent'],'machineMaterialAdoptionDigest':material_pin})
+            test.assertEqual(bound['reviewContentDigest'],sc.digest(self_review))
+            proof=dict(schema='fortis-registry-enrollment-edge-v3',decision='APPROVE_EXACT_ENROLLMENT_EDGE',
+                       reviewContentDigest=bound['reviewContentDigest'],reviewedAt=final['mergedAt']+1)
+            pt._enrollment_owner_decision(self_review,{'delivery':delivery},proof)
+            for changed in ({k:v for k,v in self_review.items() if k!='machineMaterialAdoptionDigest'},
+                            {**self_review,'machineMaterialAdoptionDigest':'8'*64}):
+                with test.assertRaises(Denied):
+                    pt._enrollment_owner_decision(changed,{'delivery':delivery},proof)
+            print('LINKED_V3_MACHINE_MATERIAL_REVIEW_PASS',flush=True)
+            print('LINKED_V3_STOCK_PREVIEW_PASS',flush=True)
         registry_check=boot.inspect_expanding_registry(old_r_pin,normal=normal,review_digest=revpin,
             evidence_digest=evpin,source_sha=merge,gateway_receipt=receipt,evidence_root=evroot,key_root=keys,
             peer_key_digest=spec['peerKeyDigest'],frame_key_digest=spec['frameKeyDigest'])
@@ -370,6 +432,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             'fortis-r7-maintenance-interlock-v3':inter,'fortis-r7-maintenance-anchor-v3':latest}
         lost=set()
         state_calls=[]
+        state_writes=[]
         if forward:
             backup_gateway=root/'gateway-backup';backup_gateway.mkdir(mode=0o700)
             volumes['fortis-gateway-backup-'+new_run]=backup_gateway
@@ -399,6 +462,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                 lost.add(value['mode']);raise OSError('LINKED_LOST_'+value['mode'].upper())
             return result
         next_context={}
+        staged_core={}
         def prepare_next():
             final=read(inter/'record.json')
             test.assertEqual(final['phase'],'NORMAL')
@@ -419,15 +483,19 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             if manual_edges:
                 new_rows=sorted((v for k,v in accounted.items() if k not in baseline['sourceOperations']),key=lambda v:v[1]['sourceRevision'])
                 test.assertEqual(len(new_rows),manual_edges)
-                test.assertTrue(all(v[1]['schemaVersion']==5 for v in new_rows))
+                test.assertTrue(all(v[1]['schemaVersion']==(6 if prior_run else 5) for v in new_rows))
                 test.assertEqual(new_rows[-1][1]['requestDigest'],registry_check['requestDigest'])
             print('LINKED_FORWARD_NORMAL_JOURNAL_PASS',flush=True)
+            if next_epoch:
+                next_context.update(final=final,domain=target_domain,view=target_domain.snapshot(),
+                    registry=rcfg,core=staged_core['core'],state=gt,verified=True)
+                return {'nextEpoch':True}
             # A new ordinary edge, not a repeat of the just-installed Desired.
             # Provider/owner approval is an explicit isolated input; the real
             # journal validates and appends the exact source request.
             targets=[{'subject':subject,'actions':['image-rebuild']} for subject in lin.subjects[:2]]
             with patch.object(lin,'domain',target_domain):
-                next_req=lin.merge(number=p['number']+1,targets=targets)
+                next_req=lin.merge(number=max(row[0]['proposal']['number'] for row in accounted.values())+1,targets=targets)
             git(local_seed,'checkout','-b','task/fixture-next-ordinary')
             (local_seed/'ordinary.txt').write_text('next ordinary release\n')
             git(local_seed,'add','ordinary.txt')
@@ -568,7 +636,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                     result=mount.reviewed_successor_delivery(expected_release_nonce=pg['releaseNonce'],
                         expected_source_digest=pg['gatewaySourceDigest'],expected_interlock_digest=msg['digest'],
                         incumbent_core=gs/'private/approvals.sqlite' if msg.get('incumbent',is_new) else None,root=gwroot)
-                    if not is_new:
+                    if not is_new and not prior_run:
                         old_code="""
 import json,sys
 from unittest.mock import patch
@@ -594,32 +662,59 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             if kind=='stage_core':
                 h.clone_state(gs,gt,github=True,native=True,**ident)
                 adapter=copy.copy(core.adapters['registry'])
+                base=prior_run['base'] if prior_run else None
                 candidate=CompositeUnifiedCore(gt/'private/approvals.sqlite',adapters={**core.adapters,'registry':adapter},
-                    policies=dict(core.policies),authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core.policy_version)
+                    policies=dict(base.baseline if base else core.policies),authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core._baseline_policy_version)
                 adapter.core=candidate;candidate.bind_maintenance(core._gate())
                 exp=ReviewedEnrollmentAddition(previous_context=old.context,previous_semantic=old.semantic,review=review,expected_digest=revpin)
                 sealed=read(roots['gateway']/'policy-history.json')
                 evidence=ReviewedHistoryEvidence(sealed,expected_digest=sc.digest(sealed))
-                actual_history=snapshot(candidate,lambda db:evidence.restore(candidate,db,current=core.authority,
-                    previous_scope=None,predecessor=None,prior_history=history))
+                def restore(target):
+                    if not prior_run:
+                        return snapshot(target,lambda db:evidence.restore(target,db,current=core.authority,
+                            previous_scope=None,predecessor=None,prior_history=history))
+                    from fortis_approvals.extensions.owner_policy_engine_v2 import PolicyAdmission
+                    current=PolicyAdmission(target,dict(base.choices),scope_binding=base.scope_binding)
+                    actual,choices,scope=snapshot(target,lambda db:evidence.restore_enrollment(target,db,
+                        current=current,previous_scope=base_previous_scope,predecessor=base_predecessor))
+                    test.assertEqual(actual.incumbent.sha,core.authority.sha)
+                    test.assertEqual(choices,dict(core.authority.choices))
+                    return actual
+                actual_history=restore(candidate)
+                choices={tuple(k):set(v) for k,v in successor['choices']}
+                for k,v in successor['baseline']:
+                    if tuple(k) not in candidate.policies:
+                        test.assertEqual(v,'DENY');candidate.policies[tuple(k)]=v
                 candidate.install_reviewed(history=actual_history,enrollment=next_c,semantic_enrollment=next_s,
-                    choices=dict(core.authority.choices),scope_binding=successor['scope'],expected_predecessor_digest=core.authority.sha,
+                    choices=choices,scope_binding=successor['scope'],expected_predecessor_digest=core.authority.sha,
                     expected_successor_digest=sc.digest(successor),expected_companion_digest=companion,transition=True,expansion=exp)
                 staged=snapshot(candidate,lambda db:evidence.verify_successor_storage(db,sc.digest(successor),release_active=False))
                 # Real second startup of the already-staged epoch, not another install.
                 adapter2=copy.copy(core.adapters['registry'])
                 reopened=CompositeUnifiedCore(gt/'private/approvals.sqlite',
-                    adapters={**core.adapters,'registry':adapter2},policies=dict(core.policies),
-                    authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core.policy_version)
+                    adapters={**core.adapters,'registry':adapter2},policies=dict(base.baseline if base else core.policies),
+                    authenticator=core.auth,owner_verifier=core.owner_verifier,policy_version=core._baseline_policy_version)
                 adapter2.core=reopened;reopened.bind_maintenance(core._gate())
-                restored=snapshot(reopened,lambda db:evidence.restore(reopened,db,current=core.authority,
-                    previous_scope=None,predecessor=None,prior_history=history))
+                restored=restore(reopened)
+                for k,v in successor['baseline']:
+                    if tuple(k) not in reopened.policies:reopened.policies[tuple(k)]=v
                 reopened.install_reviewed(history=restored,enrollment=next_c,semantic_enrollment=next_s,
-                    choices=dict(core.authority.choices),scope_binding=successor['scope'],
+                    choices=choices,scope_binding=successor['scope'],
                     expected_predecessor_digest=core.authority.sha,expected_successor_digest=sc.digest(successor),
                     expected_companion_digest=companion,transition=True,expansion=exp)
                 test.assertEqual(snapshot(reopened,lambda db:evidence.verify_successor_storage(
                     db,sc.digest(successor),release_active=False)),staged)
+                staged_core['core']=reopened
+                if prior_run:
+                    from fortis_approvals.integrations.registry_contracts.semantic_wire import enrollment_choices
+                    for op in ('check_ordinary','read_handoff'):
+                        k=(old_composition['ownerPrincipal'],'release',op,'fortis-approvals')
+                        test.assertEqual(reopened.authority.choices[k],enrollment_choices(k))
+                        test.assertEqual(reopened.authority.baseline[k],'DENY')
+                    test.assertEqual({k:v for k,v in reopened.authority.choices.items() if k in core.authority.choices},
+                                     dict(core.authority.choices))
+                    test.assertEqual(len(reopened.authority.choices),len(core.authority.choices)+2)
+                    print('LINKED_V3_EXACT_CHOICES_AND_DEFAULT_DENY_PASS',flush=True)
                 print('LINKED_STAGED_EPOCH_REOPEN_PASS',flush=True)
                 return h.inspect_state(gt,github=True,native=True,**ident)
             if kind=='effect':
@@ -747,12 +842,14 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     verify=value['verifyOnly']
                     test.assertEqual(writable,set() if verify else {mounts['/state-target']})
                     state_calls.append(verify)
+                    if not verify:state_writes.append(mounts['/state-target'])
                     if not verify and state_calls==[False]:
                         raise OSError('LINKED_LOST_STATE_ACK')
                 return actual
         fixture=dict(forward=forward,root=str(root),source=source,check=str(check_path),checkHash=check_hash,attempt=str(attempt_path),
             pointer=str(pointer),primary=str(primary),sourcePointer=str(source_pointer),image=gimage,registryImage=rimage,oldRegistryImage='sha256:'+'2'*64,
             oldNonce=old_nonce,newNonce=new_nonce,oldSourceDigest=gp['gatewaySourceDigest'],volumes=list(volumes),
+            oldCommit=baseline['sourceCursor'],
             sourceSha=merge,spec=str(spec_path),sourceDigest=new_source,registryProfile=old_r_pin,
             oldRegistryVolume='fortis-registry-state-e13b-'+old_id,newRegistryVolume='fortis-registry-state-e13b-'+new_id)
         f=root/'fixture.json';put(f,fixture)
@@ -778,7 +875,15 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
         test.assertEqual(lin.domain.snapshot(),baseline)
         if manual_edges:
             test.assertEqual(state_calls[:2],[False,True])
-            test.assertEqual(state_calls.count(False),1)
+            if prior_run and not forward:
+                # The stock Return test deliberately creates a fresh checked
+                # attempt with distinct target volumes. One RW per target;
+                # lost ACK for the first target only uses RO readback.
+                test.assertEqual(state_calls.count(False),2)
+                test.assertEqual(len(set(state_writes)),2)
+                test.assertEqual(state_writes[0],roots['state'])
+                test.assertIn('retry',state_writes[1].parts)
+            else:test.assertEqual(state_calls.count(False),1)
             test.assertIn('RELEASE_EXPANDING_BEGIN_READBACK',''.join(output))
             print('LINKED_MANUAL_STATE_RW_RO_LOST_ACK_PASS',flush=True)
         if forward:
@@ -787,3 +892,25 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             test.assertEqual(read(inter/'record.json'),next_context['final'])
             test.assertTrue(next_context.get('verified'))
         else:test.assertEqual(lost,{'publish','commit'})
+    if next_epoch:
+        first_core=next_context['core']
+        first_domain=next_context['domain']
+        old_cfg=next_context['registry']
+        # The second source starts from the actual first installed epoch,
+        # not a re-labelled #298 baseline or an invented registry receipt.
+        lin.domain=first_domain;lin.store=first_domain.store
+        baseline2=first_domain.snapshot()
+        # A lower, unused PR number is legitimate when the actual
+        # first-parent merge order, source revision and receipt agree.
+        used={row[0]['proposal']['number'] for row in baseline2['sourceOperations'].values()}
+        lower=next(n for n in range(p['number']-1,0,-1) if n not in used)
+        test.assertLess(lower,p['number'])
+        req2=lin.merge(number=lower,targets=[{'subject':s,'actions':['image-rebuild']} for s in lin.subjects[:2]])
+        final2=next_context['final']
+        exercise(test,lin,req2,final2,old_cfg,roots['registry'],retained,seed,baseline2,
+            read(anchor)['previous'],read(anchor)['previousRegistryDigest'],core=first_core,
+            gateway_root=roots['gateway'],gateway_profile=read(roots['gateway']/'profile.json'),
+            old_composition=read(roots['gateway']/'successor.json'),new_source=sha(b'next reviewed handoff epoch'),
+            old_peer=old_peer,validator=validator,forward=next_epoch=='next_epoch_forward',manual_edges=1,
+            prior_run={'state':gt,'base':core._reviewed_history.incumbent},
+            base_previous_scope=base_previous_scope,base_predecessor=base_predecessor,compile_replay=compile_replay)

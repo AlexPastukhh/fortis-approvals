@@ -65,8 +65,11 @@ class OwnerShellClient:
                    client_cert=value['clientCert'], client_key=value['clientKey'],
                    secret_file=value['secretFile'])
 
+    def _allowed_path(self,path):
+        return re.fullmatch(r'/owner-shell/v1/(?:capabilities|execute|results/[0-9a-f-]{36})',path) is not None
+
     def _send(self, path, *, body=None, request_id=None):
-        if not re.fullmatch(r'/owner-shell/v1/(?:capabilities|execute|results/[0-9a-f-]{36})', path):
+        if not self._allowed_path(path):
             raise Denied('OWNER_SHELL_ROUTE_DENIED')
         headers = {'Authorization': 'Bearer ' + self.secret, 'Accept': 'application/json'}
         data = None

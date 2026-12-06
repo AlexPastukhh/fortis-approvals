@@ -409,6 +409,11 @@ class UnifiedPolicyCore(IncidentCore):
         # The owner controls the OUTER autonomy level. Trusted provider
         # adapters independently enforce their own required approval and
         # scope. Never turn an inner ASK/DENY into automatic execution.
+        # The exact release CHECK approval has no merge provider effect.
+        # Do not call MergeRegisterAdapter.inner_policy for a distinct action.
+        if payload.get('service')=='release' and payload.get('operation') in ('check_ordinary','read_handoff','apply_ordinary','backup_ordinary','promote_ordinary'):
+            required='ALLOW' if payload['operation']=='read_handoff' else 'ASK'
+            return (required if outer==required and getattr(self,'_release_check_approval',None) is not None else 'DENY')
         adapter=self.adapters.get(payload['service'])
         predicate=getattr(adapter,'inner_policy',None)
         if not callable(predicate):
@@ -425,6 +430,9 @@ class UnifiedPolicyCore(IncidentCore):
         # A private Core ASK adapter represents one synchronous READ
         # authorization. It has no machine-write policy coordinate or
         # externally addressable direct Core route.
+        release_approval=getattr(self,'_release_check_approval',None)
+        if release_approval is not None and payload.get('service')=='release-check-authorization' and payload.get('operation') in ('approve','approve_apply','approve_backup','approve_promote'):
+            return release_approval.policy(actor,payload)
         read_approval=getattr(self,'_owner_read_approval',None)
         if (read_approval is not None and
                 (payload.get('service'),payload.get('operation')) ==

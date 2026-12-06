@@ -141,6 +141,8 @@ targets:
       blockedOperations: []
       notes:
         - Use the owner-controlled maintenance and State Freeze procedure.
+        - Do not mutate or mount for writing the paired Gateway state, reader profile, keys, or release gates outside the protected controller.
+        - Conflicting external Docker exec, copy, restart, and volume operations must wait for confirmed quiescence. Unrelated work outside the frozen boundary may continue.
     buildUnit: primary-gateway-image
     deployment:
       kind: owner-controlled
@@ -159,6 +161,8 @@ targets:
       blockedOperations: []
       notes:
         - Freeze writes to the enrolled Registry state during the protected transition.
+        - Do not mutate Registry state, config, validator, socket, evidence, keys, or maintenance anchors outside the protected controller.
+        - Conflicting Docker exec, copy, restart, and volume operations must wait. Stop on unresolved external effects; unrelated work may continue outside the frozen boundary.
     buildUnit: registry-candidate-reader-image
     deployment:
       kind: owner-controlled
