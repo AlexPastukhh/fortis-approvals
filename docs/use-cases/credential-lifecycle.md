@@ -9,8 +9,9 @@
 
 **Как:** прочитать [credential rotation owner](../CREDENTIAL-ROTATION.md)
 и [extension contract](../INTEGRATION-EXTENSIONS.md), проверить exact IDs,
-protected records, token mounts и in-flight ASK, план affected consumers и
-restart. Token вводится только в защищённый owner prompt, не в AI/Repo,
+protected records, token mounts, exact affected consumers и фактическую
+остановку до записи. История ASK/incident, старый Gateway/provider API и health
+не являются предпосылками recovery; владелец принимает прерывание запросов. Token вводится только в защищённый owner prompt, не в AI/Repo,
 не из `.fortis-auth` Git credential helper.
 После любой Primary promotion заново проверять фактический доступ
 credential: предыдущее успешное обращение не является доказательством

@@ -1,17 +1,17 @@
 # Dot-sourced by Manage-Integrations.ps1; existing images need no new package.
 function Credential-Helper {
-    param($Payload,[string]$TokenVolume='', [string]$StateVolume='', [switch]$Writable)
+    param($Payload,[string]$TokenVolume='', [switch]$Writable)
+    if($Payload.action -cnotin @('plan','status','replace')){throw 'CREDENTIAL_HELPER_ACTION_INVALID'}
     $Identity='10001:10001';if($Writable){$Identity='0:0'}
     $Arguments=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user',$Identity,
         '--cap-drop','ALL','--security-opt','no-new-privileges:true','--pids-limit','64','--memory','256m')
     if($Writable){$Arguments+=@('--cap-add','CHOWN','--cap-add','DAC_OVERRIDE')}
     if($TokenVolume){
         Assert-Volume $TokenVolume
-        $Mount='type=volume,source='+$TokenVolume+',target=/rotation-token'
+        $Mount='type=volume,source='+$TokenVolume+',target=/rotation-token,volume-nocopy'
         if(-not $Writable){$Mount+=',readonly'}
         $Arguments+=@('--mount',$Mount)
     }
-    if($StateVolume){Assert-Volume $StateVolume;$Arguments+=@('--mount',('type=volume,source='+$StateVolume+',target=/rotation-state,readonly'))}
     $Code=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'provider_credentials.py') -Raw
     $Encoded=Code64 $Code
     $Wrapper="import base64;exec(compile(base64.b64decode('$Encoded'),'<provider-credential-helper>','exec'))"
@@ -68,13 +68,18 @@ function Credential-Identity {
     finally {$Hash.Dispose()}
 }
 function Restore-CredentialContainers {
-    param($Rotation)
+    param($Rotation,[switch]$RecoverOriginal,[switch]$SkipHealth)
     foreach($Target in $Rotation.targets){
         $C=Container $Target.id
         if((Credential-Identity $C) -cne $Target.signature){throw 'CREDENTIAL_CONTAINER_CHANGED'}
+        $Initial=$Target.PSObject.Properties['initialStatus']
+        if($Initial -and $Initial.Value -cnotin @('running','exited')){throw 'CREDENTIAL_RECORD_INVALID'}
+        if($RecoverOriginal -and $Initial -and $Initial.Value -ceq 'exited' -and $C.State.Status -ceq 'exited'){
+            continue # An initially stopped Primary is started only after replacement.
+        }
         if($C.State.Status -ceq 'exited'){$null=Docker-Text @('start',$Target.id)}
         elseif($C.State.Status -cne 'running'){throw 'CREDENTIAL_RESTART_STATE_INVALID'}
-        Wait-Healthy $Target.id
+        if(-not $SkipHealth){Wait-Healthy $Target.id}
     }
 }
 function Credential-Readback {
@@ -106,11 +111,28 @@ print(json.dumps({'checks':checks}))
 '@
     Repo-JSON ($Code.Replace('SETTINGS_BASE64',$Settings))
 }
-function Assert-CredentialIdle {
-    param($Targets,[string]$Provider)
-    foreach($Target in $Targets){
-        $Info=Credential-Helper @{action='idle';service=$Provider} -StateVolume $Target.stateVolume
-        if(-not $Info.idle){throw ('CREDENTIAL_UNFINISHED_REQUESTS_'+$Target.role.ToUpperInvariant())}
+function Credential-LegacyBaseline {
+    # Identity of an unrelated Legacy must not depend on its health or API.
+    $C=Container 'fortis-approvals-gateway'
+    if($C.State.Status -ceq 'exited'){return (Release-Production-Baseline)}
+    if($C.Image -cne $ProductionImage -or $C.State.Status -cne 'running'){
+        throw 'CREDENTIAL_LEGACY_IDENTITY_CHANGED'
+    }
+    ConvertTo-Json -InputObject ([ordered]@{id=$C.Id;image=$C.Image
+        startedAt=$C.State.StartedAt;mounts=$C.Mounts;ports=$C.HostConfig.PortBindings}) -Depth 12 -Compress
+}
+function Assert-CredentialStopped {
+    param($Plan,$StoppedPlan)
+    if($StoppedPlan.service -cne $Plan.service -or $StoppedPlan.tokenVolume -cne $Plan.tokenVolume -or
+       @($StoppedPlan.targets).Count -ne @($Plan.targets).Count){throw 'CREDENTIAL_STOPPED_PLAN_CHANGED'}
+    foreach($Target in $Plan.targets){
+        $Match=@($StoppedPlan.targets|Where-Object{$_.id -ceq $Target.id -and
+            $_.role -ceq $Target.role -and $_.stateVolume -ceq $Target.stateVolume})
+        if($Match.Count -ne 1){throw 'CREDENTIAL_STOPPED_PLAN_CHANGED'}
+        $C=Container $Target.id
+        if($C.State.Status -cne 'exited' -or (Credential-Identity $C) -cne $Target.signature){
+            throw 'CREDENTIAL_TARGET_NOT_STOPPED'
+        }
     }
 }
 function Put-ProviderCredential {
@@ -127,7 +149,7 @@ function Put-ProviderCredential {
         $Previous=Read-Private ((Read-Private $CredentialPointer).record)
         if($Previous.schema -cne 'fortis-provider-credential-v1'){throw 'CREDENTIAL_RECORD_INVALID'}
         if($Previous.phase -cnotin @('Complete','FailedRestored','Recovered')){
-            Restore-CredentialContainers $Previous
+            Restore-CredentialContainers $Previous -RecoverOriginal -SkipHealth
             $Previous.phase='Recovered'
             Write-Private ((Read-Private $CredentialPointer).record) $Previous
             Write-Host 'FORTIS_CREDENTIAL_INTERRUPTED_CONTAINERS_RESTORED'
@@ -136,26 +158,40 @@ function Put-ProviderCredential {
     $Source=Get-SourceRecord;$Runtime=$Source.runtime
     if($script:Image -cne $Runtime.image){throw 'CREDENTIAL_CURRENT_IMAGE_REQUIRED'}
     if((Get-FileHash -LiteralPath $Source.path -Algorithm SHA256).Hash -cne $Source.hash){throw 'CREDENTIAL_SOURCE_RECORD_CHANGED'}
-    $Review=Container $Runtime.pilotId;Admit $Review $Runtime
-    $ProductionBefore=Release-Production-Baseline
+    $Review=Container $Runtime.pilotId
+    # Only the protected current Primary may be recovered from an already
+    # stopped state. Retained/Legacy containers never become new targets.
+    $AllowStoppedReview=($Runtime.pilotName -ceq 'fortis-gateway')
+    $InitiallyStopped=($Review.State.Status -ceq 'exited')
+    if($Review.State.Status -cne 'running' -and (-not $InitiallyStopped -or -not $AllowStoppedReview)){
+        throw 'CREDENTIAL_TARGET_STATE_INVALID'
+    }
+    Admit $Review $Runtime -AllowUnhealthy -CredentialRecovery
+    $ProductionBefore=Credential-LegacyBaseline
     $Production=Container 'fortis-approvals-gateway'
     $LegacyStopped=($Production.State.Status -ceq 'exited')
     $Volume=$Runtime.tokenVolume
     if($Provider -ceq 'sonarcloud'){$Volume='fortis-r7-sonar-token'}
+    # The existing helper accepts one exact status for all selected consumers.
+    # A retired Legacy is excluded as before. Mixed running/stopped historical
+    # dual Sonar consumers remain outside this recovery route.
+    if($InitiallyStopped -and $Provider -ceq 'sonarcloud' -and -not $LegacyStopped){
+        throw 'CREDENTIAL_MIXED_CONSUMER_STATE'
+    }
     $Inventory=@(Credential-Inventory)
     $Plan=Credential-Helper @{action='plan';service=$Provider;tokenVolume=$Volume;
-        reviewId=$Review.Id;productionId=$Production.Id;allowStoppedProduction=$LegacyStopped;containers=$Inventory}
+        reviewId=$Review.Id;productionId=$Production.Id;allowStoppedProduction=$LegacyStopped;stopped=$InitiallyStopped;containers=$Inventory}
     foreach($Target in $Plan.targets){
         $C=Container $Target.id
         if($Target.role -ceq 'production' -and $Target.stateVolume -cne 'fortis-r7-state'){throw 'CREDENTIAL_PRODUCTION_STATE_CHANGED'}
+        $ExpectedStatus=if($InitiallyStopped){'exited'}else{'running'}
+        if($C.State.Status -cne $ExpectedStatus){throw 'CREDENTIAL_CONTAINER_CHANGED'}
+        $Target|Add-Member -NotePropertyName initialStatus -NotePropertyValue $ExpectedStatus
         $Target|Add-Member -NotePropertyName signature -NotePropertyValue (Credential-Identity $C)
     }
     Assert-OnlyWriter $Volume
-    Assert-CredentialIdle $Plan.targets $Provider
     $Before=Credential-Helper @{action='status'} -TokenVolume $Volume
-    # Probe client wiring/old authorization before touching the runtime. An expired
-    # old token may fail; it is deliberately not required for replacement.
-    $null=Repo-JSON "import json;from fortis_approvals.workflow.client import default_client;c=default_client();print(json.dumps(c.gateway.post('/v1/workspace/capabilities',{})))"
+    # Recovery does not depend on approval history or old Gateway/provider API.
     $Directory=Join-Path $ReleaseBase ('credential-'+[Guid]::NewGuid().ToString('N'))
     Protect-Directory $Directory
     $RotationPath=Join-Path $Directory 'record.json'
@@ -180,25 +216,31 @@ function Put-ProviderCredential {
                 if($Regions.Count -gt 1 -or ($Regions.Count -eq 1 -and $Regions[0] -cne 'FORTIS_SONAR_REGION=eu')){throw 'CREDENTIAL_SONAR_REGION_UNSUPPORTED'}
             }
         }
-        $ProbeCode=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'provider_credentials.py') -Raw
-        $ProbeInput=ConvertTo-Json -InputObject @{action='validate';service=$Provider;value=$Plain} -Compress
-        $Auth=(Python-Code @('exec','-i','--user','10001:10001',$Review.Id) $ProbeCode $ProbeInput)|ConvertFrom-Json
-        $ProbeInput=$null
-        if(-not $Auth.authenticated){throw 'CREDENTIAL_AUTHENTICATION_FAILED'}
-        $Rotation['authenticationPreflight']=$true
-
+        # No credential validation or Gateway API call before replacement.
+        # The controller lock, exact admission and actual stop are the boundary.
+        $Now=Get-SourceRecord
+        if($Now.hash -cne $Source.hash -or $Now.runtime.pilotId -cne $Review.Id){
+            throw 'CREDENTIAL_SOURCE_RECORD_CHANGED'
+        }
+        Admit (Container $Review.Id) $Runtime -AllowUnhealthy -CredentialRecovery
         $Rotation.phase='Stopping';Write-Private $RotationPath $Rotation;$RestoreNeeded=$true
         foreach($Target in $Plan.targets){
             $C=Container $Target.id
-            if($C.State.Status -cne 'running' -or (Credential-Identity $C) -cne $Target.signature){throw 'CREDENTIAL_CONTAINER_CHANGED'}
-            $null=Docker-Text @('stop','--time','30',$Target.id)
+            if((Credential-Identity $C) -cne $Target.signature){throw 'CREDENTIAL_CONTAINER_CHANGED'}
+            if($C.State.Status -ceq 'running'){$null=Docker-Text @('stop','--time','30',$Target.id)}
+            elseif($C.State.Status -cne 'exited' -or $Target.role -cne 'review' -or -not $AllowStoppedReview){
+                throw 'CREDENTIAL_CONTAINER_CHANGED'
+            }
         }
-        # Decisions submitted between preflight and stop must also block replacement.
-        Assert-CredentialIdle $Plan.targets $Provider
         Assert-OnlyWriter $Volume
-        $null=Credential-Helper @{action='plan';service=$Provider;tokenVolume=$Volume;stopped=$true;
-            reviewId=$Review.Id;productionId=$Production.Id;allowStoppedProduction=$LegacyStopped;containers=@(Credential-Inventory)}
-        foreach($Target in $Plan.targets){if((Container $Target.id).State.Status -cne 'exited'){throw 'CREDENTIAL_TARGET_NOT_STOPPED'}}
+        $StoppedPlan=Credential-Helper @{action='plan';service=$Provider;tokenVolume=$Volume;stopped=$true;
+            reviewId=$Review.Id;productionId=$Production.Id;allowStoppedProduction=$LegacyStopped;
+            containers=@(Credential-Inventory)}
+        Assert-CredentialStopped $Plan $StoppedPlan
+        $Now=Get-SourceRecord
+        if($Now.hash -cne $Source.hash -or $Now.runtime.pilotId -cne $Review.Id){
+            throw 'CREDENTIAL_SOURCE_RECORD_CHANGED'
+        }
         $Rotation.phase='Replacing';$Rotation.credentialWriteAttempted=$true;Write-Private $RotationPath $Rotation
         $Result=Credential-Helper @{action='replace';service=$Provider;value=$Plain;expectedGeneration=$Before.generation} -TokenVolume $Volume -Writable
         if($Result.status -cne 'REPLACED'){throw 'CREDENTIAL_REPLACE_UNCONFIRMED'}
@@ -206,8 +248,15 @@ function Put-ProviderCredential {
         $Rotation.phase='Restarting';Write-Private $RotationPath $Rotation
         Restore-CredentialContainers $Rotation;$RestoreNeeded=$false
         $Rotation.phase='Verifying';Write-Private $RotationPath $Rotation
+        # Confirm the NEW credential only after the same admitted runtime starts.
+        $ProbeCode=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'provider_credentials.py') -Raw
+        $ProbeInput=ConvertTo-Json -InputObject @{action='validate';service=$Provider;value=$Plain} -Compress
+        $Auth=(Python-Code @('exec','-i','--user','10001:10001',$Review.Id) $ProbeCode $ProbeInput)|ConvertFrom-Json
+        $ProbeInput=$null
+        if(-not $Auth.authenticated){throw 'CREDENTIAL_AUTHENTICATION_FAILED'}
+        $Rotation['authenticationPostflight']=$true
         $Checks=Credential-Readback $Provider $Runtime
-        if($Provider -ceq 'github' -and (Release-Production-Baseline) -cne $ProductionBefore){throw 'CREDENTIAL_PRODUCTION_CHANGED'}
+        if($Provider -ceq 'github' -and (Credential-LegacyBaseline) -cne $ProductionBefore){throw 'CREDENTIAL_PRODUCTION_CHANGED'}
         foreach($Target in $Plan.targets){if((Credential-Identity (Container $Target.id)) -cne $Target.signature){throw 'CREDENTIAL_CONTAINER_CHANGED'}}
         $Rotation.checks=@($Checks.checks);$Rotation.phase='Complete';Write-Private $RotationPath $Rotation
     } catch {
@@ -219,7 +268,7 @@ function Put-ProviderCredential {
         [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr)
         $Plain=$null;$ProbeInput=$null;$Secret.Dispose()
         if($RestoreNeeded){
-            try {Restore-CredentialContainers $Rotation;$Rotation.phase='FailedRestored';Write-Private $RotationPath $Rotation}
+            try {Restore-CredentialContainers $Rotation -RecoverOriginal -SkipHealth;$Rotation.phase='FailedRestored';Write-Private $RotationPath $Rotation}
             catch {$Failure='CREDENTIAL_CONTAINER_RECOVERY_REQUIRED';$Rotation.failure=$Failure;Write-Private $RotationPath $Rotation}
         } elseif($Failure){$Rotation.phase='FailedRestored';Write-Private $RotationPath $Rotation}
     }

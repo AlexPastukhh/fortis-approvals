@@ -205,4 +205,171 @@ Expect-Guard {Credential-Inventory} 'PILOT_CONTAINER_INVENTORY_INVALID'
 $script:CredentialFixtureIds=@()
 Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
 'FORTIS_CREDENTIAL_INVENTORY_SCOPE_FIXTURES_PASS'
+# UC-GW-004 recovery: execute actual orchestration, mock only external host
+# boundaries. No Docker/DB/provider I/O, no actual owner credentials.
+& {
+    $Rotate=$true;$CredentialName='';$Config='';$Probes='';$AttemptRecord=''
+    $Service='github';$Action='Credential';$SourceRoot='fixture-root'
+    $ReleaseBase=Join-Path ([IO.Path]::GetTempPath()) ('credential-fixture-'+[Guid]::NewGuid().ToString('N'))
+    $script:Image='sha256:'+('a'*64)
+    $Volume='fortis-github-pilot-token-'+('b'*32)
+    $Runtime=@{pilotId=('a'*64);pilotName='fortis-gateway';image=$script:Image;tokenVolume=$Volume;repository='fixture/repo'}
+    function Get-Command {param($Name,$CommandType) @{Source='fixture-git.exe'}}
+    function Private-Process {param($Arguments,$InputText,$Executable)
+        if($Arguments[-1] -ceq '--show-current'){return 'main'}
+        if($Arguments[-1] -ceq '--porcelain'){return ''}
+        throw 'FIXTURE_UNEXPECTED_PROCESS'
+    }
+    function Get-SourceRecord {@{path='fixture-source';hash=('f'*64);runtime=$Runtime}}
+    function Get-FileHash {param($LiteralPath,$Algorithm) @{Hash=('f'*64)}}
+    function Protect-Directory {}
+    function Write-Private {param($Path,$Value)
+        if($Value -is [Collections.IDictionary] -and $Value.Contains('phase')){
+            $script:RecoveryFixture.record=ConvertFrom-Json (ConvertTo-Json -InputObject $Value -Depth 15)
+        }
+    }
+    function Read-Host {param($Prompt,[switch]$AsSecureString)
+        if(-not $AsSecureString){throw 'FIXTURE_INSECURE_PROMPT'}
+        ConvertTo-SecureString 'synthetic_fake_credential_for_fixture_only' -AsPlainText -Force
+    }
+    function Container {param($Identity)
+        if($Identity -ceq 'fortis-approvals-gateway'){return $script:RecoveryFixture.legacy}
+        if($Identity -cne $Runtime.pilotId){throw 'FIXTURE_UNKNOWN_TARGET'}
+        $script:RecoveryFixture.primary
+    }
+    function Admit {param($C,$P,[switch]$AllowUnhealthy,[switch]$CredentialRecovery)
+        if(-not $AllowUnhealthy -or -not $CredentialRecovery -or $C.Id -cne $P.pilotId){throw 'FIXTURE_RECOVERY_ADMISSION'}
+        $script:RecoveryFixture.calls.Add('admit')
+    }
+    function Release-Production-Baseline { 'fixture-legacy-stopped' }
+    function Credential-Identity {param($C) $C.signature}
+    function Credential-Inventory { $script:RecoveryFixture.primary;$script:RecoveryFixture.legacy }
+    function Assert-OnlyWriter {param($V)
+        if($V -cne $Volume){throw 'FIXTURE_WRONG_VOLUME'}
+        if($script:RecoveryFixture.mode -ceq 'writer' -and $script:RecoveryFixture.calls.Contains('stop')){throw 'FIXTURE_WRITER'}
+        $script:RecoveryFixture.calls.Add('writers')
+    }
+    function Credential-Helper {param($Payload,$TokenVolume,[switch]$Writable)
+        $F=$script:RecoveryFixture
+        $F.calls.Add($Payload.action)
+        switch -CaseSensitive ($Payload.action){
+            'plan' {
+                if($Payload.stopped -and $F.mode -ceq 'new-consumer'){throw 'FIXTURE_NEW_CONSUMER'}
+                $StateVolume='fixture-state'
+                if($Payload.stopped -and $F.mode -ceq 'target-changed'){$StateVolume='different-state'}
+                return [pscustomobject]@{service='github';tokenVolume=$Volume;targets=@([pscustomobject]@{id=$Runtime.pilotId;role='review';stateVolume=$StateVolume})}
+            }
+            'status' {return @{generation=('e'*64)}}
+            'replace' {
+                if(-not $Writable -or $TokenVolume -cne $Volume -or $Payload.expectedGeneration -cne ('e'*64) -or
+                   $F.primary.State.Status -cne 'exited'){throw 'FIXTURE_UNSAFE_REPLACE'}
+                $F.replacements++
+                return @{status='REPLACED';generation=('d'*64)}
+            }
+            default {throw 'FIXTURE_HISTORY_OR_UNEXPECTED_HELPER'}
+        }
+    }
+    function Docker-Text {param($Arguments)
+        $F=$script:RecoveryFixture
+        if($Arguments[-1] -cne $Runtime.pilotId){throw 'FIXTURE_UNRELATED_CONTAINER'}
+        if($Arguments[0] -ceq 'stop'){
+            $F.calls.Add('stop')
+            if($F.mode -ceq 'stop-fails'){throw 'FIXTURE_STOP_FAILED'}
+            if($F.mode -cne 'not-stopped'){$F.primary.State.Status='exited'}
+            if($F.mode -ceq 'signature-changed'){$F.primary.signature='changed'}
+        }elseif($Arguments[0] -ceq 'start'){
+            $F.calls.Add('start');$F.primary.State.Status='running'
+        }else{throw 'FIXTURE_UNEXPECTED_DOCKER'}
+    }
+    function Wait-Healthy {param($Id)
+        if($script:RecoveryFixture.replacements -ne 1 -or $Id -cne $Runtime.pilotId){throw 'FIXTURE_PRE_REPLACEMENT_HEALTH'}
+        $script:RecoveryFixture.calls.Add('health')
+    }
+    function Repo-JSON {throw 'FIXTURE_PRE_REPLACEMENT_GATEWAY_API'}
+    function Python-Code {param($Arguments,$Code,$InputText)
+        $F=$script:RecoveryFixture
+        if($F.replacements -ne 1 -or $F.primary.State.Status -cne 'running'){throw 'FIXTURE_PRE_REPLACEMENT_AUTH'}
+        $F.calls.Add('auth')
+        if($F.mode -ceq 'auth-fails'){return '{"authenticated":false}'}
+        '{"authenticated":true}'
+    }
+    function Credential-Readback {param($Provider,$R)
+        $F=$script:RecoveryFixture
+        if($F.replacements -ne 1 -or -not $F.calls.Contains('auth')){throw 'FIXTURE_PRE_REPLACEMENT_READBACK'}
+        $F.calls.Add('readback')
+        if($F.mode -ceq 'readback-fails'){throw 'FIXTURE_READBACK_FAILED'}
+        @{checks=@(@{role='review';read=$true})}
+    }
+    foreach($Case in @('running','exited','stop-fails','not-stopped','writer','new-consumer','target-changed','signature-changed','auth-fails','readback-fails','stopped-writer')){
+        $Initial=if($Case -cin @('exited','stopped-writer')){'exited'}else{'running'}
+        $Mode=if($Case -ceq 'stopped-writer'){'new-consumer'}else{$Case}
+        $script:RecoveryFixture=@{mode=$Mode;replacements=0;record=$null;calls=[Collections.Generic.List[string]]::new()
+            primary=[pscustomobject]@{Id=$Runtime.pilotId;State=@{Status=$Initial;Health=@{Status='unhealthy'}};signature='same'}
+            legacy=[pscustomobject]@{Id=('c'*64);State=@{Status='exited'};signature='legacy'}}
+        $Succeeded=$false
+        try{$null=Put-ProviderCredential github;$Succeeded=$true}catch{
+            if($_.Exception.Message -cnotmatch '^(FIXTURE_|CREDENTIAL_)'){throw}
+        }
+        $F=$script:RecoveryFixture
+        $ExpectedSuccess=$Case -cin @('running','exited')
+        $ExpectedWrite=$Case -cin @('running','exited','auth-fails','readback-fails')
+        if($Succeeded -ne $ExpectedSuccess -or $F.replacements -ne [int]$ExpectedWrite -or
+           $F.legacy.State.Status -cne 'exited' -or ($ExpectedSuccess -and
+            ($F.record.phase -cne 'Complete' -or $F.primary.State.Status -cne 'running' -or
+             -not $F.record.authenticationPostflight -or -not $F.calls.Contains('readback'))) -or
+           (-not $ExpectedSuccess -and $null -ne $F.record -and $F.record.phase -ceq 'Complete')){
+            throw ('FIXTURE_RECOVERY_OUTCOME_'+$Case)
+        }
+        if($Case -ceq 'running' -and $F.calls.IndexOf('stop') -gt $F.calls.IndexOf('replace')){throw 'FIXTURE_STOP_ORDER'}
+        if($Case -ceq 'exited' -and $F.calls.Contains('stop')){throw 'FIXTURE_ALREADY_STOPPED'}
+        if($Case -ceq 'stopped-writer' -and $F.calls.Contains('start')){throw 'FIXTURE_RESTART_ON_PREWRITE_FAILURE'}
+        if($Case -cin @('auth-fails','readback-fails') -and $F.record.credentialChanged -ne $true){throw 'FIXTURE_WRITE_RECEIPT_LOST'}
+    }
+    'FORTIS_CREDENTIAL_RECOVERY_ORCHESTRATION_FIXTURES_PASS'
+}
+# Actual admission branch preserves the strict State-Helper container DTO
+# while preventing credential recovery from becoming another release route.
+& {
+    $Node=$ast.Find({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq 'Admit'},$false)
+    . ([scriptblock]::Create($Node.Extent.Text))
+    $Action='Credential';$Service='github';$Rotate=$true
+    $RunId='a'*32;$Name='fortis-github-pilot-'+$RunId
+    $P=[ordered]@{runId=$RunId;pilotId=('b'*64);pilotName='fortis-gateway';originalPilotName=$Name;restartPolicy='unless-stopped'
+        image=('sha256:'+('c'*64));stateVolume='fixture-state';tokenVolume='fixture-token';owner='fixture';repository='fixture'
+        filePrBranch='';ciReads=$false;nativeWorktree=$false;requiredWorkflows='';bootstrapTask='';vaultVolume=''
+        extensionsConfig='';releaseNonce='fixture-nonce';registryDelivery=@{profileDigest='fixture-profile';generation='fixture-generation'}
+        maintenanceGeneration='fixture-generation'}
+    $C=[pscustomobject]@{Id=$P.pilotId;Name='/fortis-gateway';Image=$P.image;State=@{Status='exited'}
+        Config=@{Labels=@{'io.fortis.review-update'=$RunId}};HostConfig=@{RestartPolicy=@{Name='unless-stopped';MaximumRetryCount=0}}}
+    $script:RecoveryAdmission=@{phase='NORMAL';calls=0}
+    function Public-Inspect {param($C) [pscustomobject]@{Name=$C.Name;Config=@{Env=@('FORTIS_RELEASE_NONCE=fixture-nonce')};HostConfig=@{RestartPolicy=@{Name='unless-stopped';MaximumRetryCount=0}}}}
+    function Read-DynamicRepositoriesFlag {$false}
+    function Read-CiControlRepositories {''}
+    function Read-CdReadRepositories {''}
+    function Read-OwnerShellFlag {$false}
+    function Read-PublisherActivationVolume {''}
+    function Read-MachinePowerShellVolume {''}
+    function Read-GatewayNetworks {$null}
+    function Read-RegistryMountBinding {@{readerVolume='fixture-reader';socketVolume='fixture-socket';releaseNonce='fixture-nonce';profileDigest='fixture-profile'}}
+    function Test-SuccessorLatestDelivery {$true}
+    function Read-SuccessorRuntimePublication {@{state='Committed';digest=('f'*64);record=@{phase=$script:RecoveryAdmission.phase}}}
+    function Image-RegistrySuccessor-Preflight {throw 'FIXTURE_LIVE_REGISTRY_PRECHECK'}
+    function State-Helper {param($Payload)
+        if($Payload.action -cne 'admit' -or $Payload.expected.requireHealthy -ne $false -or
+           $Payload.expected.id -cne $P.pilotId -or $Payload.expected.registryReaderVolume -cne 'fixture-reader' -or
+           $Payload.expected.name -cne $Name -or $Payload.container.HostConfig.RestartPolicy.Name -cne 'no'){
+            throw 'FIXTURE_STATIC_ADMISSION_NOT_PRESERVED'
+        }
+        $script:RecoveryAdmission.calls++
+    }
+    Admit $C $P -AllowUnhealthy -CredentialRecovery
+    $script:RecoveryAdmission.phase='DRAINING'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_MAINTENANCE_ACTIVE'
+    $Action='Apply'
+    Expect-Guard {Admit $C $P -AllowUnhealthy -CredentialRecovery} 'CREDENTIAL_RECOVERY_ADMISSION_SCOPE_INVALID'
+    $Action='Credential';$script:RecoveryAdmission.phase='NORMAL'
+    Expect-Guard {Admit $C $P -AllowUnhealthy} 'FIXTURE_LIVE_REGISTRY_PRECHECK'
+    if($script:RecoveryAdmission.calls -ne 3){throw 'FIXTURE_STATIC_ADMISSION_COUNT'}
+    'FORTIS_CREDENTIAL_RECOVERY_ADMISSION_FIXTURES_PASS'
+}
 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'
