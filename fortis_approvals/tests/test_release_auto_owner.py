@@ -418,10 +418,27 @@ Write-Output 'TYPED_CONTEXT_MANUAL_RETRY_DENIED_BEFORE_EFFECT'
             'RELEASE_PREVIOUS_IMAGE_MISSING',
             'Assert-Previous-Image-Retained $Source',
             'RELEASE_PRIOR_ATTEMPT_REQUIRES_RESUME_OR_RETURN',
-            "if($Action -eq 'Backup'){Backup-Primary;return}",
-            "if($Action -eq 'Promote'){Promote-Primary;return}",
+            "if($Action -eq 'Backup'){\n"
+            "    Backup-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}",
+            "if($Action -eq 'Promote'){\n"
+            "    Promote-Primary\n"
+            "    if($script:TypedHandoff){Write-TypedHandoffResult (Read-TypedDelivery $script:TypedHandoff)}\n"
+            "    return\n}",
         ):
-            with self.subTest(marker=marker):self.assertIn(marker,SOURCE)
+            with self.subTest(marker=marker):
+                self.assertTrue(marker in SOURCE, "Missing controller guard: " + marker)
+        phase=SOURCE.index("$Declined=Confirm-TypedDeliveryPhase $script:TypedHandoff $HandoffMode")
+        approved=SOURCE.index("RELEASE_APPROVED_BACKUP_PROMOTE_REQUIRES_QUIESCENCE")
+        claimed=SOURCE.index("RELEASE_CLAIMED_BACKUP_PROMOTE_REQUIRES_QUIESCENCE")
+        decline=SOURCE.index("if($Declined){Write-TypedHandoffResult $Declined;return}",phase)
+        for action in ('Backup','Promote'):
+            dispatch=SOURCE.index("if($Action -eq '"+action+"'){\n")
+            self.assertLess(phase,decline)
+            self.assertLess(decline,dispatch)
+            self.assertLess(approved,dispatch)
+            self.assertLess(claimed,dispatch)
         for disallowed in ('reconcile(','.publish(','.submit(','.execute('):
             self.assertNotIn(disallowed,read_code())
 
