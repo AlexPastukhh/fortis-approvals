@@ -275,9 +275,22 @@ existing configured Core TTL (default 3600s), not extended by CHECK. No
 frozen Core/auth/audit writes, no automatic approval of unforeseen results.
 Console prompts remain fixture/exceptional-recovery paths; ordinary Portal
 mode does not fall back to them. Actual owner policy, native phase execution,
-timings and browser proof are not yet established. Catalog advisory notes
-pin the actual conflict boundary; changed catalog/profile digest requires
-the existing reviewed adoption transition, never a silent ordinary change.
+timings and browser proof are not yet established. Do not mutate or mount for
+writing the paired Gateway state, reader profile, keys, release gates, Registry
+state, config, validator, socket, evidence or maintenance anchors outside the
+protected controller. Conflicting external Docker exec, copy, restart and
+volume operations must wait for confirmed quiescence. Stop on unresolved
+external effects; unrelated work outside the frozen boundary may continue.
+Keep the enrolled catalog byte-identical; changed catalog/profile digest
+requires the existing reviewed adoption transition, never a silent change.
+
+Fresh ReadEnrollmentAdmission, PreviewEnrollment and manual expanding Check
+use the incumbent's historical UNCERTAIN allowlist only as an upper bound.
+The stock receipt must prove a subset, then the exact current set (including
+empty) and full unchanged receipt. The replay is bracketed by full exact
+receipts. Apply reads the sealed Check's exact scope, not a fresh subset;
+existing attempts and Return are not rebound. New IDs, drift or unknown
+effects stop; the existing CLAIMED/APPROVED guards remain in force.
 
 Actual owner-installed identity/ACL/mounts, mTLS credentials, configured and
 effective grants, Windows PS5.1 lifetime and interactive prompts, browser

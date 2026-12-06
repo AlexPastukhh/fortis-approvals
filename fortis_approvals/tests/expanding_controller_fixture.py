@@ -404,7 +404,9 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             requestDigest=registry_check['requestDigest'])
         binding=dict(primaryPointerHash=sha(primary.read_bytes()),expandingCheck=x,sourceRecord=str(source_record),sourceHash=source_hash,sourceSha=o['mergeSha'],
             confirmWorkerQuiescent=True,allowUncertainGrowth=False,acceptUnverifiedRestore=False,preserveApprovedRequest=False,
-            registryReleaseNonce=new_nonce,image=gimage,registryProfileDigest=old_g_pin)
+            registryReleaseNonce=new_nonce,image=gimage,registryProfileDigest=old_g_pin,
+            preserveUncertainRequests='',requireExactUncertain=True)
+        test.assertEqual(receipt['summary']['uncertainRequestIds'],[])
         check_path=root/'check.json'
         check_hash=put(check_path,dict(schema='fortis-extension-image-check-v1',phase='Ready',binding=binding,sourceReceipt=receipt))
         attempt_path=root/'attempt.json' if not forward else root/new_run/'record.json'
@@ -746,7 +748,8 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             if kind=='receipt':
                 assert msg['volume'] in (old_volume,new_volume,'fortis-gateway-backup-'+new_run)
                 if not forward:assert msg['volume']==old_volume
-                actual=h.inspect_state(volumes[msg['volume']],github=True,native=True,**ident)
+                actual=h.inspect_state(volumes[msg['volume']],github=True,native=True,
+                    preserve_uncertain_ids=msg['uncertain'],require_exact_uncertain=msg['exact'],**ident)
                 if msg['volume']==old_volume:test.assertEqual(actual,receipt)
                 return json.loads(sc.canonical(actual))
             if kind=='verify_retry':

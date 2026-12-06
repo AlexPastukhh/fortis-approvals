@@ -6291,6 +6291,145 @@ function Save-ExpandingPreparedAttempt {
 # Read the exact incumbent compiled admission without installing authority or
 # starting a listener. The incumbent image compiles in tmpfs; actual Core is
 # mounted RO. The historical #298 first-edge pins remain checked for v1.
+# Only a fresh enrollment read/Check may narrow the incumbent's historical
+# allowlist. The stock helper denies any new IDs and retains all other guards.
+function Read-FreshEnrollmentReceipt {
+    param($Source,[switch]$ExactClaimed,[switch]$ExactApproved)
+    $RequestedExact=$script:PreserveUncertainExact
+    $Requested=$script:PreserveUncertainRequests
+    $Historical=Read-PreservedUncertainRequests $Source.runtime
+    $Allowed=@(Parse-PreservedUncertainRequests $Historical)
+    $script:PreserveUncertainRequests=$Historical
+    $Observed=Receipt $Source.runtime.stateVolume -Exact:$false -ExactClaimed:$ExactClaimed -ExactApproved:$ExactApproved
+    if($Observed.summary.uncertainRequestIds -isnot [array]){throw 'RELEASE_ENROLLMENT_UNCERTAIN_SCOPE_INVALID'}
+    $Ids=@($Observed.summary.uncertainRequestIds)
+    $Scope=$Ids -join ','
+    $Parsed=@(Parse-PreservedUncertainRequests $Scope)
+    if($Parsed.Count -ne $Ids.Count -or @($Parsed|Where-Object{$Allowed -cnotcontains $_}).Count -or
+       ($RequestedExact -and $Requested -cne $Scope)){
+        throw 'RELEASE_ENROLLMENT_UNCERTAIN_SCOPE_CHANGED'
+    }
+    $script:PreserveUncertainRequests=$Scope
+    $script:PreserveUncertainExact=$true
+    $Exact=Receipt $Source.runtime.stateVolume -Exact -ExactClaimed:$ExactClaimed -ExactApproved:$ExactApproved
+    if(-not (Same-ExpandingJson $Observed $Exact -Scope receipt)){
+        throw 'RELEASE_ENROLLMENT_RECEIPT_CHANGED'
+    }
+    return $Exact
+}
+
+# Apply reuses the already sealed exact Check, including an explicit empty
+# scope. No fresh subset observation, old Check/attempt rewrite or widening.
+function Bind-CheckedEnrollmentUncertainScope {
+    param($Source,$Check)
+    if($Check.schema -cne 'fortis-extension-image-check-v1' -or $Check.phase -cne 'Ready' -or
+       -not $Check.binding.expandingCheck -or $Check.binding.sourceHash -ine $Source.hash -or
+       $Check.binding.sourceRecord -cne $Source.path -or $Check.binding.sourceSha -cne $SourceSha -or
+       $Check.binding.image -cne $script:Image -or $Check.binding.requireExactUncertain -isnot [bool]){
+        throw 'RELEASE_EXPANDING_EXACT_CHECK_REQUIRED'
+    }
+    # Preserve the legacy nonexact Check route; its original complete binding
+    # and receipt must still match. Never upgrade an existing sealed record.
+    if(-not $Check.binding.requireExactUncertain){return}
+    $Scope=Read-PreservedUncertainRequests $Check.binding
+    $Allowed=@(Parse-PreservedUncertainRequests (Read-PreservedUncertainRequests $Source.runtime))
+    $Ids=@(Parse-PreservedUncertainRequests $Scope)
+    if($Check.sourceReceipt.summary.uncertainRequestIds -isnot [array] -or
+       ($Check.sourceReceipt.summary.uncertainRequestIds -join ',') -cne $Scope -or
+       @($Ids|Where-Object{$Allowed -cnotcontains $_}).Count -or
+       ($ForwardParameters.ContainsKey('PreserveUncertainRequests') -and $PreserveUncertainRequests -cne $Scope)){
+        throw 'RELEASE_ENROLLMENT_UNCERTAIN_SCOPE_CHANGED'
+    }
+    $script:PreserveUncertainRequests=$Scope
+    $script:PreserveUncertainExact=$true
+}
+
+# Actual PowerShell functions, synthetic receipts only. No Docker or
+# protected files are accessed by this fixture.
+function Assert-EnrollmentUncertainScopeSelfTest {
+    $SavedScope=$script:PreserveUncertainRequests;$SavedExact=$script:PreserveUncertainExact
+    $SavedClaimed=$script:PreserveClaimedJobs;$SavedApproved=$script:PreserveApprovedRequest
+    $SavedImage=$script:Image
+    $Keep='11111111-1111-4111-8111-111111111111'
+    $Closed='22222222-2222-4222-8222-222222222222'
+    $New='33333333-3333-4333-8333-333333333333'
+    $Historical=$Keep+','+$Closed
+    $CurrentRecord=[IO.Path]::GetFullPath('enrollment-scope-fixture.json')
+    $RegistryReturnContainerId=''
+    $SourceSha='a'*40;$ForwardParameters=@{};$PreserveUncertainRequests=''
+    $Source=@{path=$CurrentRecord;hash=('b'*64);runtime=@{stateVolume='fixture';preserveUncertainRequests=$Historical}}
+    $Fixture=@{calls=0;rows=@($Keep);drift='';expectedClaimed=$true;expectedApproved=$true}
+    function Receipt {
+        param($Volume,[switch]$Exact,[switch]$ExactClaimed,[switch]$ExactApproved)
+        $Fixture.calls++
+        if($Volume -cne 'fixture' -or [bool]$ExactClaimed -ne $Fixture.expectedClaimed -or
+           [bool]$ExactApproved -ne $Fixture.expectedApproved){throw 'ENROLLMENT_FIXTURE_GUARDS_CHANGED'}
+        $Ids=@($Fixture.rows)
+        if($Fixture.calls -eq 1 -and ($Exact -or $script:PreserveUncertainRequests -cne $Historical)){
+            throw 'ENROLLMENT_FIXTURE_HISTORICAL_BOUND_CHANGED'
+        }
+        if($Fixture.calls -eq 2 -and (-not $Exact -or $script:PreserveUncertainRequests -cne ($Ids -join ','))){
+            throw 'ENROLLMENT_FIXTURE_EXACT_SCOPE_CHANGED'
+        }
+        if($Fixture.drift -ceq 'ids' -and $Fixture.calls -eq 2){$Ids=@()}
+        $Allowed=@(Parse-PreservedUncertainRequests $script:PreserveUncertainRequests)
+        if(@($Ids|Where-Object{$Allowed -cnotcontains $_}).Count){throw 'PILOT_REVIEW_HAS_UNREVIEWED_UNCERTAIN'}
+        if($Exact -and ($Ids -join ',') -cne ($Allowed -join ',')){throw 'PILOT_REVIEW_UNCERTAIN_SET_CHANGED'}
+        $Hash=if($Fixture.drift -ceq 'bytes' -and $Fixture.calls -eq 2){'changed'}else{'same'}
+        return @{summary=@{uncertainRequestIds=$Ids};sha256=@{'approvals.sqlite'=$Hash}}
+    }
+    function Read-Private {param($Path) if($Path -cne $Source.path){throw 'ENROLLMENT_FIXTURE_PATH'};return @{schema='fortis-extension-release-v1';phase='Complete';runtime=$Source.runtime}}
+    function Get-FileHash {param($LiteralPath,$Algorithm) return @{Hash=$Source.hash}}
+    function Test-Path {param($Path) return $false}
+    function Assert-ReleaseStateSourceAvailable {param($P)}
+    try{
+        $script:PreserveUncertainRequests=$Historical;$script:PreserveUncertainExact=$false
+        $script:PreserveClaimedJobs='';$script:PreserveApprovedRequest=''
+        $script:Image='sha256:'+('c'*64)
+        $null=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved
+        if($Fixture.calls -ne 2 -or -not $script:PreserveUncertainExact -or $script:PreserveUncertainRequests -cne $Keep){
+            throw 'ENROLLMENT_FIXTURE_SUBSET_FAILED'
+        }
+        $Fixture.calls=0;$Fixture.rows=@();$script:PreserveUncertainExact=$false
+        $Empty=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved
+        $null=Get-SourceRecord
+        if($Fixture.calls -ne 2 -or $script:PreserveUncertainRequests -cne '' -or -not $script:PreserveUncertainExact){
+            throw 'ENROLLMENT_FIXTURE_EMPTY_FALLBACK'
+        }
+        $Check=@{schema='fortis-extension-image-check-v1';phase='Ready';sourceReceipt=$Empty;binding=@{
+            expandingCheck=@{original=$true};sourceHash=$Source.hash;sourceRecord=$Source.path;sourceSha=$SourceSha
+            image=$script:Image;requireExactUncertain=$true;preserveUncertainRequests=''}}
+        $script:PreserveUncertainRequests=$Historical;$script:PreserveUncertainExact=$false
+        Bind-CheckedEnrollmentUncertainScope $Source $Check
+        $null=Get-SourceRecord
+        if($Fixture.calls -ne 2 -or $script:PreserveUncertainRequests -cne '' -or -not $script:PreserveUncertainExact){
+            throw 'ENROLLMENT_FIXTURE_SEALED_SCOPE_FAILED'
+        }
+        $Check.binding.requireExactUncertain=$false
+        $script:PreserveUncertainRequests=$Historical;$script:PreserveUncertainExact=$false
+        Bind-CheckedEnrollmentUncertainScope $Source $Check
+        if($script:PreserveUncertainRequests -cne $Historical -or $script:PreserveUncertainExact){throw 'ENROLLMENT_FIXTURE_LEGACY_REBOUND'}
+        $Check.binding.requireExactUncertain=$true;$Check.binding.preserveUncertainRequests=$New
+        try{Bind-CheckedEnrollmentUncertainScope $Source $Check;throw 'ENROLLMENT_FIXTURE_SEALED_DRIFT_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_ENROLLMENT_UNCERTAIN_SCOPE_CHANGED'){throw}}
+        foreach($Case in @(
+            @{rows=@($New);drift='';expected='PILOT_REVIEW_HAS_UNREVIEWED_UNCERTAIN'},
+            @{rows=@($Keep);drift='ids';expected='PILOT_REVIEW_UNCERTAIN_SET_CHANGED'},
+            @{rows=@($Keep);drift='bytes';expected='RELEASE_ENROLLMENT_RECEIPT_CHANGED'}
+        )){
+            $Fixture.calls=0;$Fixture.rows=$Case.rows;$Fixture.drift=$Case.drift
+            $script:PreserveUncertainRequests=$Historical;$script:PreserveUncertainExact=$false
+            try{$null=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved;throw 'ENROLLMENT_FIXTURE_DRIFT_ACCEPTED'}
+            catch{if($_.Exception.Message -cne $Case.expected){throw}}
+        }
+    }finally{
+        $script:PreserveUncertainRequests=$SavedScope;$script:PreserveUncertainExact=$SavedExact
+        $script:PreserveClaimedJobs=$SavedClaimed;$script:PreserveApprovedRequest=$SavedApproved
+        $script:Image=$SavedImage
+    }
+    Write-Host 'FORTIS_ENROLLMENT_UNCERTAIN_SCOPE_SELFTEST_PASS'
+}
+
 function Read-EnrollmentAdmission {
     param($Source)
     $P=$Source.runtime
@@ -6308,7 +6447,7 @@ function Read-EnrollmentAdmission {
        $Live.sourceDelivery.policyAuthorityDigest -cnotmatch '^[0-9a-f]{64}$'){
         throw 'RELEASE_ADMISSION_SOURCE_CHANGED'
     }
-    $Before=Receipt $P.stateVolume -Exact -ExactClaimed -ExactApproved
+    $Before=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved
     $Environment=[ordered]@{}
     foreach($Line in $Rows.gateway.Config.Env){
         $Parts=$Line.Split('=',2)
@@ -6610,7 +6749,7 @@ function Read-ExpandingPremergeInput {
     if($Nonce -ceq $Source.runtime.registryReleaseNonce){throw 'RELEASE_EXPANDING_PREMERGE_NONCE_REUSED'}
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
     Assert-NativeRepoRead
-    $Receipt=Receipt $Source.runtime.stateVolume -Exact -ExactClaimed -ExactApproved
+    $Receipt=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved
     $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
     $Auth=@{targetNonce=$Nonce;sourceSha=$SourceSha}
     $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec $Auth $null $null $Artifacts -First $Publication.record -Preview
@@ -6680,7 +6819,11 @@ function Read-ExpandingCompatibility {
     $Nonce=$script:RegistryBoundReleaseNonce
     Assert-CorrectiveTargetHolders $Nonce @() -PreparedProfiles
     Assert-NativeRepoRead
-    $Receipt=Receipt $Source.runtime.stateVolume -Exact:$script:PreserveUncertainExact -ExactClaimed:$script:PreserveClaimedExact -ExactApproved:$script:PreserveApprovedExact
+    $Receipt=if($Stored){
+        Receipt $Source.runtime.stateVolume -Exact:$script:PreserveUncertainExact -ExactClaimed:$script:PreserveClaimedExact -ExactApproved:$script:PreserveApprovedExact
+    }else{
+        Read-FreshEnrollmentReceipt $Source -ExactClaimed:$script:PreserveClaimedExact -ExactApproved:$script:PreserveApprovedExact
+    }
     $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
     $Registry=Invoke-ExpandingRegistryHelper $Source $Spec @{targetNonce=$Nonce;sourceSha=$SourceSha} $Publication.record $Artifacts $null Check -Receipt $Receipt
     $Review=$Registry.review
@@ -9213,7 +9356,8 @@ function Get-SourceRecord {
         }
     }
     $Preserved=Read-PreservedUncertainRequests $P
-    if(-not $script:PreserveUncertainRequests){$script:PreserveUncertainRequests=$Preserved}
+    # An exact empty scope is a bound value, not an omitted argument.
+    if(-not $script:PreserveUncertainRequests -and -not $script:PreserveUncertainExact){$script:PreserveUncertainRequests=$Preserved}
     elseif($Preserved -and $Preserved -cne $script:PreserveUncertainRequests){
         # Never silently expand a previous release allowlist. An owner may
         # explicitly replace it using a newly built, SHA-pinned source image
@@ -12187,6 +12331,7 @@ if($Action -eq 'SelfTest'){
     Assert-BackupCleanupSelectionSelfTest
     Assert-ContainerInventorySelfTest
     Assert-CheckedImagePreflightSelfTest
+    Assert-EnrollmentUncertainScopeSelfTest
     Assert-SuccessorPublicationSelfTest
     Assert-SuccessorLatestPublicationSelfTest
     Assert-SuccessorRuntimeDeliverySelfTest
@@ -14419,9 +14564,16 @@ if($EnableRegistryMount){
         if($EnablePublisherMount -or $script:PublisherActivationVolume -cne (Read-PublisherActivationVolume $SourceForOwnerShell.runtime)){
             throw 'RELEASE_EXPANDING_PUBLISHER_ACTIVATION_CHANGED'
         }
-        $Stored=if($Action -ceq 'Apply'){(Read-Private $CheckedImageRecord).binding.expandingCheck}else{$null}
-        if($Action -ceq 'Apply' -and -not $Stored){throw 'RELEASE_EXPANDING_EXACT_CHECK_REQUIRED'}
+        $Stored=$null
+        if($Action -ceq 'Apply'){
+            $Checked=Read-Private $CheckedImageRecord
+            Bind-CheckedEnrollmentUncertainScope $SourceForOwnerShell $Checked
+            $Stored=$Checked.binding.expandingCheck
+        }
         $script:ExpandingCheck=Read-ExpandingCompatibility $SourceForOwnerShell $Stored
+        if($Action -ceq 'Apply' -and -not (Same-ExpandingJson $Checked.sourceReceipt $script:ExpandingReceipt -Scope receipt)){
+            throw 'RELEASE_EXPANDING_CHECK_SOURCE_CHANGED'
+        }
         $script:RegistrySocketVolume='fortis-registry-read-'+$script:RegistryBoundReleaseNonce.Replace('-','')
         # A placeholder, not final material admission. The receiver's actual
         # profile digest replaces this only after paired readback.
