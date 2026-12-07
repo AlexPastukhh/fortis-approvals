@@ -1647,9 +1647,15 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                         return SimpleNamespace(f_flag=os.ST_RDONLY if Path(path)!=stage_dir or verify else 0)
                     with patch.object(boot.os,'statvfs',side_effect=flags), \
                          patch.object(ir,'read_controller_begin',return_value=begin_projection):
-                        return boot.frozen_pair_backup(next_pin,pair=pair2,holds=rb['holdSnapshot'],
+                        kwargs=dict(pair=pair2,holds=rb['holdSnapshot'],
                             phase_record=stop['next'],verify_only=verify,target=stage_dir,
                             expected_target=checked2['roots']['state'],ordinary={**ordinary,'begin':begin2,'publication':pub})
+                        if typed is not None and typed.v2:
+                            from fortis_approvals.tests.registry_image_fixture import run as registry_image
+                            return registry_image('frozen_pair_backup',next_pin,config=(cfg2,prepared,cfg2['semantic']),
+                                state=self.store.path,phase=seed.return_value,controller_begin=begin_projection,
+                                writable=() if verify else (stage_dir,),kwargs=kwargs)
+                        return boot.frozen_pair_backup(next_pin,**kwargs)
                 staged=stage_copy(False)
                 self.assertEqual(stage_copy(True),staged)
                 self.assertEqual(stage_copy(False),staged)
@@ -1661,11 +1667,18 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                          patch.object(boot,'STATE_PATH',stage_path), \
                          patch.object(pt,'_retained_source_evidence',side_effect=fixture_retained), \
                          patch.object(ir,'read_controller_begin',return_value=begin_projection):
-                        return boot.seal_bootstrap_registry_material(next_pin,review_sha256=None,evidence_sha256=None,
+                        kwargs=dict(review_sha256=None,evidence_sha256=None,
                             source_sha=req['observation']['mergeSha'],checked=checked2,authorization=auth,
                             seed=normal,begin=begin2,publication=pub,verify_only=verify,
                             expected_target=checked2['roots']['registry'],target=dest,
                             ordinary={'intent':intent,'check':check,'sourceReceipt':frozen,'stop':stop})
+                        if typed is not None and typed.v2:
+                            from fortis_approvals.tests.registry_image_fixture import run as registry_image
+                            return registry_image('seal_bootstrap_registry_material',next_pin,
+                                config=(cfg2,prepared,cfg2['semantic']),state=stage_path,
+                                phase=seed.return_value,controller_begin=begin_projection,
+                                transition_fixture=True,writable=() if verify else (dest,),kwargs=kwargs)
+                        return boot.seal_bootstrap_registry_material(next_pin,**kwargs)
                 actual_next=next_seal(False)
                 self.assertEqual(next_seal(True),actual_next)
                 self.assertEqual(actual_next['generation'],auth['targetGeneration'])
@@ -1673,7 +1686,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                 self.assertEqual(actual_next['fileHashes']['bootstrap-review.json'],review_pin)
                 self.assertEqual((dest/'bootstrap-evidence.json').read_bytes(),(config_root/'bootstrap-evidence.json').read_bytes())
                 self.assertEqual((dest/'bootstrap-main.bundle').read_bytes(),(config_root/'bootstrap-main.bundle').read_bytes())
-                if exceptional:
+                if exceptional or (typed is not None and typed.v2):
                     # Independent original-journal Return projection. No
                     # physical host action and no phase publication here;
                     # continue the ordinary successful path below.
@@ -1688,8 +1701,26 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                         with patch.object(boot,'_successor_inputs',return_value=(final_config,target,final_config['semantic'])), \
                              patch.object(ir,'read_controller_begin',return_value={'intent':intent,'revoked':False}), \
                              patch.object(pt,'_check_owner_readonly_mount'):
-                            returned=boot.read_ordinary_return(sealed['profileDigest'],intent=intent,begin=begin2,
-                                check=check,source_receipt=frozen,stop=stop,publication=return_pub)
+                            kwargs=dict(intent=intent,begin=begin2,check=check,
+                                source_receipt=frozen,stop=stop,publication=return_pub)
+                            if typed is not None and typed.v2:
+                                from fortis_approvals.tests.registry_image_fixture import run as registry_image
+                                returned=registry_image('read_ordinary_return',sealed['profileDigest'],
+                                    config=(final_config,target,final_config['semantic']),state=self.store.path,
+                                    phase=seed.return_value,controller_begin=begin_projection,kwargs=kwargs)
+                                # Re-hash the tampered manifest so the check
+                                # reaches the launch-pin relation, not only
+                                # a stale manifest digest.
+                                bad_check=copy.deepcopy(check)
+                                ba=bad_check['handoffHistory']['authorization']
+                                ba['manifest']['launchPinsDigest']='0'*64
+                                ba['job']['manifestDigest']=sc.digest(ba['manifest'])
+                                registry_image('read_ordinary_return',sealed['profileDigest'],
+                                    config=(final_config,target,final_config['semantic']),state=self.store.path,
+                                    phase=seed.return_value,controller_begin=begin_projection,
+                                    kwargs={**kwargs,'check':bad_check},deny='RELEASE_HANDOFF_LAUNCH_PINS_CHANGED')
+                            else:
+                                returned=boot.read_ordinary_return(sealed['profileDigest'],**kwargs)
                         self.assertEqual(returned['record']['phase'],'RECOVERY_HOLD')
                         self.assertEqual(returned['checkpoint'],begin2['checkpoint'])
                         from fortis_approvals.extensions.ordinary_handoff_readback import recover_original_delivery

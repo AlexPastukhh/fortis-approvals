@@ -389,8 +389,14 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                 'peerKeyDigest':spec['peerKeyDigest'],'frameKeyDigest':spec['frameKeyDigest']}
             preview_root=root/'preview';preview_root.mkdir(mode=0o700)
             put(preview_root/'enrollment-head.bundle',bundles[merge].read_bytes())
-            preview=boot.preview_expanding_registry(old_r_pin,normal=normal,spec=preview_spec,
-                gateway={**projected,'root':str(old_g)},evidence_root=preview_root,key_root=keys)
+            from fortis_approvals.tests.registry_image_fixture import run as registry_image
+            def image_preview(**extra):
+                return registry_image('preview_expanding_registry',old_r_pin,config=(cfg,old_r,pins),
+                    state=original.path,phase=(normal,mc.latest_projection(normal,committed=True,registry_digest=None)),
+                    provider_impact=impact,transition_fixture=True,
+                    kwargs=dict(normal=normal,spec=preview_spec,gateway={**projected,'root':str(old_g)},
+                                evidence_root=preview_root,key_root=keys,**extra))
+            preview=image_preview()
             test.assertEqual(preview['reviewContent'],{k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
             test.assertFalse(preview['deploymentAuthorized'])
             for changes in ({'predecessorEdge':{**review['predecessorEdge'],'reviewDigest':'0'*64}},
@@ -401,9 +407,7 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                     pt.reviewed_enrollment_edge(evroot,cfg,lin.domain,
                         review_digest=sc.digest(bad),evidence_digest=evpin)
             material_pin='9'*64
-            bound=boot.preview_expanding_registry(old_r_pin,normal=normal,spec=preview_spec,
-                gateway={**projected,'root':str(old_g)},evidence_root=preview_root,key_root=keys,
-                machine_material_adoption_digest=material_pin)
+            bound=image_preview(machine_material_adoption_digest=material_pin)
             self_review=bound['reviewContent']
             test.assertEqual(self_review,{**preview['reviewContent'],'machineMaterialAdoptionDigest':material_pin})
             test.assertEqual(bound['reviewContentDigest'],sc.digest(self_review))
@@ -863,7 +867,16 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     pair=boot.expanding_pair_material;reg=boot.prepare_expanding_registry_material;inspect=boot.inspect_expanding_registry
                     local.enter_context(patch.object(boot,'inspect_expanding_registry',side_effect=lambda *a,**kw:inspect(*a,**kw,evidence_root=evroot,key_root=keys)))
                     local.enter_context(patch.object(boot,'expanding_pair_material',side_effect=lambda *a,**kw:pair(*a,**kw,target=mounts['/state-target'],evidence_root=evroot)))
-                    local.enter_context(patch.object(boot,'prepare_expanding_registry_material',side_effect=lambda *a,**kw:reg(*a,**kw,state_target=mounts['/state-target'],target=mounts['/target'],evidence_root=evroot,key_root=keys)))
+                    def registry_material(profile,**kw):
+                        kwargs=dict(**kw,state_target=mounts['/state-target'],target=mounts['/target'],
+                                    evidence_root=evroot,key_root=keys)
+                        if prior_run:
+                            return registry_image('prepare_expanding_registry_material',profile,
+                                config=config(profile),state=original.path,
+                                phase=(read(inter/'record.json'),read(latest/'record.json')),
+                                provider_impact=impact,transition_fixture=True,writable=writable,kwargs=kwargs)
+                        return reg(profile,**kwargs)
+                    local.enter_context(patch.object(boot,'prepare_expanding_registry_material',side_effect=registry_material))
                     # Physical root identities only; the producer still
                     # independently opens and hashes every sealed file.
                     local.enter_context(patch.object(boot,'inspect_expanding_receiver_roots',side_effect=lambda cfg:{k:rootpin(mounts[dest]) for k,dest in (('validator','/run/fortis-registry-source'),('socket','/run/fortis-registry-read'),('evidence','/run/fortis-registry-source-evidence'))}))

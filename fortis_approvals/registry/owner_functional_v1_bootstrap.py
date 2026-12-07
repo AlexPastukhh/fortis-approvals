@@ -1137,8 +1137,8 @@ def preview_expanding_registry(expected_profile_sha256, *, normal, spec, gateway
                 and r.get('repository',r.get('subject',{}).get('repository'))==repo
                 for r in spec['enrollment']['context']),
             'SEMANTIC_ENROLLMENT_SCOPE_CHANGED')
-    from ..extensions.composite_authority import ContextEnrollment, enrollment_addition_coordinates
-    from ..extensions.semantic_enrollment import SemanticEnrollment
+    from ..integrations.registry_contracts.semantic_wire import (
+        ContextEnrollment, SemanticEnrollment, enrollment_addition_coordinates)
     proposed=spec['enrollment']
     semantic=SemanticEnrollment(proposed['semantic'],source_digest=proposed['sourceDigest'],
                                 expected_digest=proposed['semanticDigest'])
@@ -1307,7 +1307,7 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
     registry_enrollment(enrollment,authority=auth['successorAuthorityDigest'],
         repository=config['scope']['repository'],target=config['sourceWrite']['target'],
         internal_actor=pins['internalActor'],owner_actor=config['sourceWrite']['ownerActor'])
-    from ..extensions.composite_authority import enrollment_addition_coordinates
+    from ..integrations.registry_contracts.semantic_wire import enrollment_addition_coordinates
     if auth['schemaVersion']==3:
         previous_sem,previous_ctx=registry_enrollment(pins['enrollment'],
             authority=auth['predecessorAuthorityDigest'],repository=config['scope']['repository'],

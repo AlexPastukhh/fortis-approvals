@@ -174,7 +174,7 @@ def _ordinary_chain(intent, begin, check, source_receipt, stop):
             'MAINTENANCE_ORDINARY_HANDOVER_CHANGED')
     if 'handoffHistory' in check:
         proof=check['handoffHistory'];_handoff_history(proof)
-        from ...extensions.ordinary_handoff_readback import resolve_launch_context
+        from .maintenance_contract import resolve_launch_context
         handoff_auth=proof['authorization']
         resolve_launch_context(handoff_auth['job'],handoff_auth['manifest'],intent)
         sc.need(proof['preWitnessDigest']==intent['compatibility']['gateway']['companion']['authorityWitnessDigest'],

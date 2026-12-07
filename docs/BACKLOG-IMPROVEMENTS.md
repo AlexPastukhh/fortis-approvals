@@ -73,6 +73,29 @@ Windows source update; no Gateway image release needed. Further receipt,
 build and backup downtime optimizations require measured evidence; no
 artificial release or repeated deletion just to time them.
 
+## Registry Functional V1 — exact image closure correction (2026-12-07)
+
+After the accepted #306 source, CI and synchronization, the owner built and
+provisioned both candidate images but the Registry Preview stopped on a
+function-local import from a Gateway-only module. The final owner read-only
+diagnostic preserved the original sync, incumbent authority and resources.
+This correction places the finite enrollment addition relation in the shared
+semantic wire contract, retains the Gateway export, and resolves the Registry
+ordinary launch context directly from the shared maintenance contract.
+No change to the catalog, Dockerfile COPY scope, history/policy contracts,
+grants, or Executor source. Required linked Source CI cases now execute the
+actual Preview/Prepare and typed ordinary backup/seal/Return functions in an
+isolated exact Registry Python COPY layer, with explicit synthetic historical,
+provider and OS inputs, verified module origins and a tampered launch-pin
+denial. The targeted local linked and enrollment regressions pass; actual CI
+on a published correction HEAD and independent source acceptance are pending.
+Before a new merge, preserve the original #306 prefix and receipts and verify
+the exact permitted publication suffix on a fresh protected cut. New provider
+evidence and terminal sync are required for a fourth manual v3 edge; source
+revision 20 is not claimed before actual accounting. All existing resources
+KEEP; corrected image Preview, protected delivery and ordinary I4/E2–E5 live
+acceptance remain open. No new runtime or publication authorization.
+
 ## Registry Functional V1 — startup and staged admission checkpoint (2026-12-03)
 
 This source candidate binds the release adapter before restoring retained

@@ -131,6 +131,19 @@ MILESTONES = {
         ("Return and fresh Check", "LINKED_RETURN_AND_EXACT_EDGE_RETRY_PASS"),
     ),
 }
+# The required linked jobs must actually enter the exact Registry COPY layer;
+# a source-tree-only green run cannot substitute for these milestones.
+for _epoch in ("handoff_epoch_forward", "handoff_epoch_return"):
+    MILESTONES[_epoch] = (
+        ("Registry package-only Preview", "REGISTRY_COPY_ENTRYPOINT_PASS preview_expanding_registry ACTUAL"),
+        ("Registry package-only Prepare", "REGISTRY_COPY_ENTRYPOINT_PASS prepare_expanding_registry_material ACTUAL"),
+    )
+MILESTONES["ordinary_v2_phase_stock"] += (
+    ("Registry package-only frozen backup", "REGISTRY_COPY_ENTRYPOINT_PASS frozen_pair_backup ACTUAL"),
+    ("Registry package-only material seal", "REGISTRY_COPY_ENTRYPOINT_PASS seal_bootstrap_registry_material ACTUAL"),
+    ("Registry package-only Return", "REGISTRY_COPY_ENTRYPOINT_PASS read_ordinary_return ACTUAL"),
+    ("Registry package-only launch-pin denial", "REGISTRY_COPY_ENTRYPOINT_PASS read_ordinary_return DENY RELEASE_HANDOFF_LAUNCH_PINS_CHANGED"),
+)
 MILESTONES["expanding_manual_forward"] = MILESTONES["expanding_forward"] + (
     ("Manual post-sync witness", "LINKED_MANUAL_POST_SYNC_WITNESS_PASS"),
     ("State RW/RO and lost ACK", "LINKED_MANUAL_STATE_RW_RO_LOST_ACK_PASS"),

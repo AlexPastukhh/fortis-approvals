@@ -386,6 +386,47 @@ def enrollment_choices(coordinate):
     return HANDOFF_CHOICES.get(tuple(coordinate[1:3]),frozenset(('DENY','ASK','ALLOW')))
 
 
+def enrollment_addition_coordinates(previous_context,previous_semantic,enrollment,semantic,*,review=None):
+    """Common finite additive scope relation, also used before owner review."""
+    old_context=previous_context.metadata()['grants']
+    old_semantic=previous_semantic.metadata()['grants']
+    new_context=enrollment.metadata()['grants']
+    new_semantic=semantic.metadata()['grants']
+    def rows(values):return {canonical(row) for row in values}
+    need(rows(old_context)<=rows(new_context) and rows(old_semantic)<=rows(new_semantic)
+         and (rows(old_context)!=rows(new_context) or rows(old_semantic)!=rows(new_semantic)),
+         'COMPOSITE_ENROLLMENT_NOT_ADDITIVE')
+    # No new identities or repositories in this finite upgrade.
+    principals={row['actor'] for row in old_semantic}
+    repositories={row['subject']['repository'] for row in old_semantic}
+    need(all(row['actor'] in principals and row['subject']['repository'] in repositories
+             for row in new_semantic)
+         and all(row['parent'][0] in principals and row['child'][0] in principals
+                 and row.get('repository',row.get('subject',{}).get('repository')) in repositories
+                 for row in new_context),'COMPOSITE_ENROLLMENT_IDENTITY_CHANGED')
+    additions=[r for r in new_semantic if canonical(r) not in rows(old_semantic)]
+    handoff=[r for r in additions if (r['service'],r['operation']) in HANDOFF_CHOICES]
+    if handoff or (review is not None and review['schemaVersion']==3):
+        need(review is not None and review['schemaVersion']==3
+             and rows(old_context)==rows(new_context) and len(additions)==len(handoff),
+             'COMPOSITE_HANDOFF_ADDITION_CHANGED')
+        owner=review['ownerPrincipal']
+        def coordinates(rs):
+            return {(r['actor'],r['service'],r['operation'],r['target']) for r in rs
+                    if (r['service'],r['operation']) in HANDOFF_CHOICES}
+        epochs=tuple({(owner,*action,'fortis-approvals') for action in e} for e in HANDOFF_EPOCHS)
+        before=coordinates(old_semantic);after=coordinates(new_semantic)
+        # Only exact owner additive epochs. New phase decisions are ASK
+        # coordinates, never a consequence of CHECK or PREPARE.
+        need((not before or before in epochs) and after in epochs and before<after
+             and coordinates(handoff)==after-before
+             and len(handoff)==len(after-before)
+             and owner in principals and all(r['subject']=={'repository':'AlexPastukhh/fortis-approvals'}
+                                               for r in handoff),
+             'COMPOSITE_HANDOFF_ADDITION_CHANGED')
+    return previous_semantic.coordinates()
+
+
 class SemanticEnrollment:
     def __init__(self,rows,*,source_digest,expected_digest):
         sc.hex_id(source_digest,64);sc.hex_id(expected_digest,64)
