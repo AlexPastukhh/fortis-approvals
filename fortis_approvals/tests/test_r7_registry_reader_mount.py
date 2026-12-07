@@ -471,6 +471,15 @@ class RegistryTrustedMountTests(unittest.TestCase):
                  'from fortis_approvals.registry.owner_functional_v1_bootstrap import bootstrap_phase_plan,seal_bootstrap_registry_material;'
                  'from fortis_approvals.integrations.registry_contracts.maintenance_contract import hold_snapshot,bootstrap_final_handoff;'
                  'assert bootstrap_phase_plan.__module__.endswith("maintenance_contract");'
+                 'import ast,inspect;'
+                 'from fortis_approvals.registry import owner_functional_v1_bootstrap as boot;'
+                 'funcs=(boot.preview_expanding_registry,boot.prepare_expanding_registry_material);'
+                 'nodes=[n for f in funcs for n in ast.walk(ast.parse(inspect.getsource(f))) '
+                 'if isinstance(n,ast.ImportFrom) and n.level];'
+                 'exec(compile(ast.Module(body=nodes,type_ignores=[]),"<registry-local-imports>","exec"),'
+                 'dict(__name__=boot.__name__,__package__=boot.__package__));'
+                 'assert "fortis_approvals.extensions.composite_authority" not in sys.modules;'
+                 'assert "fortis_approvals.extensions.owner_policy_engine_v2" not in sys.modules;'
                  'print("INACTIVE_REGISTRY_IMAGE_IMPORT_PASS")']
             result=subprocess.run(cmd, capture_output=True,text=True,timeout=10)
             self.assertEqual(result.returncode,0,result.stderr)

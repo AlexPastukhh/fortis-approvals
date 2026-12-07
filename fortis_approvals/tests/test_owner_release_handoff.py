@@ -827,6 +827,72 @@ class ReleaseStartupTests(unittest.TestCase):
                     row('read_handoff',repository='Other/repo')):
             with self.assertRaises(Denied):semantic(retained+[bad],next_source)
 
+    def test_full_reviewed_epoch_55_to_62_retains_context5_and_defaults_deny(self):
+        from fortis_approvals.integrations.registry_contracts import semantic_wire as wire
+        from fortis_approvals.extensions import composite_authority as gateway
+        from fortis_approvals.integrations.registry_contracts import maintenance_contract
+        from fortis_approvals.extensions import ordinary_handoff_readback
+        self.assertIs(gateway.enrollment_addition_coordinates,wire.enrollment_addition_coordinates)
+        self.assertIs(ordinary_handoff_readback.resolve_launch_context,maintenance_contract.resolve_launch_context)
+        owner='fixture-owner';repo='AlexPastukhh/fortis-approvals';target='fortis-approvals'
+        def row(service,op,actor=owner,subject=None):
+            return dict(actor=actor,service=service,operation=op,target=target,
+                        subject=subject or {'repository':repo})
+        def subject(n):
+            return dict(repository=repo,targetId='fixture-'+str(n),environment='test')
+        retained=[row('registry','get_component',subject=subject(n)) for n in range(49)]
+        retained += [row('release','merge_and_register'),row('release','merge_and_register','other-owner')]
+        retained += [row('registry',op,subject=subject(0)) for op in
+                     ('begin_release_group','begin_release','report_release_results','report_release_result')]
+        grants=[wire.ContextGrant(owner,'begin_release_group',target,target,repo,
+                    subject(n)['targetId'],'test',wire.definition('registry','begin_release_group').definition_digest)
+                for n in range(3)]
+        grants += [wire.MergeContextGrant(owner,target,service,op,target,repo,
+                    wire.definition('release','merge_and_register').definition_digest)
+                   for service,op in (('github','merge_pull_request'),('registry','register_merge'))]
+        context_rows=[g.record() for g in grants]
+        def pin(rows,source):
+            return sc.digest(dict(schemaVersion=1,sourceDigest=source,grants=sorted(rows,key=sc.canonical)))
+        def sem(rows,source='b'*64):
+            return wire.SemanticEnrollment(rows,source_digest=source,expected_digest=pin(rows,source))
+        def ctx(rows,source='b'*64):
+            return wire.ContextEnrollment.from_reviewed_rows(rows,source_digest=source,expected_digest=pin(rows,source))
+        old=sem(retained,'a'*64);old_c=ctx(context_rows,'a'*64);new_c=ctx(context_rows)
+        additions=[row(service,op) for service,op in sorted(wire.HANDOFF_CHOICES)]
+        new=sem(retained+additions)
+        self.assertEqual((len(old.metadata()['grants']),len(new.metadata()['grants']),len(new_c.metadata()['grants'])),(55,62,5))
+        self.assertEqual(old_c.metadata()['grants'],new_c.metadata()['grants'])
+        self.assertEqual({sc.canonical(r) for r in retained},{sc.canonical(r) for r in new.metadata()['grants'] if
+                         (r['service'],r['operation']) not in wire.HANDOFF_CHOICES})
+        coords=sorted(old.coordinates()|{tuple(r[k]) for r in context_rows for k in ('parent','child')})
+        incumbent=dict(baseline=[[list(k),'ALLOW' if k[2]=='get_component' else 'DENY'] for k in coords],
+                       choices=[[list(k),['ALLOW','ASK','DENY']] for k in coords],
+                       scope={'compositeContext':old_c.sha,'semanticScope':old.sha})
+        review={'schemaVersion':3,'ownerPrincipal':owner}
+        def project(s=new,c=new_c,r=review):
+            return gateway.project_enrollment_review_authority(incumbent,
+                expected_predecessor_digest=sc.digest(incumbent),previous_context=old_c,previous_semantic=old,
+                enrollment=c,semantic=s,review=r)
+        result=project()
+        self.assertEqual([r for r in result['baseline'] if tuple(r[0]) in coords],incumbent['baseline'])
+        self.assertEqual([r for r in result['choices'] if tuple(r[0]) in coords],incumbent['choices'])
+        baseline={tuple(k):v for k,v in result['baseline']};choices={tuple(k):v for k,v in result['choices']}
+        self.assertEqual(len(baseline),len(coords)+7)
+        for service,op in wire.HANDOFF_CHOICES:
+            key=(owner,service,op,target)
+            self.assertEqual(baseline[key],'DENY')
+            self.assertEqual(choices[key],sorted(wire.HANDOFF_CHOICES[service,op]))
+        for bad in (None,{'schemaVersion':2,'ownerPrincipal':owner},
+                    {'schemaVersion':3,'ownerPrincipal':'other-owner'}):
+            with self.assertRaises(Denied):project(r=bad)
+        for rows in (retained[1:]+additions,retained+additions[:-1],
+                     retained+[{**r,'actor':'other-owner'} for r in additions],
+                     retained+[{**r,'actor':'unknown-owner'} for r in additions]):
+            with self.assertRaises(Denied):project(s=sem(rows))
+        with self.assertRaises(Denied):project(c=ctx(context_rows[:-1]))
+        for changes in ({'target':'other-target'},{'subject':{'repository':'Other/repo'}}):
+            with self.assertRaises(Denied):sem(retained+[{**r,**changes} for r in additions])
+
     def test_explicit_binding_requires_reviewed_successor_before_state_creation(self):
         from fortis_approvals.r7_unified_server import create_servers
         from fortis_approvals.r7_unified_candidate import build_r7_unified_candidate
