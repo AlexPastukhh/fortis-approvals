@@ -211,7 +211,7 @@ class ReviewedHistoryEvidence:
             else:need(review['schemaVersion'] in (1,2),'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
             reviewed=addition['reviewedWitness'] if sync_mode else witness
             if sync_mode:
-                from ..integrations.registry_contracts.bootstrap_continuation import receipt_pin_contract
+                from ..integrations.registry_contracts.source_lineage_contract import receipt_pin_contract
                 proof=addition['deliverySync']
                 fields(proof,('binding','sync','witness'))
                 binding=proof['binding']

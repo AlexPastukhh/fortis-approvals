@@ -320,11 +320,9 @@ def read_bootstrap_review(root, expected_review_sha256):
     version=review.get('schemaVersion')
     sc.need(type(version) is int and version in (1,2,3,4,5),'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
     if version==5:
-        from ..integrations.registry_contracts import bootstrap_continuation as bc
-        return bc.postmerge_prepare_contract(review)
+        return lineage.postmerge_prepare_contract(review)
     if version in (3,4):
-        from ..integrations.registry_contracts import bootstrap_continuation as bc
-        return (bc.review_contract if version==3 else bc.rebind_review_contract)(review)
+        return (lineage.review_contract if version==3 else lineage.rebind_review_contract)(review)
     fields=('schemaVersion','prefix','proposal','authorityDigest','authorityWitnessDigest',
             'primaryRecordDigest','gatewayBackupDigest','registryBackupDigest','ownerReviewProofDigest')
     sc.fields(review,fields+('external','reviewInputDigest') if version==2 else fields)
@@ -355,19 +353,18 @@ def prepare_bootstrap_review_candidate(verifier, observed, ci, *, predecessor, a
     """
     sc.need(type(verifier) is SuccessorImpact,'SOURCE_BOOTSTRAP_REVIEW_CHANGED')
     old=predecessor['proposal']
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.need(sum((recovery_successor,continuation_successor,rebind_successor))<=1,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
     if rebind_successor:
         sc.need((old['number'],old['headSha'],old['treeSha'],old['baseSha'])==
-                (293,bc.HEAD_293,bc.TREE_293,bc.MERGE_292),bc.REBIND_ERROR)
+                (293,lineage.HEAD_293,lineage.TREE_293,lineage.MERGE_292),lineage.REBIND_ERROR)
     if continuation_successor:
         sc.need((old['number'],old['headSha'],old['treeSha'],old['baseSha'])==
-                (292,bc.HEAD_292,bc.TREE_292,bc.BASE_292),'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
+                (292,lineage.HEAD_292,lineage.TREE_292,lineage.BASE_292),'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
     if recovery_successor:
         sc.need(old['number']==291 and old['headSha']==sources._RECOVERY_291_HEAD
                 and old['treeSha']==sources._RECOVERY_291_TREE
                 and old['baseSha']==sources._BOOTSTRAP_BASE,'SOURCE_BOOTSTRAP_RECOVERY_SCOPE')
-    base=bc.MERGE_293 if rebind_successor else bc.MERGE_292 if continuation_successor else sources._RECOVERY_291 if recovery_successor else sources._BOOTSTRAP_BASE
+    base=lineage.MERGE_293 if rebind_successor else lineage.MERGE_292 if continuation_successor else sources._RECOVERY_291 if recovery_successor else sources._BOOTSTRAP_BASE
     sc.need(observed['baseSha']==predecessor['observation']['mergeSha']==base
             and observed['number']>(293 if rebind_successor else 292 if continuation_successor else 291 if recovery_successor else 289)
             and observed['catalogSha256']==old['catalogSha256']
@@ -411,14 +408,13 @@ def verify_bootstrap_owner_review(review, raw, *, merged_at):
             'SOURCE_BOOTSTRAP_OWNER_REVIEW_CHANGED')
     proof=sc.loads_strict(raw)
     sc.fields(proof,('schema','decision','reviewContentDigest','reviewedAt'))
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     recovery=review.get('schemaVersion')==2
     continuation=review.get('schemaVersion')==3
     rebind=review.get('schemaVersion')==4
-    sc.need(proof['schema']==(bc.REBIND_SCHEMA if rebind else 'fortis-registry-bootstrap-continuation-v3' if continuation else
+    sc.need(proof['schema']==(lineage.REBIND_SCHEMA if rebind else 'fortis-registry-bootstrap-continuation-v3' if continuation else
                               'fortis-registry-bootstrap-recovery-v2' if recovery else
                               'fortis-registry-bootstrap-review-v1')
-            and proof['decision']==(bc.REBIND_DECISION if rebind else 'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION' if continuation else
+            and proof['decision']==(lineage.REBIND_DECISION if rebind else 'APPROVE_BOOTSTRAP_DELIVERY_CORRECTION' if continuation else
                                     'ACCOUNT_EXTERNAL_291_AND_APPROVE_SUCCESSOR' if recovery else
                                     'APPROVE_BOOTSTRAP_MERGE')
             and proof['reviewContentDigest']==sc.digest({k:v for k,v in review.items()
@@ -426,8 +422,8 @@ def verify_bootstrap_owner_review(review, raw, *, merged_at):
             and type(proof['reviewedAt']) is int and type(merged_at) is int
             and 0<proof['reviewedAt']<merged_at
             and (not recovery or 0<review['external']['mergedAt']<proof['reviewedAt'])
-            and (not continuation or bc.ORIGINAL_MERGED_AT<proof['reviewedAt'])
-            and (not rebind or bc.MERGED_293_AT<proof['reviewedAt']),
+            and (not continuation or lineage.ORIGINAL_MERGED_AT<proof['reviewedAt'])
+            and (not rebind or lineage.MERGED_293_AT<proof['reviewedAt']),
             'SOURCE_BOOTSTRAP_OWNER_REVIEW_ORDER_UNPROVEN')
     return proof
 
@@ -612,26 +608,25 @@ def reviewed_bootstrap_recovery(root,config,*,review,evidence,expected_review_sh
 
 def continuation_material(review,evidence):
     """Read the exact prior canonical records embedded in the new evidence."""
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
-    bc.review_contract(review)
+    lineage.review_contract(review)
     sc.fields(evidence,('reviewDigest','observation','ci','body','bundleSha256','mergedAt','association',
                         'priorReview','priorEvidence','priorOwnerProof','delivery'))
     import base64
     old,prior,encoded=(evidence[k] for k in ('priorReview','priorEvidence','priorOwnerProof'))
     sc.need(type(encoded) is str and len(encoded)<=5500,'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
     proof_raw=base64.b64decode(encoded,validate=True)
-    sc.need(sc.digest(old)==bc.REVIEW_292 and sc.digest(prior)==bc.EVIDENCE_292
-            and hashlib.sha256(proof_raw).hexdigest()==bc.PROOF_292 and old['schemaVersion']==2
-            and old['ownerReviewProofDigest']==bc.PROOF_292 and old['authorityWitnessDigest']==bc.ORIGINAL_WITNESS
-            and prior['reviewDigest']==bc.REVIEW_292 and prior['mergedAt']==bc.ORIGINAL_MERGED_AT
+    sc.need(sc.digest(old)==lineage.REVIEW_292 and sc.digest(prior)==lineage.EVIDENCE_292
+            and hashlib.sha256(proof_raw).hexdigest()==lineage.PROOF_292 and old['schemaVersion']==2
+            and old['ownerReviewProofDigest']==lineage.PROOF_292 and old['authorityWitnessDigest']==lineage.ORIGINAL_WITNESS
+            and prior['reviewDigest']==lineage.REVIEW_292 and prior['mergedAt']==lineage.ORIGINAL_MERGED_AT
             and old['proposal']['number']==292
-            and prior['observation']['mergeSha']==bc.MERGE_292
+            and prior['observation']['mergeSha']==lineage.MERGE_292
             and all(review[k]==old[k] for k in ('prefix','authorityDigest','primaryRecordDigest',
                                                'gatewayBackupDigest','registryBackupDigest')),
             'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
     proof=verify_bootstrap_owner_review(old,proof_raw,merged_at=prior['mergedAt'])
-    sc.need(proof['reviewedAt']==bc.ORIGINAL_REVIEWED_AT,'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
-    bc.delivery_contract(review,evidence['delivery'])
+    sc.need(proof['reviewedAt']==lineage.ORIGINAL_REVIEWED_AT,'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
+    lineage.delivery_contract(review,evidence['delivery'])
     sc.need(evidence['reviewDigest']==sc.digest(review)
             and evidence['mergedAt']==evidence['delivery']['mergedAt']
             and evidence['observation']['mergeSha']==evidence['delivery']['mergeSha'],
@@ -641,13 +636,12 @@ def continuation_material(review,evidence):
 
 def reviewed_bootstrap_continuation(root,config,*,review,evidence,expected_review_sha256,
                                   expected_evidence_sha256,expected_source_sha,view,store):
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
             and review['prefix']==bootstrap_prefix(view,store),'SOURCE_BOOTSTRAP_CONTINUATION_CHANGED')
     old,prior=continuation_material(review,evidence)
     edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
-        expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
-        expected_source_sha=bc.MERGE_292,view=view,store=store)
+        expected_review_sha256=lineage.REVIEW_292,expected_evidence_sha256=lineage.EVIDENCE_292,
+        expected_source_sha=lineage.MERGE_292,view=view,store=store)
     edge=_continuation_edge(config,review,evidence,expected_source_sha,original,third)
     return _verify_recovery_bundle(root,config,evidence,expected_source_sha,[*edges,edge],manifest)
 
@@ -675,21 +669,20 @@ def _continuation_edge(config,review,evidence,expected_source_sha,original,third
 
 def _verify_authority_provenance(provenance):
     """Check the pinned factual projection independently of the runtime inputs."""
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
-    sc.need(sc.digest(provenance)==bc.AUTHORITY_PROVENANCE,bc.REBIND_ERROR)
+    sc.need(sc.digest(provenance)==lineage.AUTHORITY_PROVENANCE,lineage.REBIND_ERROR)
     r,g=provenance['registry'],provenance['gateway']
     sc.need(provenance['pairedBindingsMatch'] is True and provenance['protectedReviewsMatch'] is True
             and r['registryWriterPreserved'] is True and g['gatewayCompositionPreserved'] is True
             and g['policyHistoryPreserved'] is True
             and r['binding288']==g['binding288'] and r['binding289']==g['binding289']
-            and r['profile289Sha256']==bc.REGISTRY_289 and g['profile289Sha256']==bc.GATEWAY_289
-            and r['transitionManifestDigest']==bc.TRANSITION_287
-            and r['historicalAuthorityDigest']==bc.HISTORICAL_AUTHORITY
-            and r['historicalPredecessorPolicyDigest']==g['historicalPredecessorPolicyDigest']==bc.PREDECESSOR_POLICY
-            and r['authority288']==r['authority289']==g['authority288']==g['authority289']==bc.CURRENT_AUTHORITY
-            and bc.HISTORICAL_AUTHORITY!=bc.CURRENT_AUTHORITY
-            and provenance['closedPrefix']['deliveryProofSha256']==bc.DELIVERY_293
-            and provenance['closedPrefix']['deliveryWitnessDigest']==bc.WITNESS_293,bc.REBIND_ERROR)
+            and r['profile289Sha256']==lineage.REGISTRY_289 and g['profile289Sha256']==lineage.GATEWAY_289
+            and r['transitionManifestDigest']==lineage.TRANSITION_287
+            and r['historicalAuthorityDigest']==lineage.HISTORICAL_AUTHORITY
+            and r['historicalPredecessorPolicyDigest']==g['historicalPredecessorPolicyDigest']==lineage.PREDECESSOR_POLICY
+            and r['authority288']==r['authority289']==g['authority288']==g['authority289']==lineage.CURRENT_AUTHORITY
+            and lineage.HISTORICAL_AUTHORITY!=lineage.CURRENT_AUTHORITY
+            and provenance['closedPrefix']['deliveryProofSha256']==lineage.DELIVERY_293
+            and provenance['closedPrefix']['deliveryWitnessDigest']==lineage.WITNESS_293,lineage.REBIND_ERROR)
 
 
 def _verify_authority_rebind(provenance,config,manifest,rows,retained):
@@ -700,7 +693,6 @@ def _verify_authority_rebind(provenance,config,manifest,rows,retained):
     The owner entrypoint also verifies the exact incumbent profile and writer
     before cloning. A supplied hash alone cannot select another authority.
     """
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     _verify_authority_provenance(provenance)
     r=provenance['registry']
     sc.need(sc.digest(manifest)==config['semantic']['transitionDigest']==r['transitionManifestDigest']
@@ -708,47 +700,45 @@ def _verify_authority_rebind(provenance,config,manifest,rows,retained):
             and sc.digest(manifest['old']['policy'])==r['historicalPredecessorPolicyDigest']
             and config['sourceWrite']['policyAuthorityDigest']==r['authority289']
             and config['sourceWrite']['validatorRevision']==r['validatorRevision']==manifest['successor']['validatorRevision']
-            and tuple(row['evidenceDigest'] for row in rows)==bc.ORIGINAL_EVIDENCE_PINS
-            and tuple(sc.digest(record) for record in retained)==bc.ORIGINAL_EVIDENCE_PINS,bc.REBIND_ERROR)
+            and tuple(row['evidenceDigest'] for row in rows)==lineage.ORIGINAL_EVIDENCE_PINS
+            and tuple(sc.digest(record) for record in retained)==lineage.ORIGINAL_EVIDENCE_PINS,lineage.REBIND_ERROR)
 
 
 def rebind_material(review,evidence):
     """Verify unchanged #292/#293 originals and genuine new chronology."""
     import base64
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
-    bc.rebind_review_contract(review)
+    lineage.rebind_review_contract(review)
     sc.fields(evidence,('reviewDigest','observation','ci','body','bundleSha256','mergedAt','association',
                         'priorEvidence','priorOwnerProof','authorityProvenance','delivery'))
     prior=evidence['delivery']['prior']['review'];previous=evidence['priorEvidence']
     encoded=evidence['priorOwnerProof']
-    sc.need(type(encoded) is str and len(encoded)<=5500,bc.REBIND_ERROR)
+    sc.need(type(encoded) is str and len(encoded)<=5500,lineage.REBIND_ERROR)
     raw=base64.b64decode(encoded,validate=True)
-    sc.need(sc.digest(prior)==bc.REVIEW_293 and sc.digest(previous)==bc.EVIDENCE_293
-            and hashlib.sha256(raw).hexdigest()==bc.PROOF_293
-            and sc.digest(evidence['authorityProvenance'])==review['authorityProvenanceDigest']==bc.AUTHORITY_PROVENANCE
+    sc.need(sc.digest(prior)==lineage.REVIEW_293 and sc.digest(previous)==lineage.EVIDENCE_293
+            and hashlib.sha256(raw).hexdigest()==lineage.PROOF_293
+            and sc.digest(evidence['authorityProvenance'])==review['authorityProvenanceDigest']==lineage.AUTHORITY_PROVENANCE
             and previous['delivery']==evidence['delivery']['prior']['delivery']
-            and previous['mergedAt']==bc.MERGED_293_AT,bc.REBIND_ERROR)
+            and previous['mergedAt']==lineage.MERGED_293_AT,lineage.REBIND_ERROR)
     old,original=continuation_material(prior,previous)
     proof=verify_bootstrap_owner_review(prior,raw,merged_at=previous['mergedAt'])
-    sc.need(proof['reviewedAt']==bc.REVIEWED_293_AT,bc.REBIND_ERROR)
-    bc.rebind_delivery_contract(review,evidence['delivery'])
+    sc.need(proof['reviewedAt']==lineage.REVIEWED_293_AT,lineage.REBIND_ERROR)
+    lineage.rebind_delivery_contract(review,evidence['delivery'])
     sc.need(evidence['reviewDigest']==sc.digest(review)
             and evidence['mergedAt']==evidence['delivery']['mergedAt']
-            and evidence['observation']['mergeSha']==evidence['delivery']['mergeSha'],bc.REBIND_ERROR)
+            and evidence['observation']['mergeSha']==evidence['delivery']['mergeSha'],lineage.REBIND_ERROR)
     return old,original,prior,previous
 
 
 def reviewed_bootstrap_rebind(root,config,*,review,evidence,expected_review_sha256,
                              expected_evidence_sha256,expected_source_sha,view,store):
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
-            and review['prefix']==bootstrap_prefix(view,store),bc.REBIND_ERROR)
+            and review['prefix']==bootstrap_prefix(view,store),lineage.REBIND_ERROR)
     old,prior,review293,evidence293=rebind_material(review,evidence)
     edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
-        expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
-        expected_source_sha=bc.MERGE_292,view=view,store=store,
+        expected_review_sha256=lineage.REVIEW_292,expected_evidence_sha256=lineage.EVIDENCE_292,
+        expected_source_sha=lineage.MERGE_292,view=view,store=store,
         authority_provenance=evidence['authorityProvenance'])
-    edges.append(_continuation_edge(config,review293,evidence293,bc.MERGE_293,original,third))
+    edges.append(_continuation_edge(config,review293,evidence293,lineage.MERGE_293,original,third))
     edges.append(_continuation_edge(config,review,evidence,expected_source_sha,original,third))
     return _verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
 
@@ -769,14 +759,13 @@ def _provider_epoch(value):
 def _postmerge_owner_observation(edge,record):
     """Bound original owner-side provider bytes, never Git commit time."""
     import base64
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     encoded=record['ownerMergeBase64']
-    sc.need(type(encoded) is str and 0<len(encoded)<=87384,bc.POSTMERGE_ERROR)
+    sc.need(type(encoded) is str and 0<len(encoded)<=87384,lineage.POSTMERGE_ERROR)
     try:
         raw=base64.b64decode(encoded,validate=True)
     except ValueError:
-        raise Denied(bc.POSTMERGE_ERROR) from None
-    sc.need(0<len(raw)<=65536,bc.POSTMERGE_ERROR)
+        raise Denied(lineage.POSTMERGE_ERROR) from None
+    sc.need(0<len(raw)<=65536,lineage.POSTMERGE_ERROR)
     pr=sc.loads_strict(raw)
     p=edge['proposal'];o=edge['observation']
     body=record['body']
@@ -790,7 +779,7 @@ def _postmerge_owner_observation(edge,record):
             and pr['head']['repo']['full_name']==pr['base']['repo']['full_name']==p['repository']
             and pr['merged_by']['login']==p['repository'].split('/')[0]
             and pr['body']==body and _provider_epoch(pr['merged_at'])==edge['mergedAt'],
-            bc.POSTMERGE_ERROR)
+            lineage.POSTMERGE_ERROR)
 
 
 def _postmerge_workflows(ci,edge,original_ci):
@@ -799,7 +788,6 @@ def _postmerge_workflows(ci,edge,original_ci):
     The native observation producer separately checks latest attempts and
     stable provider inventory. The protected material binds its exact rows.
     """
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     p=edge['proposal']
     sc.fields(ci,('kind','repository','number','baseSha','headSha','expectedPolicyPins',
                   'runs','checks','historicalRules','bodyAtMerge','historicalAssociation',
@@ -809,24 +797,24 @@ def _postmerge_workflows(ci,edge,original_ci):
             and ci['expectedPolicyPins']=={k:original_ci[k] for k in
                 ('policyDigest','rulesDigest','compositionDigest','validatorRevision')}
             and ci['historicalRules']==ci['bodyAtMerge']=='UNKNOWN'
-            and ci['preMergeReview']=='NOT_PERFORMED',bc.POSTMERGE_ERROR)
+            and ci['preMergeReview']=='NOT_PERFORMED',lineage.POSTMERGE_ERROR)
     sc.hex_id(ci['validatedImpactDigest'],64)
     workflows=_workflow_check_pins(ci['runs'],ci['checks'],p)
-    sc.need(_workflow_pins(ci)==_workflow_pins(original_ci),bc.POSTMERGE_ERROR)
+    sc.need(_workflow_pins(ci)==_workflow_pins(original_ci),lineage.POSTMERGE_ERROR)
     assoc=[r['association'] for r in ci['runs']]
     _recovery_ci_association(ci,assoc,p,allow_missing=True)
     sc.need(ci['historicalAssociation']==('UNKNOWN' if any(not a['pullRequests'] for a in assoc)
-                    else 'OBSERVED_AFTER_MERGE'),bc.POSTMERGE_ERROR)
+                    else 'OBSERVED_AFTER_MERGE'),lineage.POSTMERGE_ERROR)
     run_ids=set();workflow_ids=set();job_ids=set()
     for r in ci['runs']:
         sc.fields(r,('runId','attempt','workflowId','workflowPath','workflowSha256',
                      'runNumber','jobs','association'))
         sc.need(all(type(r[k]) is int and r[k]>0 for k in ('runId','attempt','workflowId','runNumber'))
-                and r['runId'] not in run_ids and r['workflowId'] not in workflow_ids,bc.POSTMERGE_ERROR)
+                and r['runId'] not in run_ids and r['workflowId'] not in workflow_ids,lineage.POSTMERGE_ERROR)
         run_ids.add(r['runId']);workflow_ids.add(r['workflowId'])
         for j in r['jobs']:
             sc.fields(j,('id','name','status','conclusion'))
-            sc.need(type(j['id']) is int and j['id']>0 and j['id'] not in job_ids,bc.POSTMERGE_ERROR)
+            sc.need(type(j['id']) is int and j['id']>0 and j['id'] not in job_ids,lineage.POSTMERGE_ERROR)
             job_ids.add(j['id'])
     checks=set()
     for c in ci['checks']:
@@ -836,9 +824,9 @@ def _postmerge_workflows(ci,edge,original_ci):
                 and c['appId']==15368 and c['appSlug']=='github-actions'
                 and c['checkRunId'] not in checks
                 and _provider_epoch(c['startedAt'])<=_provider_epoch(c['completedAt'])<=edge['mergedAt'],
-                bc.POSTMERGE_ERROR)
+                lineage.POSTMERGE_ERROR)
         checks.add(c['checkRunId'])
-    sc.need(checks==job_ids,bc.POSTMERGE_ERROR)
+    sc.need(checks==job_ids,lineage.POSTMERGE_ERROR)
     return workflows
 
 
@@ -849,29 +837,28 @@ def postmerge_material(prepare,evidence):
     digest is in that decision's content (no digest/approval cycle).
     """
     import base64
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
-    bc.postmerge_prepare_contract(prepare)
+    lineage.postmerge_prepare_contract(prepare)
     sc.fields(evidence,('bundleSha256','priorEvidence','priorOwnerProof','authorityProvenance',
                         'delivery','edgeEvidence'))
-    sc.need(sc.digest(evidence)==prepare['evidenceDigest'],bc.POSTMERGE_ERROR)
+    sc.need(sc.digest(evidence)==prepare['evidenceDigest'],lineage.POSTMERGE_ERROR)
     sc.hex_id(evidence['bundleSha256'],64)
-    delivery=bc.postmerge_delivery_contract(prepare,evidence['delivery'])
+    delivery=lineage.postmerge_delivery_contract(prepare,evidence['delivery'])
     review293=delivery['prior']['review'];previous=evidence['priorEvidence']
     encoded=evidence['priorOwnerProof']
-    sc.need(type(encoded) is str and len(encoded)<=5500,bc.POSTMERGE_ERROR)
+    sc.need(type(encoded) is str and len(encoded)<=5500,lineage.POSTMERGE_ERROR)
     try:
         raw=base64.b64decode(encoded,validate=True)
     except ValueError:
-        raise Denied(bc.POSTMERGE_ERROR) from None
-    sc.need(sc.digest(previous)==bc.EVIDENCE_293 and hashlib.sha256(raw).hexdigest()==bc.PROOF_293
-            and sc.digest(evidence['authorityProvenance'])==bc.AUTHORITY_PROVENANCE
+        raise Denied(lineage.POSTMERGE_ERROR) from None
+    sc.need(sc.digest(previous)==lineage.EVIDENCE_293 and hashlib.sha256(raw).hexdigest()==lineage.PROOF_293
+            and sc.digest(evidence['authorityProvenance'])==lineage.AUTHORITY_PROVENANCE
             and previous['delivery']==delivery['prior']['delivery']
-            and previous['mergedAt']==bc.MERGED_293_AT,bc.POSTMERGE_ERROR)
+            and previous['mergedAt']==lineage.MERGED_293_AT,lineage.POSTMERGE_ERROR)
     old,prior=continuation_material(review293,previous)
     proof=verify_bootstrap_owner_review(review293,raw,merged_at=previous['mergedAt'])
-    sc.need(proof['reviewedAt']==bc.REVIEWED_293_AT,bc.POSTMERGE_ERROR)
+    sc.need(proof['reviewedAt']==lineage.REVIEWED_293_AT,lineage.POSTMERGE_ERROR)
     records=evidence['edgeEvidence']
-    sc.need(type(records) is list and len(records)==len(delivery['edges']),bc.POSTMERGE_ERROR)
+    sc.need(type(records) is list and len(records)==len(delivery['edges']),lineage.POSTMERGE_ERROR)
     for edge,record in zip(delivery['edges'],records):
         sc.fields(record,('ci','body','ownerMergeBase64'))
         _postmerge_owner_observation(edge,record)
@@ -887,29 +874,28 @@ def assemble_postmerge_prepare(basis,*,prior,prior_evidence,prior_owner_proof,au
     produce an ACL-protected owner proof.
     """
     import base64
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.fields(basis,('schemaVersion','sourceSha','bundleSha256','edges'))
     rows=basis['edges']
     sc.need(type(basis['schemaVersion']) is int and basis['schemaVersion']==1
-            and type(rows) is list and 1<=len(rows)<=bc.POSTMERGE_MAX_SUFFIX
-            and type(owner_merges) is list and len(owner_merges)==len(rows),bc.POSTMERGE_ERROR)
+            and type(rows) is list and 1<=len(rows)<=lineage.POSTMERGE_MAX_SUFFIX
+            and type(owner_merges) is list and len(owner_merges)==len(rows),lineage.POSTMERGE_ERROR)
     edges=[];records=[]
     for row,raw in zip(rows,owner_merges):
         sc.fields(row,('proposal','observation','task','publication','sync','ci','body'))
-        sc.need(type(raw) is bytes and 0<len(raw)<=65536,bc.POSTMERGE_ERROR)
+        sc.need(type(raw) is bytes and 0<len(raw)<=65536,lineage.POSTMERGE_ERROR)
         owner=sc.loads_strict(raw)
         edge={k:row[k] for k in ('proposal','observation','task','publication','sync')}
         edge['mergedAt']=_provider_epoch(owner['merged_at'])
         edges.append(edge)
         records.append(dict(ci=row['ci'],body=row['body'],ownerMergeBase64=base64.b64encode(raw).decode()))
-    sc.need(type(prior_owner_proof) is bytes and 0<len(prior_owner_proof)<=4096,bc.POSTMERGE_ERROR)
+    sc.need(type(prior_owner_proof) is bytes and 0<len(prior_owner_proof)<=4096,lineage.POSTMERGE_ERROR)
     delivery=dict(schemaVersion=3,prior=prior,edges=edges,deliveryWitnessDigest=authority_witness_digest)
     evidence=dict(bundleSha256=basis['bundleSha256'],priorEvidence=prior_evidence,
         priorOwnerProof=base64.b64encode(prior_owner_proof).decode(),authorityProvenance=authority_provenance,
         delivery=delivery,edgeEvidence=records)
     content=postmerge_prepare_content(evidence,prefix=prefix,authority_digest=authority_digest,
                                       authority_witness_digest=authority_witness_digest)
-    sc.need(content['sourceSha']==basis['sourceSha'],bc.POSTMERGE_ERROR)
+    sc.need(content['sourceSha']==basis['sourceSha'],lineage.POSTMERGE_ERROR)
     return {'content':content,'evidence':evidence}
 
 
@@ -919,13 +905,12 @@ def postmerge_prepare_content(evidence,*,prefix,authority_digest,authority_witne
     No owner decision is created here. The temporary zero proof pin is only
     a shape check; it is never returned, stored or accepted as a proof.
     """
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     delivery=evidence['delivery']
-    old=bc.closed_293_contract(delivery['prior'])['review']
+    old=lineage.closed_293_contract(delivery['prior'])['review']
     edges=delivery['edges']
-    sc.need(type(edges) is list and 1<=len(edges)<=bc.POSTMERGE_MAX_SUFFIX,bc.POSTMERGE_ERROR)
+    sc.need(type(edges) is list and 1<=len(edges)<=lineage.POSTMERGE_MAX_SUFFIX,lineage.POSTMERGE_ERROR)
     content={k:old[k] for k in ('primaryRecordDigest','gatewayBackupDigest','registryBackupDigest')}
-    content.update(schemaVersion=bc.POSTMERGE_VERSION,prefix=prefix,authorityDigest=authority_digest,
+    content.update(schemaVersion=lineage.POSTMERGE_VERSION,prefix=prefix,authorityDigest=authority_digest,
         authorityWitnessDigest=authority_witness_digest,deliveryDigest=sc.digest(delivery),
         evidenceDigest=sc.digest(evidence),sourceSha=edges[-1]['observation']['mergeSha'],
         terminalRevision=6+len(edges))
@@ -933,35 +918,33 @@ def postmerge_prepare_content(evidence,*,prefix,authority_digest,authority_witne
     for edge,record in zip(edges,evidence['edgeEvidence']):
         _postmerge_workflows(record['ci'],edge,previous['ci'])
     sc.need(len(sc.canonical(evidence).encode())<=262144 and len(sc.canonical(content).encode())<=262144,
-            bc.POSTMERGE_ERROR)
+            lineage.POSTMERGE_ERROR)
     return content
 
 
 def verify_bootstrap_postmerge_prepare(prepare,evidence,raw):
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     postmerge_material(prepare,evidence)
     sc.need(type(raw) is bytes and 0<len(raw)<=4096
-            and hashlib.sha256(raw).hexdigest()==prepare['ownerPrepareProofDigest'],bc.POSTMERGE_ERROR)
+            and hashlib.sha256(raw).hexdigest()==prepare['ownerPrepareProofDigest'],lineage.POSTMERGE_ERROR)
     proof=sc.loads_strict(raw)
     sc.fields(proof,('schema','decision','prepareContentDigest','confirmedAt'))
-    sc.need(proof['schema']==bc.POSTMERGE_SCHEMA and proof['decision']==bc.POSTMERGE_DECISION
+    sc.need(proof['schema']==lineage.POSTMERGE_SCHEMA and proof['decision']==lineage.POSTMERGE_DECISION
             and proof['prepareContentDigest']==sc.digest({k:v for k,v in prepare.items()
                                                         if k!='ownerPrepareProofDigest'})
             and type(proof['confirmedAt']) is int
             and evidence['delivery']['edges'][-1]['mergedAt']<=proof['confirmedAt']<=sc.MAX_REVISION,
-            bc.POSTMERGE_ERROR)
+            lineage.POSTMERGE_ERROR)
     return proof
 
 
 def postmerge_journal_edges(prepare,evidence):
     """Exact persisted identity, including distinct per-edge evidence pins."""
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     old,prior,review293,previous=postmerge_material(prepare,evidence)
     result=[
         {'proposal':old['external']['proposal'],'observation':prior['external']['observation'],
-         'evidenceDigest':bc.EVIDENCE_292},
-        {'proposal':old['proposal'],'observation':prior['observation'],'evidenceDigest':bc.EVIDENCE_292},
-        {'proposal':review293['proposal'],'observation':previous['observation'],'evidenceDigest':bc.EVIDENCE_293}]
+         'evidenceDigest':lineage.EVIDENCE_292},
+        {'proposal':old['proposal'],'observation':prior['observation'],'evidenceDigest':lineage.EVIDENCE_292},
+        {'proposal':review293['proposal'],'observation':previous['observation'],'evidenceDigest':lineage.EVIDENCE_293}]
     for edge,record in zip(evidence['delivery']['edges'],evidence['edgeEvidence']):
         result.append({'proposal':edge['proposal'],'observation':edge['observation'],
                        'evidenceDigest':sc.digest({'edge':edge,'evidence':record})})
@@ -977,21 +960,20 @@ def reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_s
 
 def _reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_sha256,
                                  expected_evidence_sha256,expected_source_sha,view,store,bundle=None):
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     sc.need(sc.digest(review)==expected_review_sha256 and sc.digest(evidence)==expected_evidence_sha256
             and review['prefix']==bootstrap_prefix(view,store)
-            and review['sourceSha']==expected_source_sha,bc.POSTMERGE_ERROR)
+            and review['sourceSha']==expected_source_sha,lineage.POSTMERGE_ERROR)
     old,prior,review293,previous=postmerge_material(review,evidence)
     edges,manifest,original,third=_reviewed_bootstrap_recovery_edges(root,config,review=old,evidence=prior,
-        expected_review_sha256=bc.REVIEW_292,expected_evidence_sha256=bc.EVIDENCE_292,
-        expected_source_sha=bc.MERGE_292,view=view,store=store,
+        expected_review_sha256=lineage.REVIEW_292,expected_evidence_sha256=lineage.EVIDENCE_292,
+        expected_source_sha=lineage.MERGE_292,view=view,store=store,
         authority_provenance=evidence['authorityProvenance'])
-    edges.append(_continuation_edge(config,review293,previous,bc.MERGE_293,original,third))
+    edges.append(_continuation_edge(config,review293,previous,lineage.MERGE_293,original,third))
     for edge,record in zip(evidence['delivery']['edges'],evidence['edgeEvidence']):
         p=edge['proposal'];o=edge['observation']
         sc.need(p['catalogSha256']==third['proposal']['catalogSha256']
                 and p['profileDigest']==third['proposal']['profileDigest']==config['semantic']['successorProfileDigest'],
-                bc.POSTMERGE_ERROR)
+                lineage.POSTMERGE_ERROR)
         workflows=_postmerge_workflows(record['ci'],edge,original['ci'])
         edges.append((p,o,record,workflows))
     from ..integrations.registry_contracts.maintenance_contract import paired_subjects
@@ -1001,7 +983,7 @@ def _reviewed_bootstrap_postmerge(root,config,*,review,evidence,expected_review_
     verified=(_verify_recovery_bundle(root,config,evidence,expected_source_sha,edges,manifest)
               if bundle is None else _verify_recovery_bundle_bytes(bundle,config,evidence,expected_source_sha,edges,manifest))
     expected=postmerge_journal_edges(review,evidence)
-    sc.need(verified==[{k:r[k] for k in ('proposal','observation')} for r in expected],bc.POSTMERGE_ERROR)
+    sc.need(verified==[{k:r[k] for k in ('proposal','observation')} for r in expected],lineage.POSTMERGE_ERROR)
     return expected
 
 
@@ -1012,18 +994,17 @@ def preflight_bootstrap_postmerge(journal,root,config,*,content,evidence,bundle)
     mount is written. The later protected accounting repeats the verifier with
     a genuine proof and independent clone/host admission.
     """
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
     _check_owner_readonly_mount(root)
-    sc.need('ownerPrepareProofDigest' not in content,bc.POSTMERGE_ERROR)
+    sc.need('ownerPrepareProofDigest' not in content,lineage.POSTMERGE_ERROR)
     review={**content,'ownerPrepareProofDigest':'0'*64}
     pins=config['semantic']
     with _corrective_snapshot_copy(journal, live_readers=True) as copy:
         view=staged_domain(copy,root,pins).snapshot()
-        sc.need(view['sourceRevision']==3 and not view['operations'],bc.POSTMERGE_ERROR)
+        sc.need(view['sourceRevision']==3 and not view['operations'],lineage.POSTMERGE_ERROR)
         edges=_reviewed_bootstrap_postmerge(root,config,review=review,evidence=evidence,
             expected_review_sha256=sc.digest(review),expected_evidence_sha256=sc.digest(evidence),
             expected_source_sha=review['sourceSha'],view=view,store=copy,bundle=bundle)
-        sc.need(review['terminalRevision']==view['sourceRevision']+len(edges),bc.POSTMERGE_ERROR)
+        sc.need(review['terminalRevision']==view['sourceRevision']+len(edges),lineage.POSTMERGE_ERROR)
     return {'result':'BOOTSTRAP_POSTMERGE_PREFLIGHT_NOT_GO','contentDigest':sc.digest(content),
             'evidenceDigest':sc.digest(evidence),'sourceSha':review['sourceSha'],
             'terminalRevision':review['terminalRevision'],'sourceRevision':view['sourceRevision'],

@@ -26,7 +26,7 @@ HISTORY_PINS = {
         '_BOOTSTRAP_BASE','_BOOTSTRAP_EVENT','_RECOVERY_291',
         '_RECOVERY_291_HEAD','_RECOVERY_291_TREE','_ENROLLMENT_BASE',
     ),
-    'bootstrap_continuation': (
+    'source_lineage_contract': (
         'BASE_292','HEAD_292','TREE_292','MERGE_292','REVIEW_292',
         'EVIDENCE_292','PROOF_292','ORIGINAL_WITNESS','AFTER_SYNC_WITNESS',
         'ORIGINAL_SYNC_DETAILS','MERGE_293','HEAD_293','TREE_293',
@@ -40,9 +40,9 @@ HISTORY_PINS = {
 
 def _history_modules():
     from fortis_approvals.registry import source_event_journal
-    from fortis_approvals.integrations.registry_contracts import bootstrap_continuation, transition_contract
+    from fortis_approvals.integrations.registry_contracts import source_lineage_contract, transition_contract
     return dict(source_event_journal=source_event_journal,
-                bootstrap_continuation=bootstrap_continuation,
+                source_lineage_contract=source_lineage_contract,
                 transition_contract=transition_contract)
 
 

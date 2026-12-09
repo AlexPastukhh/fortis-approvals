@@ -8,7 +8,6 @@ import uuid
 from ..core import Conflict, Denied, Stale
 from ..integrations.registry_contracts import semantic_contract as sc
 from ..integrations.registry_contracts import source_lineage_contract as lc
-from ..integrations.registry_contracts import bootstrap_continuation as bc
 
 DELIVERY_REPAIR = 'DELIVERY_REPAIR'
 BOOTSTRAP_MIGRATION = 'BOOTSTRAP_MIGRATION'
@@ -39,7 +38,7 @@ def continuation_kinds(version):
 
 def continuation_prior_pins(version):
     continuation_kinds(version)
-    return ((bc.REVIEW_292,bc.EVIDENCE_292),)*2 + (((bc.REVIEW_293,bc.EVIDENCE_293),) if version==4 else ())
+    return ((lc.REVIEW_292,lc.EVIDENCE_292),)*2 + (((lc.REVIEW_293,lc.EVIDENCE_293),) if version==4 else ())
 
 _RECOVERY_291 = 'b237dc049a57dd62ff44ec3caa9ce6d0e8b80fbf'
 _RECOVERY_291_HEAD = 'bd8eff5f948c453d91973f3ba89cb4004bd8d650'
@@ -170,16 +169,16 @@ def request(value,store):
         if index<3:
             sc.need((detail['reviewDigest'],value['evidenceDigest'])==continuation_prior_pins(4)[index]
                     and p['classification']=='deployment'
-                    and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,bc.MERGE_292)[index]
+                    and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,lc.MERGE_292)[index]
                     and (p['number'],p['headSha'],p['treeSha'],value['observation']['mergeSha'])==
                     ((291,_RECOVERY_291_HEAD,_RECOVERY_291_TREE,_RECOVERY_291),
-                     (292,bc.HEAD_292,bc.TREE_292,bc.MERGE_292),
-                     (293,bc.HEAD_293,bc.TREE_293,bc.MERGE_293))[index]
+                     (292,lc.HEAD_292,lc.TREE_292,lc.MERGE_292),
+                     (293,lc.HEAD_293,lc.TREE_293,lc.MERGE_293))[index]
                     and (index!=0 or detail['predecessorEventDigest']==_BOOTSTRAP_EVENT),
                     'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
         else:
             sc.need(detail['reviewDigest'] is None and p['number']>293
-                    and (index!=3 or p['baseSha']==bc.MERGE_293),
+                    and (index!=3 or p['baseSha']==lc.MERGE_293),
                     'SOURCE_BOOTSTRAP_POSTMERGE_SCOPE')
     elif value['kind'] in OFFLINE_KINDS and type(value['transition']) is dict and value['transition'].get('schemaVersion') in (3,4):
         detail=value['transition']
@@ -194,7 +193,7 @@ def request(value,store):
         index=kinds.index(value['kind'])
         sc.need(value['parentRequestId'] is None
                 and p['expectedSourceRevision']==3+index and p['classification']=='deployment'
-                and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,bc.MERGE_292,bc.MERGE_293)[index]
+                and p['baseSha']==(_BOOTSTRAP_BASE,_RECOVERY_291,lc.MERGE_292,lc.MERGE_293)[index]
                 and value['operationId']==recovery_id(detail['predecessorOperationId'],value['kind'],
                                                       value['observation']['mergeSha']),
                 'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
@@ -203,8 +202,8 @@ def request(value,store):
             sc.need((detail['reviewDigest'],value['evidenceDigest'])==prior[index]
                     and (p['number'],p['headSha'],p['treeSha'],value['observation']['mergeSha'])==
                     ((291,_RECOVERY_291_HEAD,_RECOVERY_291_TREE,_RECOVERY_291),
-                     (292,bc.HEAD_292,bc.TREE_292,bc.MERGE_292),
-                     (293,bc.HEAD_293,bc.TREE_293,bc.MERGE_293))[index]
+                     (292,lc.HEAD_292,lc.TREE_292,lc.MERGE_292),
+                     (293,lc.HEAD_293,lc.TREE_293,lc.MERGE_293))[index]
                     and (index!=0 or detail['predecessorEventDigest']==_BOOTSTRAP_EVENT),
                     'SOURCE_BOOTSTRAP_CONTINUATION_SCOPE')
         else:

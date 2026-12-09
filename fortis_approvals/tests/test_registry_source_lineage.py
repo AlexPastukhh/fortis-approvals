@@ -671,7 +671,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
             if exceptional:evidence.update(external=external_material,association=[])
             evidence_pin=write('bootstrap-evidence.json',sc.canonical(evidence).encode())
             if continuation:
-                from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+                from fortis_approvals.integrations.registry_contracts import source_lineage_contract as bc
                 from fortis_approvals.extensions import bootstrap_delivery_history as h
                 from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture
                 # Synthetic pins only; actual old production records are never reconstructed.

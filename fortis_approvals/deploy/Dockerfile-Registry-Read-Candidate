@@ -49,7 +49,6 @@ COPY fortis_approvals/integrations/registry_contracts/__init__.py \
   fortis_approvals/integrations/registry_contracts/merge_evidence.py \
   fortis_approvals/integrations/registry_contracts/release_profile.py \
   fortis_approvals/integrations/registry_contracts/maintenance_contract.py \
-  fortis_approvals/integrations/registry_contracts/bootstrap_continuation.py \
   fortis_approvals/integrations/registry_contracts/maintenance_evidence.py \
   fortis_approvals/integrations/registry_contracts/maintenance_seal.py \
   /opt/fortis/fortis_approvals/integrations/registry_contracts/

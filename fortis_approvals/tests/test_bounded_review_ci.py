@@ -108,7 +108,7 @@ class BoundedReviewCITests(TestCase):
     def test_prepare_native_basis_rechecks_receipts_ci_and_terminal(self):
         import hashlib
         import uuid
-        from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+        from fortis_approvals.integrations.registry_contracts import source_lineage_contract as bc
         from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
         self.p['number']=294
         self.p['headBranch']='task/recovery'

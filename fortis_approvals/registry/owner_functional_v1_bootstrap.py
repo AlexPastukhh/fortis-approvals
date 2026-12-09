@@ -522,7 +522,7 @@ def account_bootstrap_migration(expected_profile_sha256, *, review_sha256, evide
 def _bootstrap_terminal_revision(review):
     # Version 5 identifies the material format, never the number of events.
     if review['schemaVersion']==5:
-        from ..integrations.registry_contracts import bootstrap_continuation as bc
+        from ..integrations.registry_contracts import source_lineage_contract as bc
         return bc.postmerge_prepare_contract(review)['terminalRevision']
     return 3+review['schemaVersion']
 
@@ -591,7 +591,7 @@ def _match_bootstrap_history(history,review,evidence):
     from . import source_event_journal as sources
     from .protected_transition import continuation_material,rebind_material
     from ..integrations.registry_contracts import semantic_contract as sc
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    from ..integrations.registry_contracts import source_lineage_contract as bc
     review_pin,evidence_pin=sc.digest(review),sc.digest(evidence)
     version=review['schemaVersion']
     if version==5:
@@ -652,7 +652,7 @@ def _bootstrap_review_witness(review,evidence=None):
     from ..integrations.registry_contracts import semantic_contract as sc
     # The independent pre-merge proof can bind the complete review
     # without a circular dependency on the proof file's own digest.
-    from ..integrations.registry_contracts import bootstrap_continuation as bc
+    from ..integrations.registry_contracts import source_lineage_contract as bc
     projection={}
     if review['schemaVersion']==5:
         # Legacy transport field name 'review' is retained, but this is the

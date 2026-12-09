@@ -41,7 +41,7 @@ def sha(raw):return hashlib.sha256(raw).hexdigest()
 class HistoricalAuthorityPinsTests(unittest.TestCase):
     def test_owner_observed_provenance_matches_unmodified_production_pins(self):
         from fortis_approvals.registry.protected_transition import _verify_authority_provenance
-        from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+        from fortis_approvals.integrations.registry_contracts import source_lineage_contract as bc
         raw=(Path(__file__).parent/'fixtures/bootstrap-authority-provenance.json').read_bytes()
         value=sc.loads_strict(raw)
         self.assertEqual(raw,sc.canonical(value).encode())
@@ -1261,7 +1261,7 @@ class ImpactTests(unittest.TestCase):
             # New Review MUST precede the mandatory subsequent sync. The
             # same Git fixture now validates all three actual merge trees
             # and CI/Impact bindings from a single imported bundle.
-            from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc
+            from fortis_approvals.integrations.registry_contracts import source_lineage_contract as bc
             from fortis_approvals.extensions import bootstrap_delivery_history as h
             from fortis_approvals.tests.test_bootstrap_delivery_history import HistoryFixture,uid
             import base64
