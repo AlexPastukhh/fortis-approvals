@@ -5192,17 +5192,21 @@ print('FORTIS_MACHINE_POWERSHELL_MOUNT_SHA256=' + reviewed_machine_mount_digest(
 # mount destinations remain fixed, read-only and separately provisioned.
 function Read-MachineMaterialAdoption {
     param($Source,$Proposal,[string]$Nonce)
-    # This is a private input to the existing owner enrollment/Check chain,
-    # never a new authority or runtime opt-in. The existing proposal and
-    # final merge lineage remain independently validated by the Registry.
+    # Exact private input to the owner enrollment and authority projection.
+    # The Registry independently validates the proposal and final merge.
     if(-not $MachineMaterialAdoptionRecord -or
        $MachineMaterialAdoptionSha256 -cnotmatch '^[0-9a-f]{64}$' -or
        $Nonce -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'){
         throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'
     }
     $Path=[IO.Path]::GetFullPath($MachineMaterialAdoptionRecord)
-    $Hash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     $Spec=Read-Private $Path
+    if((Get-Item -LiteralPath $Path -Force).Length -gt 8192){throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'}
+    $AdoptionBytes=[IO.File]::ReadAllBytes($Path)
+    if($AdoptionBytes.Length -gt 8192){throw 'RELEASE_MACHINE_MATERIAL_ADOPTION_INPUT_INVALID'}
+    $Stream=[IO.MemoryStream]::new($AdoptionBytes,$false)
+    try{$Hash=(Get-FileHash -InputStream $Stream -Algorithm SHA256).Hash.ToLowerInvariant()}
+    finally{$Stream.Dispose()}
     $Fields=@('schema','sourceRecordDigest','predecessorImage','predecessorVolume','predecessorDigest',
         'predecessorExecutorSha','successorVolume','successorDigest','successorExecutorSha',
         'machineMaterialNonce','proposalHeadSha','proposalBaseSha','reviewedSourceSha','reviewedImage')
@@ -5275,7 +5279,7 @@ print('FORTIS_MACHINE_MATERIAL_SUCCESSOR_SHA256='+d)
     }
     Assert-ReleaseVolumeHolders @($New.volume) @() 'RELEASE_MACHINE_MATERIAL_SUCCESSOR_HOLDER_CHANGED'
     return [ordered]@{inputHash=$Hash;spec=$Spec;candidateImage=$script:Image;candidateSourceSha=$SourceSha
-        predecessor=$Old;successor=$New}
+        predecessor=$Old;successor=$New;record=[Convert]::ToBase64String($AdoptionBytes)}
 }
 
 function Read-RegistryMountBinding {
@@ -6146,7 +6150,7 @@ print(json.dumps(r,sort_keys=True,separators=(',',':')))
     return (ConvertFrom-BoundedPrivateJson (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload -Scope paired-input)))
 }
 function Invoke-ExpandingGatewayMaterial {
-    param($Source,$Spec,$Authorization,$Registry,$Roots,$Artifacts,$First=$null,[switch]$Check,[switch]$VerifyOnly,[switch]$Preview)
+    param($Source,$Spec,$Authorization,$Registry,$Roots,$Artifacts,$First=$null,$MachineAdoption=$null,[switch]$Check,[switch]$VerifyOnly,[switch]$Preview)
     $Id=$Authorization.targetNonce.Replace('-','')
     $Reader='fortis-r7-registry-reader-'+$Id
     $Keys='fortis-r7-registry-next-keys-'+$Id
@@ -6171,6 +6175,7 @@ function Invoke-ExpandingGatewayMaterial {
         oldNonce=$Source.runtime.registryReleaseNonce;oldProfileDigest=$Source.runtime.registryProfileDigest
         oldSourceDigest=(Image-Registry-Source-Digest -ImageId $Source.runtime.image)
         check=[bool]$Check;preview=[bool]$Preview;verifyOnly=[bool]$VerifyOnly}
+    if($MachineAdoption){$Payload.machineAdoption=@{record=$MachineAdoption.record;digest=$MachineAdoption.inputHash}}
     $Code=@'
 import json,sys
 from pathlib import Path
@@ -6191,11 +6196,15 @@ if p['check'] or p['preview']:
     SemanticEnrollment(en['semantic'],source_digest=actual,expected_digest=en['semanticDigest'])
     ContextEnrollment.from_reviewed_rows(en['context'],source_digest=actual,expected_digest=en['contextDigest'])
     r={'root':inspect_bootstrap_empty_profile_target()}
+    adoption=p.get('machineAdoption')
+    if p['check'] and adoption is not None:
+        from fortis_approvals.powershell_owner_mount import ReviewedMachineMaterialAdoption
+        ReviewedMachineMaterialAdoption(adoption['record'],expected_digest=adoption['digest'])
     if p['preview']:
         r.update(preview_expanding_gateway_authority(incumbent_nonce=p['oldNonce'],
             incumbent_source_digest=p['oldSourceDigest'],incumbent_profile_digest=p['oldProfileDigest'],
             incumbent_admission=s['incumbentAdmission'],enrollment=en,new_source_digest=actual,
-            incumbent_core=Path('/source/private/approvals.sqlite'),normal=p['first']))
+            incumbent_core=Path('/source/private/approvals.sqlite'),normal=p['first'],machine_adoption=adoption))
 else:
     reg=p['registry']
     r=prepare_expanding_gateway_material(incumbent_nonce=p['oldNonce'],
@@ -6205,7 +6214,7 @@ else:
         first=p['first'],review=reg['review'],authority_witness=s['authorityWitness'],
         companion_digest=s['companionDigest'],incumbent_core=Path('/source/private/approvals.sqlite'),
         new_source_digest=actual,verify_only=p['verifyOnly'],expected_target=p['roots']['gateway'],
-        delivery_sync=s.get('deliverySync'))
+        delivery_sync=s.get('deliverySync'),machine_adoption=p.get('machineAdoption',{}).get('record'))
 print(json.dumps(r,sort_keys=True,separators=(',',':')))
 '@
     return (ConvertFrom-BoundedPrivateJson (Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload)))
@@ -6592,7 +6601,8 @@ def compile_admission(reader,history,expected,*,region,organizations,project_key
                 previous_context=evidence.expansion.previous_context,
                 previous_semantic=evidence.expansion.previous_semantic,
                 enrollment=self.context,semantic=self.semantic,
-                **({'review':review} if review['schemaVersion']==3 else {}))
+                review=review if review['schemaVersion']==3 else None,
+                machine_adoption=evidence.expansion.machine_adoption)
             sc.need(sc.digest(result['admission'])==expected,'ADMISSION_REPLAY_SUCCESSOR_CHANGED')
         raise ReplayComplete()
     original_startup=ReviewedRegistrySuccessor.verify_startup
@@ -6791,7 +6801,7 @@ function Read-ExpandingPremergeInput {
     $Receipt=Read-FreshEnrollmentReceipt $Source -ExactClaimed -ExactApproved
     $Artifacts=@{gateway=$script:Image.Substring(7);registry=$SuccessorRegistryImage.Substring(7)}
     $Auth=@{targetNonce=$Nonce;sourceSha=$SourceSha}
-    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec $Auth $null $null $Artifacts -First $Publication.record -Preview
+    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec $Auth $null $null $Artifacts -First $Publication.record -MachineAdoption $MachineAdoption -Preview
     $MachineAdoptionDigest=if($MachineAdoption){$MachineAdoption.inputHash}else{''}
     $Registry=Invoke-ExpandingRegistryHelper $Source $Spec $Auth $Publication.record $Artifacts $null Preview -First $Gateway -MachineAdoptionDigest $MachineAdoptionDigest
     Assert-ReviewedMachineMaterialInput $Registry.reviewContent $MachineAdoption
@@ -6883,7 +6893,7 @@ function Read-ExpandingCompatibility {
        -not (Same-ExpandingJson $Sync.deliverySync.binding $Registry.syncBinding) -or
        $Registry.syncBinding.mergeSha -cne $SourceSha){throw 'RELEASE_EXPANDING_SYNC_CHANGED'}
     $Spec|Add-Member -NotePropertyName deliverySync -NotePropertyValue $Sync.deliverySync
-    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec @{targetNonce=$Nonce} $null $null $Artifacts -Check
+    $Gateway=Invoke-ExpandingGatewayMaterial $Source $Spec @{targetNonce=$Nonce} $null $null $Artifacts -MachineAdoption $MachineAdoption -Check
     $Roots=@{gateway=$Gateway.root;registry=$Registry.roots.registry;state=$Registry.roots.state;backup=$Registry.roots.backup
         validator=$Registry.roots.validator;socket=$Registry.roots.socket;evidence=$Registry.roots.evidence}
     $Identities=@(foreach($Root in $Roots.Values){[string]$Root.device+':'+[string]$Root.inode})
@@ -7082,6 +7092,8 @@ function Seal-ExpandingFinalProfiles {
     $GatewayRegistry=@{incumbentProfile=$X.registryProfile;incumbentProfileDigest=$X.registryProfileDigest
         profile=$Registry.profile;profileDigest=$Registry.profileDigest;review=$X.review}
     $GArgs=@($Source,$X.spec,$X.authorization,$GatewayRegistry,$X.roots,$X.artifacts,$First)
+    $AdoptionField=$X.PSObject.Properties['machineMaterialAdoption']
+    if($AdoptionField){$GArgs+=@($AdoptionField.Value)}
     $W=$null
     if(-not $Saved){
         try {$W=Invoke-ExpandingGatewayMaterial @GArgs}catch{Write-Warning 'RELEASE_EXPANDING_GATEWAY_SEAL_READBACK'}

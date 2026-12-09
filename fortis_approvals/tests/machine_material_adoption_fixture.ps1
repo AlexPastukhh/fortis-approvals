@@ -96,6 +96,7 @@ try{
     $MachineMaterialAdoptionSha256=Save-Spec
     $R=Read-MachineMaterialAdoption $Source $Proposal $Nonce
     if($R.successor.nonce -cne $Nonce -or $R.predecessor.volume -cne $Legacy -or $R.candidateImage -cne $script:Image -or
+       $R.record -cne [Convert]::ToBase64String([IO.File]::ReadAllBytes($MachineMaterialAdoptionRecord)) -or
        ($script:Calls -join ',') -cne (($OldImage+'|'+$Legacy),($HeadImage+'|'+$Next),($script:Image+'|'+$Next) -join ',')){
         throw 'FIXTURE_PAIR_PROOF_CHANGED'
     }

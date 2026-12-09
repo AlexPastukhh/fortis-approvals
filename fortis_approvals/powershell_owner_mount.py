@@ -3,17 +3,20 @@
 Absent fixed mount means disabled. No caller-provided path, token, or toggle.
 Importing this module never enables a route or reads credentials.
 """
+import base64
+import hashlib
 import os
 from pathlib import Path
 import re
 import stat
 
-from .core import loads_strict
+from .core import Denied, loads_strict
 from .powershell_machine import (
     ACCEPTED_EXECUTOR_GIT_SHA, EXECUTOR_IDENTITY,
     MachinePowerShellAdapter, MachineShellTransport,
 )
 
+PREVIOUS_EXECUTOR_GIT_SHA = "3a455fd34c9b442e3480729b377680a895c5399c"
 MOUNT = Path("/run/fortis-machine-powershell")
 FILES = frozenset({
     "profile.json", "server-ca.pem", "client-cert.pem",
@@ -109,7 +112,6 @@ def reviewed_machine_mount_digest(*, expected_actor, root=MOUNT):
     Must be called only in a network-disabled uid-10001 read-only image
     preflight. Never return the profile, TLS keys, bearer or HMAC key.
     """
-    import hashlib
 
     directory = Path(root)
     if load_machine_shell_mount(expected_actor=expected_actor, root=directory) is None:
@@ -142,7 +144,6 @@ def verify_machine_material_successor(*, expected_actor, predecessor_root,
     predecessor digest must already be witnessed by the original image;
     this helper never constructs an adapter accepting the predecessor pin.
     """
-    import hashlib
 
     def snapshot(directory):
         directory = Path(directory)
@@ -168,7 +169,7 @@ def verify_machine_material_successor(*, expected_actor, predecessor_root,
     after = Path(root)
     if before == after or before.samefile(after):
         raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_ALIAS")
-    if (predecessor_sha != "3a455fd34c9b442e3480729b377680a895c5399c" or
+    if (predecessor_sha != PREVIOUS_EXECUTOR_GIT_SHA or
             predecessor_sha == ACCEPTED_EXECUTOR_GIT_SHA or
             any(type(x) is not str or re.fullmatch(r"[0-9a-f]{64}", x) is None
                 for x in (predecessor_digest, successor_digest)) or
@@ -196,3 +197,48 @@ def verify_machine_material_successor(*, expected_actor, predecessor_root,
     if snapshot(before) != prior or snapshot(after) != next_:
         raise RuntimeError("MACHINE_POWERSHELL_SUCCESSOR_DIGEST_CHANGED")
     return successor_digest
+
+
+class ReviewedMachineMaterialAdoption:
+    """The owner-reviewed bytes for the one supported Executor transition."""
+
+    def __init__(self, encoded, *, expected_digest):
+        from .integrations.registry_contracts.semantic_contract import fields, hex_id, need
+
+        code = 'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED'
+        hex_id(expected_digest, 64)
+        need(type(encoded) is str and 0 < len(encoded) <= 10924, code)
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+            need(len(raw) <= 8192 and hashlib.sha256(raw).hexdigest() == expected_digest, code)
+            spec = loads_strict(raw)
+        except (ValueError, TypeError) as exc:
+            if isinstance(exc, Denied):
+                raise
+            raise Denied(code) from exc
+        fields(spec, ('schema', 'sourceRecordDigest', 'predecessorImage', 'predecessorVolume',
+                      'predecessorDigest', 'predecessorExecutorSha', 'successorVolume',
+                      'successorDigest', 'successorExecutorSha', 'machineMaterialNonce',
+                      'proposalHeadSha', 'proposalBaseSha', 'reviewedSourceSha', 'reviewedImage'))
+        need(spec['schema'] == 'fortis-machine-material-adoption-v1'
+             and spec['predecessorExecutorSha'] == PREVIOUS_EXECUTOR_GIT_SHA
+             and spec['successorExecutorSha'] == ACCEPTED_EXECUTOR_GIT_SHA
+             and spec['predecessorDigest'] != spec['successorDigest'], code)
+        hex_id(spec['predecessorDigest'], 64)
+        hex_id(spec['successorDigest'], 64)
+        self.successor_material_digest = spec['successorDigest']
+
+    @staticmethod
+    def _replace_executor(scope, *, before, after):
+        if (type(scope) is not dict or type(scope.get('machineShell')) is not dict
+                or scope['machineShell'].get('executorGitSha') != before):
+            raise Denied('MACHINE_POWERSHELL_AUTHORITY_SCOPE_CHANGED')
+        return {**scope, 'machineShell': {**scope['machineShell'], 'executorGitSha': after}}
+
+    def predecessor_scope(self, successor):
+        return self._replace_executor(successor, before=ACCEPTED_EXECUTOR_GIT_SHA,
+                                      after=PREVIOUS_EXECUTOR_GIT_SHA)
+
+    def successor_scope(self, predecessor):
+        return self._replace_executor(predecessor, before=PREVIOUS_EXECUTOR_GIT_SHA,
+                                      after=ACCEPTED_EXECUTOR_GIT_SHA)

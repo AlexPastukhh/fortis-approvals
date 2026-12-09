@@ -340,6 +340,11 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
             runtime=runtime,broker=broker)
         if functional is not None:
             scope_binding['registryFunctional']=functional.digest
+        if reviewed_registry_successor is not None:
+            from .extensions.composite_successor import ReviewedHistoryEvidence
+            history=reviewed_registry_successor.history
+            if type(history) is ReviewedHistoryEvidence:
+                scope_binding=history.historical_base_scope(scope_binding,machine_actor=ACTOR)
         upgrade=unified_policy_source_opt_in.allow_label_policy_upgrade
         all_methods=unified_policy_source_opt_in.allow_all_method_policy_upgrade
         choices=derive_admission(core,broker,native=native,extension_runtime=runtime,
