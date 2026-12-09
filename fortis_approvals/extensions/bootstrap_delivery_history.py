@@ -11,7 +11,7 @@ from .transition_authority import stored_authority_witness, _rows_digest
 
 ACTOR='repo-sonar-read-proposal-actor'
 REPO='fortis-approvals'
-from ..integrations.registry_contracts import bootstrap_continuation as bc
+from ..integrations.registry_contracts import source_lineage_contract as bc
 
 PUBLICATION=(
     ('workspace','create_task'),('workspace','inspect'),('workspace','stage'),

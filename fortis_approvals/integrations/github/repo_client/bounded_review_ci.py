@@ -167,7 +167,7 @@ def verify_postmerge_native_basis(client,basis):
     check; this verifies the exact proposed receipt and current CI bytes.
     """
     import hashlib
-    from ...registry_contracts import bootstrap_continuation as bc
+    from ...registry_contracts import source_lineage_contract as bc
     from ...registry_contracts import source_lineage_contract as lc
     sc.fields(basis,('schemaVersion','sourceSha','bundleSha256','edges'))
     sc.hex_id(basis['sourceSha'],40);sc.hex_id(basis['bundleSha256'],64)

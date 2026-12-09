@@ -5,7 +5,7 @@ from unittest.mock import patch
 from fortis_approvals.tests import test_bootstrap_delivery_history as fixture
 from fortis_approvals.tests.test_bootstrap_delivery_history import uid
 from fortis_approvals.extensions import bootstrap_delivery_history as h
-from fortis_approvals.integrations.registry_contracts import semantic_contract as sc, bootstrap_continuation as bc
+from fortis_approvals.integrations.registry_contracts import semantic_contract as sc, source_lineage_contract as bc
 from fortis_approvals.core import Denied
 import unittest
 

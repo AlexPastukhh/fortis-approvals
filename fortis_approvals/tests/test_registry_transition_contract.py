@@ -54,6 +54,25 @@ def observation(m):
             **{k: p[k] for k in ('bodyDigest', 'impactDigest', 'pathsDigest', 'ciDigest')}}
 
 
+class RegistryImageInputsTests(unittest.TestCase):
+    def test_python_copy_layer_is_covered_by_release_catalog(self):
+        from fnmatch import fnmatchcase
+
+        import yaml
+
+        from fortis_approvals.tests.registry_image_fixture import _copy_layer
+
+        repo = Path(__file__).resolve().parents[2]
+        catalog = yaml.safe_load((repo/'release/targets.yaml').read_text())
+        registry = next(unit for unit in catalog['buildUnits']
+                        if unit['id']=='registry-candidate-reader-image')
+        with tempfile.TemporaryDirectory() as isolated:
+            files = _copy_layer(repo, Path(isolated))
+        omitted = [path for path in files if not any(fnmatchcase(path, rule)
+                   for rule in registry['inputs'])]
+        self.assertEqual(omitted, [])
+
+
 class TransitionBindings(unittest.TestCase):
     def test_continuation_review_binds_exact_machine_material_digest(self):
         from fortis_approvals.integrations.registry_contracts import semantic_contract as sc

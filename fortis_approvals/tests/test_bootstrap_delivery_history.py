@@ -12,7 +12,7 @@ from unittest.mock import patch
 from fortis_approvals.core import Core, Authenticator, Denied
 from fortis_approvals.extensions import bootstrap_delivery_history as h
 from fortis_approvals.extensions.transition_authority import stored_authority_witness
-from fortis_approvals.integrations.registry_contracts import bootstrap_continuation as bc, semantic_contract as sc
+from fortis_approvals.integrations.registry_contracts import source_lineage_contract as bc, semantic_contract as sc
 
 
 def uid():return str(uuid.uuid4())

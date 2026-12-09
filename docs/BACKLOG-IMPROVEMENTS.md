@@ -73,6 +73,19 @@ Windows source update; no Gateway image release needed. Further receipt,
 build and backup downtime optimizations require measured evidence; no
 artificial release or repeated deletion just to time them.
 
+## Registry Functional V1 — Impact coverage for packaged source proofs
+
+The Registry image copied the inherited bootstrap proof module from a path
+missing from its catalog inputs. The pinned Impact validator could accept a
+change to that path without declaring a Registry rebuild. Keep the existing
+catalog and move these source-proof contracts to the shared source-lineage
+module already bound to both build units. Mandatory offline coverage checks
+the actual Registry Python COPY layer against its catalog. Retained proof
+schemas, authority checks, historical pins and receipt formats are preserved.
+The source candidate requires review and exact PR CI before a new merge and
+terminal sync. Existing #307 images and evidence retain their original
+identities. No installation, runtime acceptance or authority change is implied.
+
 ## Registry Functional V1 — exact image closure correction (2026-12-07)
 
 After the accepted #306 source, CI and synchronization, the owner built and
