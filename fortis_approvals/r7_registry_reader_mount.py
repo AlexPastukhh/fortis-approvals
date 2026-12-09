@@ -635,7 +635,7 @@ def prepare_ordinary_gateway_material(*, incumbent_nonce, incumbent_source_diges
 
 def preview_expanding_gateway_authority(*, incumbent_nonce, incumbent_source_digest,
         incumbent_profile_digest, incumbent_admission, enrollment, new_source_digest,
-        incumbent_core, normal, root=MOUNT):
+        incumbent_core, normal, root=MOUNT, machine_adoption=None):
     """Protected, passive premerge readback of the exact installed authority.
 
     The supplied admission is a complete preimage of the actual authority
@@ -657,6 +657,13 @@ def preview_expanding_gateway_authority(*, incumbent_nonce, incumbent_source_dig
     expanded='enrollmentEdge' in old
     sc.need(old['schemaVersion']==3 and (expanded or old['transition'] is False),
             'R7_REGISTRY_EXPANDING_MATERIAL_CHANGED')
+    adoption=None
+    if machine_adoption is not None:
+        from .powershell_owner_mount import ReviewedMachineMaterialAdoption
+        sc.need(expanded,'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED')
+        sc.fields(machine_adoption,('record','digest'))
+        adoption=ReviewedMachineMaterialAdoption(machine_adoption['record'],
+                                                expected_digest=machine_adoption['digest'])
     sc.fields(enrollment,('sourceDigest','semantic','semanticDigest','context','contextDigest'))
     sc.need(enrollment['sourceDigest']==new_source_digest,'R7_REGISTRY_EXPANDING_IMAGE_CHANGED')
     context=ContextEnrollment.from_reviewed_rows(enrollment['context'],source_digest=new_source_digest,
@@ -681,7 +688,8 @@ def preview_expanding_gateway_authority(*, incumbent_nonce, incumbent_source_dig
                 expected_predecessor_digest=stored['policy']['authorityDigest'],
                 previous_context=reader._successor_config.context,previous_semantic=reader._successor_config.semantic,
                 enrollment=context,semantic=semantic,
-                review={'schemaVersion':3,'ownerPrincipal':old['ownerPrincipal']} if expanded else None)
+                review={'schemaVersion':3,'ownerPrincipal':old['ownerPrincipal']} if expanded else None,
+                machine_adoption=adoption)
             witness={**stored,'choicesDigest':sc.digest(incumbent_admission['choices'])}
             companion=inspect_companion(db);require_quiescent_companion(companion)
         phase()
@@ -695,7 +703,8 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
         incumbent_profile_digest, incumbent_registry, incumbent_registry_digest,
         registry_profile, registry_profile_digest, first, review, authority_witness,
         companion_digest, incumbent_core, new_source_digest, verify_only, expected_target,
-        root=MOUNT, target=Path('/target'), key_root=Path('/run/fortis-registry-next-keys'), delivery_sync=None):
+        root=MOUNT, target=Path('/target'), key_root=Path('/run/fortis-registry-next-keys'), delivery_sync=None,
+        machine_adoption=None):
     """Final paired material from the independently fenced original Core.
 
     No epoch install, start, publication or policy effect. The sealed
@@ -810,7 +819,8 @@ def prepare_expanding_gateway_material(*, incumbent_nonce, incumbent_source_dige
                     'previousContext':old_context,'previousContextDigest':old['contextDigest'],
                     'previousSemantic':old_semantic,'previousSemanticDigest':old['semanticDigest'],
                     'review':review,'reviewDigest':auth['reviewDigest'],
-                    **({'reviewedWitness':authority_witness,'deliverySync':delivery_sync} if sync_mode else {})}}
+                    **({'reviewedWitness':authority_witness,'deliverySync':delivery_sync} if sync_mode else {}),
+                    **({'machineMaterialAdoption':machine_adoption} if machine_adoption is not None else {})}}
         evidence=ReviewedHistoryEvidence(history,expected_digest=sc.digest(history))
         witness=inspect_staged_successor(incumbent_core,expected_digest=companion_digest,
             verify_history=evidence.verify_incumbent_storage,require_empty=False,require_quiescent=True)

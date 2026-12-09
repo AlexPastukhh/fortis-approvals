@@ -66,7 +66,10 @@ class SuccessorTests(unittest.TestCase):
         self.binding = IntegratedBinding()
         self.old_policies = {OLD: 'ALLOW'}
         self.old_choices = {OLD: {'DENY', 'ALLOW'}}
-        self.old_scope = {'origin': 'synthetic-incumbent'}
+        from fortis_approvals.powershell_owner_mount import PREVIOUS_EXECUTOR_GIT_SHA
+        self.old_scope = {'origin': 'synthetic-incumbent', 'machineShell': {
+            'actor': ACTOR, 'target': 'windows-owner', 'executorIdentity': 'windows-owner-nonadmin-v1',
+            'executorGitSha': PREVIOUS_EXECUTOR_GIT_SHA}}
         self.core = UnifiedPolicyCore(self.path, adapters={'synthetic': self.ordinary},
             policies=self.old_policies, authenticator=self.auth, owner_verifier=self.owner,
             policy_version='old')
@@ -169,6 +172,12 @@ class SuccessorTests(unittest.TestCase):
             helper['project'](self.old.authority,self.enrollment,semantic,{**self.before,'choicesDigest':'0'*64},expected)
 
     def test_finite_second_enrollment_epoch_on_clone_and_reopen(self):
+        self._exercise_enrollment_history()
+
+    def test_reviewed_executor_change_replays_old_epoch_and_reopens_new_epoch(self):
+        self._exercise_enrollment_history(adopt_machine=True)
+
+    def _exercise_enrollment_history(self, *, adopt_machine=False):
         from fortis_approvals.extensions.composite_authority import ReviewedEnrollmentAddition
         from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
         from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
@@ -180,7 +189,9 @@ class SuccessorTests(unittest.TestCase):
             return SemanticEnrollment(rows,source_digest=fixture.SOURCE,
                 expected_digest=sc.digest({'schemaVersion':1,'sourceDigest':fixture.SOURCE,
                                            'grants':sorted(rows,key=sc.canonical)}))
-        old_semantic=semantic([old_row])
+        repository='AlexPastukhh/fortis-approvals'
+        old_rows=[old_row, {**old_row,'subject':{**subject,'repository':repository}}]
+        old_semantic=semantic(old_rows)
         coord=(ACTOR,'registry','get_component','scope')
         self.policies[coord]='DENY';self.choices[coord]=ALL
         self.scope['semanticScope']=old_semantic.sha
@@ -202,7 +213,7 @@ class SuccessorTests(unittest.TestCase):
             source.backup(dest)
         self.path.chmod(0o600)
         new_row={**old_row,'operation':'list_components'}
-        next_semantic=semantic([old_row,new_row])
+        next_semantic=semantic([*old_rows,new_row])
         self.scope={**self.scope,'semanticScope':next_semantic.sha}
         added=(ACTOR,'registry','list_components','scope')
         self.policies={**self.policies,added:'DENY'}
@@ -250,6 +261,128 @@ class SuccessorTests(unittest.TestCase):
         self.assertEqual(snapshot(reopened,lambda db:authority_witness(reopened,db)),after)
         self.assertEqual(reopened.execute(result['requestId'])['result'],result['result'])
         self.assertEqual(len(self.binding.effects),2)
+
+        if not adopt_machine:
+            return
+
+        from base64 import b64encode
+        from hashlib import sha256
+        from unittest.mock import patch
+        from fortis_approvals import powershell_owner_mount
+        from fortis_approvals.extensions.composite_authority import enrollment_successor_scope, project_enrollment_review_authority
+        from fortis_approvals.integrations.registry_contracts.semantic_wire import enrollment_choices
+        from fortis_approvals.powershell_owner_mount import (
+            PREVIOUS_EXECUTOR_GIT_SHA, ReviewedMachineMaterialAdoption,
+        )
+        from fortis_approvals.powershell_machine import ACCEPTED_EXECUTOR_GIT_SHA
+
+        nonce=str(uuid.uuid4())
+        source='c'*40
+        spec=dict(schema='fortis-machine-material-adoption-v1',sourceRecordDigest='a'*64,
+            predecessorImage='sha256:'+'1'*64,predecessorVolume='fortis-r7-machine-powershell',
+            predecessorDigest='2'*64,predecessorExecutorSha=PREVIOUS_EXECUTOR_GIT_SHA,
+            successorVolume='fortis-r7-machine-powershell-'+nonce.replace('-',''),successorDigest='3'*64,
+            successorExecutorSha=ACCEPTED_EXECUTOR_GIT_SHA,machineMaterialNonce=nonce,
+            proposalHeadSha='4'*40,proposalBaseSha=source,reviewedSourceSha='4'*40,
+            reviewedImage='sha256:'+'5'*64)
+        # Bind the original bytes, including ordinary JSON formatting.
+        raw=(sc.canonical(spec)+'\n').encode()
+        record=b64encode(raw).decode()
+        material_digest=sha256(raw).hexdigest()
+        adoption=ReviewedMachineMaterialAdoption(record,expected_digest=material_digest)
+        next_rows=[*old_rows,new_row,*[
+            {'actor':ACTOR,'service':'release','operation':op,'target':'fortis-approvals',
+             'subject':{'repository':repository}}
+            for op in ('check_ordinary','read_handoff')]]
+        successor_semantic=semantic(next_rows)
+        admission={'baseline':[[list(k),v if type(v) is str else 'CONDITIONAL']
+                              for k,v in sorted(reopened.authority.baseline.items(),key=lambda row:repr(row[0]))],
+                   'choices':[[list(k),sorted(v)] for k,v in sorted(reopened.authority.choices.items())],
+                   'scope':reopened.authority.scope_binding}
+        successor=project_enrollment_review_authority(admission,expected_predecessor_digest=reopened.authority.sha,
+            previous_context=self.enrollment,previous_semantic=next_semantic,enrollment=self.enrollment,
+            semantic=successor_semantic,review={'schemaVersion':3,'ownerPrincipal':ACTOR},machine_adoption=adoption)
+        self.assertEqual(adoption.predecessor_scope(successor['scope'])['machineShell'],admission['scope']['machineShell'])
+        self.assertEqual(successor['scope']['machineShell']['executorGitSha'],ACCEPTED_EXECUTOR_GIT_SHA)
+        checkpoint=dict(sourceRevision=13,sourceCursor=source,snapshotRevision=16,eventDigest='6'*64,
+                        profileDigest='7'*64,catalogSha256='8'*64,scopeDigest='9'*64,instanceId=str(uuid.uuid4()))
+        proposal=dict(repository=repository,number=309,baseSha=source,headSha='4'*40,treeSha='5'*40,
+                      bodyDigest='a'*64,impactDigest='b'*64,pathsDigest='c'*64,ciDigest='d'*64,
+                      catalogSha256=checkpoint['catalogSha256'],profileDigest=checkpoint['profileDigest'],
+                      expectedSourceRevision=13,classification='no-deployment',targets=[],dependencies=[],
+                      dependencyDigest=digest([]))
+        prior_edge=dict(reviewDigest=evidence.expansion.sha,evidenceDigest='a'*64,
+                        predecessorAuthorityDigest=review['predecessorAuthorityDigest'],
+                        sourceReceipt=dict(schemaVersion=6,instanceId=checkpoint['instanceId'],operationId=str(uuid.uuid4()),
+                                           sourceRevision=13,sourceCursor=source,eventDigest='b'*64,requestDigest='c'*64,
+                                           kind='OWNER_REVIEWED_ENROLLMENT_EDGE',
+                                           deploymentAuthorized=False,integrityModel='LOCAL_EVENT_CHAIN_ONLY'))
+        next_review=dict(schemaVersion=3,checkpoint=checkpoint,proposal=proposal,
+            task='fixture-executor-adoption',actionRevision='6'*40,ownerPrincipal=ACTOR,
+            predecessorEdge=prior_edge,deliveryDigest='d'*64,ownerReviewProofDigest='e'*64,
+            authorityWitnessDigest=digest(after),predecessorAuthorityDigest=reopened.authority.sha,
+            successorAuthorityDigest=digest(successor),contextDigest=self.enrollment.sha,
+            semanticDigest=successor_semantic.sha,machineMaterialAdoptionDigest=material_digest)
+        current_history=snapshot(reopened,lambda db:ReviewedHistory(reopened,db,
+            expected_witness_digest=digest(after)))
+        addition={'previousHistory':sealed,'previousHistoryDigest':digest(sealed),
+                  'previousContext':self.enrollment.metadata(),'previousContextDigest':self.enrollment.sha,
+                  'previousSemantic':next_semantic.metadata(),'previousSemanticDigest':next_semantic.sha,
+                  'review':next_review,'reviewDigest':digest(next_review)}
+        next_evidence={**current_history.seal(),'schemaVersion':3,'enrollmentAddition':addition}
+        with self.assertRaisesRegex(Denied,'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED'):
+            ReviewedHistoryEvidence(next_evidence,expected_digest=digest(next_evidence))
+        addition['machineMaterialAdoption']=b64encode(raw+b' ').decode()
+        with self.assertRaisesRegex(Denied,'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED'):
+            ReviewedHistoryEvidence(next_evidence,expected_digest=digest(next_evidence))
+        addition['machineMaterialAdoption']=record
+        admitted_evidence=ReviewedHistoryEvidence(next_evidence,expected_digest=digest(next_evidence))
+        self.assertEqual(admitted_evidence.machine_adoption.successor_material_digest,spec['successorDigest'])
+
+        live_scope=adoption.successor_scope(self.old_scope)
+        with patch.object(powershell_owner_mount,'reviewed_machine_mount_digest',return_value=spec['predecessorDigest']):
+            with self.assertRaisesRegex(Denied,'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED'):
+                admitted_evidence.historical_base_scope(live_scope,machine_actor=ACTOR)
+        new_policies={tuple(k):v for k,v in successor['baseline']}
+        adopted_choices={tuple(k):set(v) for k,v in successor['choices']}
+        def reconstruct(transition):
+            target=self.candidate_core()
+            target.policies=dict(self.old_policies)
+            target.adapters['release']=self.ordinary
+            reloaded=ReviewedHistoryEvidence(next_evidence,expected_digest=digest(next_evidence))
+            def restore(base_scope):
+                current=PolicyAdmission(target,self.old_choices,scope_binding=base_scope)
+                return snapshot(target,lambda db:reloaded.restore_enrollment(
+                    target,db,current=current,previous_scope=None,predecessor=None,
+                    release_active=not transition))[0]
+            if transition:
+                with self.assertRaisesRegex(Denied,'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED'):
+                    restore(live_scope)
+            with patch.object(powershell_owner_mount,'reviewed_machine_mount_digest',return_value=spec['successorDigest']) as read_mount:
+                base_scope=reloaded.historical_base_scope(live_scope,machine_actor=ACTOR)
+            read_mount.assert_called_once_with(expected_actor=ACTOR)
+            old_history=restore(base_scope)
+            self.assertEqual(old_history.incumbent.sha,reopened.authority.sha)
+            for k in successor_semantic.coordinates()-set(target.policies):
+                self.assertEqual(new_policies[k],'DENY')
+                self.assertEqual(adopted_choices[k],enrollment_choices(k))
+                target.policies[k]='DENY'
+            target_scope=enrollment_successor_scope(old_history.incumbent.scope_binding,self.enrollment,
+                successor_semantic,reloaded.expansion.machine_adoption)
+            self.assertEqual(target_scope,successor['scope'])
+            target.install_reviewed(history=old_history,enrollment=self.enrollment,choices=adopted_choices,
+                scope_binding=target_scope,expected_predecessor_digest=reopened.authority.sha,
+                expected_successor_digest=digest(successor),expected_companion_digest=args['expected_companion_digest'],
+                transition=transition,semantic_enrollment=successor_semantic,release_active=not transition,
+                expansion=reloaded.expansion)
+            return target
+        installed=reconstruct(transition=True)
+        installed_witness=snapshot(installed,lambda db:authority_witness(installed,db))
+        self.assertEqual(compare_authority_epoch(after,installed_witness,expected_successor_digest=digest(successor)),
+                         'AUTHORITY_HISTORY_MATCH_ONLY')
+        restarted=reconstruct(transition=False)
+        self.assertEqual(restarted.authority.sha,installed.authority.sha)
+        self.assertEqual(snapshot(restarted,lambda db:authority_witness(restarted,db)),installed_witness)
 
     def test_full_stopped_gateway_receipts_after_real_enrollment_epoch(self):
         import os

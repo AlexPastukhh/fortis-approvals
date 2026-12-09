@@ -11,6 +11,23 @@ readback и принятого source. [Current state](guides/FORTIS-APPROVALS-S
 не означает допуск к нему действующего Gateway (UC-CONT-018).
 Это **единственный backlog этого репозитория**. Пункты здесь не разрешают менять Production. Общее Docker, Tunnel, Windows/Mirror и multi-agent направление принадлежат своим репозиториям; здесь только Gateway-specific задачи. Принятый результат и техническая история остаются в датированных evidence и source runbooks.
 
+## Registry Functional V1 — reviewed Executor transition (2026-12-10)
+
+The #308 Gateway stopped while replaying historical authority. The installed
+Executor pin had changed and the authority preview still used the previous
+pin. The protected return restored #303 at NORMAL sequence 30.
+
+Bind the original, hash-pinned machine adoption record to the existing
+enrollment history. Use the reviewed new Executor pin for the successor
+authority and verify the corresponding live mount before replaying the old
+scope. Preserve the existing policy coordinates, choices and history.
+The offline regression covers historical restore, first installation,
+reopen and refusal of missing or changed adoption evidence and material.
+
+Live acceptance requires a fresh reviewed delivery with a new nonce.
+The returned #308 attempt remains preserved. Merge, Apply, Backup, Promote
+and ordinary CD acceptance are separate gates.
+
 ## Release performance — timing the next necessary release (2026-11-26)
 
 Read-only backup profile measured repeated artifact digest work; #283 and

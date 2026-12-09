@@ -11,7 +11,7 @@ from types import MappingProxyType
 
 from ..core import Denied, canonical, loads_strict
 from ..integrations.registry_contracts.semantic_contract import digest, hex_id, need
-from .composite_authority import reviewed_additive_authority, enrollment_choices
+from .composite_authority import enrollment_choices, enrollment_successor_scope, reviewed_additive_authority
 from .composite_executor import CompositeCoreMixin, GroupAdapter
 from .maintenance_core import MaintenanceCoreMixin
 from .composite_preservation import inspect_companion
@@ -175,6 +175,7 @@ class ReviewedHistoryEvidence:
         if value['legacyDigest'] != 'NONE':
             hex_id(value['legacyDigest'], 64)
         self.expansion=None
+        self.machine_adoption=None
         self.reviewed_witness=None
         self.delivery_sync=None
         if expanded:
@@ -184,7 +185,8 @@ class ReviewedHistoryEvidence:
             sync_mode='deliverySync' in addition
             fields(addition,('previousHistory','previousHistoryDigest','previousContext','previousContextDigest',
                              'previousSemantic','previousSemanticDigest','review','reviewDigest')
-                   +( ('reviewedWitness','deliverySync') if sync_mode else ()))
+                   +( ('reviewedWitness','deliverySync') if sync_mode else ())
+                   +( ('machineMaterialAdoption',) if 'machineMaterialAdoption' in addition else ()))
             need(type(addition['previousHistory']) is dict and addition['previousHistory'].get('schemaVersion') in ((2,3) if value['schemaVersion']==3 else (1,)),
                  'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
             self.previous=ReviewedHistoryEvidence(addition['previousHistory'],expected_digest=addition['previousHistoryDigest'],_depth=_depth+1)
@@ -198,7 +200,12 @@ class ReviewedHistoryEvidence:
             self.expansion=ReviewedEnrollmentAddition(
                 previous_context=enrollment('previousContext',ContextEnrollment),
                 previous_semantic=enrollment('previousSemantic',SemanticEnrollment),
-                review=addition['review'],expected_digest=addition['reviewDigest'])
+                review=addition['review'],expected_digest=addition['reviewDigest'],
+                machine_adoption=addition.get('machineMaterialAdoption'))
+            prior_adoption=self.previous.machine_adoption
+            need(prior_adoption is None or self.expansion.machine_adoption is None,
+                 'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED')
+            self.machine_adoption=self.expansion.machine_adoption or prior_adoption
             review=loads_strict(self.expansion._review)
             old=addition['previousHistory']['witness']
             if value['schemaVersion']==3:
@@ -234,6 +241,16 @@ class ReviewedHistoryEvidence:
                  'COMPOSITE_ENROLLMENT_HISTORY_SCOPE')
         self._raw = canonical(value)
 
+    def historical_base_scope(self, live_scope, *, machine_actor):
+        """Use the original scope for historical replay after checking the live mount."""
+        adoption=self.machine_adoption
+        if adoption is None:
+            return live_scope
+        from ..powershell_owner_mount import reviewed_machine_mount_digest
+        need(reviewed_machine_mount_digest(expected_actor=machine_actor)==adoption.successor_material_digest,
+             'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED')
+        return adoption.predecessor_scope(live_scope)
+
     def restore_enrollment(self, core, db, *, current, previous_scope, predecessor, release_active=False):
         """Reconstruct both historical admissions from the sealed original
         proof and the one exact reviewed addition, never from DB grants.
@@ -258,7 +275,8 @@ class ReviewedHistoryEvidence:
         for coord in coords-set(core.policies):
             core.policies[coord]='DENY'
             choices[coord]=enrollment_choices(coord)
-        scope={**current.scope_binding,'compositeContext':context.sha,'semanticScope':semantic.sha}
+        scope=enrollment_successor_scope(current.scope_binding,context,semantic,
+            previous_expansion.machine_adoption if previous_expansion is not None else None)
         review=loads_strict(self.expansion._review)
         admitted=reviewed_additive_authority(core,predecessor=current,enrollment=context,
             choices=choices,scope_binding=scope,expected_predecessor_digest=current.sha,
@@ -679,7 +697,8 @@ class ReviewedRegistrySuccessor:
         group_binding.adapter=group
         group.core=single.core=core
         core.adapters['registry']=group
-        scope={**incumbent_scope,'compositeContext':self.context.sha,'semanticScope':self.semantic.sha}
+        scope=enrollment_successor_scope(incumbent_scope,self.context,self.semantic,
+            expansion.machine_adoption if expansion is not None else None)
         core.install_reviewed(history=history,enrollment=self.context,
             semantic_enrollment=self.semantic,choices=choices,scope_binding=scope,
             expected_predecessor_digest=history.incumbent.sha,

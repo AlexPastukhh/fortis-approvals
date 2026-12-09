@@ -90,7 +90,8 @@ class ReviewedEnrollmentAddition:
     Only the protected owner release builder may supply the independently
     pinned review; no request DTO, live policy editor or wildcard.
     """
-    def __init__(self, *, previous_context, previous_semantic, review, expected_digest):
+    def __init__(self, *, previous_context, previous_semantic, review, expected_digest,
+                 machine_adoption=None):
         from .semantic_enrollment import SemanticEnrollment
         need(type(previous_context) is ContextEnrollment
              and type(previous_semantic) is SemanticEnrollment,
@@ -112,6 +113,14 @@ class ReviewedEnrollmentAddition:
         for k in ('predecessorAuthorityDigest','successorAuthorityDigest',
                   'contextDigest','semanticDigest','authorityWitnessDigest','ownerReviewProofDigest'):
             hex_id(review[k],64)
+        adoption_digest=review.get('machineMaterialAdoptionDigest')
+        need((machine_adoption is None)==(adoption_digest is None),
+             'MACHINE_POWERSHELL_AUTHORITY_ADOPTION_CHANGED')
+        self.machine_adoption=None
+        if machine_adoption is not None:
+            from ..powershell_owner_mount import ReviewedMachineMaterialAdoption
+            self.machine_adoption=ReviewedMachineMaterialAdoption(
+                machine_adoption, expected_digest=adoption_digest)
         self._review=canonical(review)
         self.previous_context=previous_context
         self.previous_semantic=previous_semantic
@@ -128,14 +137,20 @@ class ReviewedEnrollmentAddition:
              and successor_digest==review['successorAuthorityDigest']
              and predecessor.sha!=successor_digest
              and enrollment.sha==review['contextDigest'] and semantic.sha==review['semanticDigest']
-             and scope=={**old_scope,'compositeContext':enrollment.sha,'semanticScope':semantic.sha},
+             and scope==enrollment_successor_scope(old_scope,enrollment,semantic,self.machine_adoption),
              'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
         return enrollment_addition_coordinates(self.previous_context,self.previous_semantic,enrollment,semantic,
                                                review=review)
 
 
+def enrollment_successor_scope(scope, context, semantic, machine_adoption=None):
+    if machine_adoption is not None:
+        scope=machine_adoption.successor_scope(scope)
+    return {**scope,'compositeContext':context.sha,'semanticScope':semantic.sha}
+
+
 def project_enrollment_review_authority(incumbent, *, expected_predecessor_digest,
-        previous_context, previous_semantic, enrollment, semantic, review=None):
+        previous_context, previous_semantic, enrollment, semantic, review=None, machine_adoption=None):
     """Exact preimage of the installed authority digest, never a grant.
 
     The protected owner caller independently verifies the sealed old
@@ -170,7 +185,7 @@ def project_enrollment_review_authority(incumbent, *, expected_predecessor_diges
     need(enrolled<=set(choices),'COMPOSITE_SUCCESSOR_ADDITION_DENIED')
     successor={'baseline':[[list(k),v] for k,v in sorted(baseline.items(),key=lambda row:repr(row[0]))],
                'choices':[[list(k),v] for k,v in sorted(choices.items())],
-               'scope':{**incumbent['scope'],'compositeContext':enrollment.sha,'semanticScope':semantic.sha}}
+               'scope':enrollment_successor_scope(incumbent['scope'],enrollment,semantic,machine_adoption)}
     need(digest(successor)!=expected_predecessor_digest,'COMPOSITE_ENROLLMENT_NOT_ADDITIVE')
     return successor
 
