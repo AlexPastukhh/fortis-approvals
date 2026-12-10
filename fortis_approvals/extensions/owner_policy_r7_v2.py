@@ -17,13 +17,16 @@ class R7UnifiedPolicySourceOptIn:
     credential_generation: object
     allow_label_policy_upgrade: bool = False
     allow_all_method_policy_upgrade: bool = False
+    release_handoff_generation: object = None
 
     def __post_init__(self):
         if (type(self.source_digest) is not str or
                 not re.fullmatch(r"[a-f0-9]{64}",self.source_digest) or
                 not callable(self.credential_generation) or
                 type(self.allow_label_policy_upgrade) is not bool or
-                type(self.allow_all_method_policy_upgrade) is not bool):
+                type(self.allow_all_method_policy_upgrade) is not bool or
+                (self.release_handoff_generation is not None and
+                 not callable(self.release_handoff_generation))):
             raise Denied("R7_UNIFIED_POLICY_IDENTITY_REQUIRED")
 
 

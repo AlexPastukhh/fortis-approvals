@@ -26,6 +26,13 @@ from .maintenance_interlock_reader import (
     _key,_mac,_frame,_open,_peer,_directory,_send,_request,authorize)
 from ..integrations.registry_contracts.semantic_wire import canonical_frame as _canonical_frame
 
+def validate_peer_material(key, key_digest, proof_key):
+    # Shared by the offline candidate preflight and the live authority peer.
+    sc.need(type(key) is bytes and len(key)==32 and hashlib.sha256(key).hexdigest()==key_digest
+            and type(proof_key) is bytes and 32<=len(proof_key)<=4096 and proof_key!=key,
+            'RELEASE_HANDOFF_PEER_MATERIAL_CHANGED')
+
+
 class AuthorityPeer:
     def __init__(self,*,core,material,gate,credentials,owner,actor,key_digest,proof_key,root=SOCKET_MOUNT,key_root=KEY_MOUNT,prepare_admission=None,resource_candidate=None,retirement_candidate=None,accepted_anchor=None,selection=None):
         self.core,self.material,self.gate,self.credentials=core,material,gate,credentials
@@ -36,8 +43,7 @@ class AuthorityPeer:
         self.retirement_candidate=retirement_candidate
         self.accepted_anchor=accepted_anchor
         self.selection=selection
-        sc.need(hashlib.sha256(self.key).hexdigest()==key_digest
-                and type(proof_key) is bytes and 32<=len(proof_key)<=4096 and proof_key!=self.key,ERROR)
+        validate_peer_material(self.key,key_digest,proof_key)
         self._stop=threading.Event();self._thread=None;self._listener=None;self._dir=None
 
     def check(self,value):

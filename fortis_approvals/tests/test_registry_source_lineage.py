@@ -1603,7 +1603,7 @@ print('ORIGINAL_298_STARTUP_CONTRACT_PASS')
                     self.assertEqual(sc.loads_strict(original.read_bytes()),planned['gateway'])
                     self.assertTrue(publication.publish(request,root=mount)['published'])
                     self.assertFalse((mount/publication.PENDING).exists())
-                    profile={'schemaVersion':1,'owner':'fixture','actor':'fixture','port':12345,
+                    profile={'schemaVersion':2,'owner':'fixture','actor':'fixture','port':12345,
                              'authorityDigest':'a'*64,'credentialGeneration':'b'*64,'peerKeyDigest':'c'*64}
                     (mount/'profile.json').write_bytes(sc.canonical(profile).encode())
                     with patch.object(owner_mount,'_check_owner_readonly_mount'):

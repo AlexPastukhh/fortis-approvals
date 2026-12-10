@@ -156,7 +156,7 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
         root=self.root/'owner-release-mount'
         self.assertIsNone(mount.load_release_handoff_mount(root))
         root.mkdir(mode=0o700)
-        profile={'schemaVersion':1,'owner':self.owner.owner,'actor':actor,'authorityDigest':core.authority.sha,
+        profile={'schemaVersion':2,'owner':self.owner.owner,'actor':actor,'authorityDigest':core.authority.sha,
                  'credentialGeneration':'c'*64,'port':10443,'peerKeyDigest':hashlib.sha256(b'p'*32).hexdigest()}
         material={'schemaVersion':1,'actions':[],'current':{}}
         files={'profile.json':sc.canonical(profile),'materials.json':sc.canonical(material),

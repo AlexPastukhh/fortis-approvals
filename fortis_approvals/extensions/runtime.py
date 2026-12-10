@@ -340,6 +340,9 @@ class ExtensionRuntime:
         framework = hashlib.sha256()
         for path in sorted(Path(__file__).parent.glob('*.py')):
             framework.update(path.name.encode()); framework.update(path.read_bytes())
+        # Handoff credential continuity is independent of packaged code.
+        # The full source/configuration digest below remains the release pin.
+        self.configuration_identity = hashlib.sha256(canonical(config.value).encode()).hexdigest()
         self.digest = hashlib.sha256(canonical({'config': config.value, 'code': framework.hexdigest(),
             'providers': {p.name: {'source': p.source_digest, 'operations': [(o.name, o.version) for o in p.operations]}
                           for p in providers}}).encode()).hexdigest()

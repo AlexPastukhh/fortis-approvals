@@ -88,7 +88,7 @@ class ReleaseContractSourceTests(unittest.TestCase):
         body=PS.split('function Invoke-SuccessorControllerPeer {',1)[1].split('function Assert-ShellAdmissionMount {',1)[0]
         code=body.split("$Code=@'\n",1)[1].split("\n'@",1)[0]
         composition={'ownerPrincipal':'owner-actor','successorDigest':'a'*64}
-        profile={'schemaVersion':1,'owner':'portal-owner','actor':'owner-actor',
+        profile={'schemaVersion':2,'owner':'portal-owner','actor':'owner-actor',
                  'authorityDigest':'a'*64,'credentialGeneration':'c'*64,
                  'port':10443,'peerKeyDigest':'d'*64}
         payload={'nonce':'fixture','profile':'e'*64,'intentDigest':'','readback':False,

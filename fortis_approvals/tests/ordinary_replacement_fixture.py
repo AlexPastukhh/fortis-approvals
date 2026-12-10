@@ -232,7 +232,7 @@ def run(case,*,original_state='DISPATCHED',historical_drift=False,mixed=False,wi
         path.write_bytes(data);path.chmod(0o600)
     for name in ('server-ca.pem','client-cert.pem','client-key.pem'):
         path=mount/name;path.write_bytes(b'fixture');path.chmod(0o600)
-    put(mount/'profile.json',{'schemaVersion':1,'owner':case.owner.owner,'actor':case.actor,
+    put(mount/'profile.json',{'schemaVersion':2,'owner':case.owner.owner,'actor':case.actor,
         'authorityDigest':case.core.authority.sha,'credentialGeneration':'1'*64,
         'port':12345,'peerKeyDigest':'2'*64})
     loader=object.__new__(gateway.ProtectedReleaseMount);loader.root=mount
@@ -460,7 +460,7 @@ def run_stale(case,phase,*,fresh=False):
         path.write_bytes(data);path.chmod(0o600)
     for name in ('server-ca.pem','client-cert.pem','client-key.pem'):
         (mount/name).write_bytes(b'fixture');(mount/name).chmod(0o600)
-    put(mount/'profile.json',{'schemaVersion':1,'owner':case.owner.owner,'actor':case.actor,
+    put(mount/'profile.json',{'schemaVersion':2,'owner':case.owner.owner,'actor':case.actor,
         'authorityDigest':case.core.authority.sha,'credentialGeneration':'1'*64,
         'port':12345,'peerKeyDigest':'2'*64})
     case.stack.enter_context(patch.object(pub,'_mount',side_effect=lambda path,*_:path.lstat()))

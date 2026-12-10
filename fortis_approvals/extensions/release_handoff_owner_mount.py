@@ -5,6 +5,7 @@ No owner session, policy or Registry authority is created by loading it.
 The host's read-only stock preflight is required independently of the manifest.
 """
 import hashlib
+from contextlib import contextmanager, closing
 import os
 from pathlib import Path
 import stat
@@ -17,12 +18,178 @@ from .owner_release_transport import OwnerReleaseClient
 from .owner_release_handoff import ReleaseHandoffBinding,job_checked
 from .ordinary_handoff_readback import resolve_launch_context
 from .release_check_approval import CheckHistory
-from .release_authority_peer import AuthorityPeer,_key,_directory,KEY_MOUNT,SOCKET_MOUNT
+from .release_authority_peer import AuthorityPeer,_key,_directory,KEY_MOUNT,SOCKET_MOUNT,validate_peer_material
 from .maintenance_interlock_reader import read_context_anchor
 
 MOUNT=Path('/run/fortis-release-handoff')
 FILES={'profile.json','materials.json','server-ca.pem','client-cert.pem','client-key.pem','bearer','proof-key'}
 ERROR='RELEASE_HANDOFF_PROTECTED_MOUNT_REQUIRED'
+
+
+def validate_profile(profile):
+    sc.fields(profile,('schemaVersion','owner','actor','authorityDigest','credentialGeneration','port','peerKeyDigest'))
+    # V1 meant the full source-dependent policy generation. Never silently
+    # reinterpret an old private profile as a V2 handoff credential binding.
+    sc.need(type(profile['schemaVersion']) is int and profile['schemaVersion']==2
+            and type(profile['port']) is int and 1024<=profile['port']<=65535,ERROR)
+    sc.name(profile['actor']);sc.need(type(profile['owner']) is str and 0<len(profile['owner'])<=128,ERROR)
+    for k in ('authorityDigest','credentialGeneration','peerKeyDigest'):sc.hex_id(profile[k],64)
+    return profile
+
+
+def _require_preflight_process():
+    sc.need(os.geteuid()==10001 and os.getegid()==10001
+            and os.statvfs('/').f_flag & os.ST_RDONLY,ERROR)
+    for path in ('/state','/run/r7-grant','/run/r7-sonar-token','/run/github-token',
+                 '/run/fortis-secrets','/run/fortis-check-authority'):
+        _check_owner_readonly_mount(Path(path))
+
+
+@contextmanager
+def _preflight_stage(code):
+    try:
+        yield
+    except Denied:
+        raise
+    except Exception:
+        # Filesystem, TLS and parser exceptions can contain private paths or
+        # material. Emit only this fixed stage code.
+        raise Denied(code) from None
+
+
+def _validate_reviewed_identity(profile, owner_principal, authority_digest):
+    sc.need(profile['actor']==owner_principal,'RELEASE_HANDOFF_OWNER_PRINCIPAL_CHANGED')
+    sc.need(profile['authorityDigest']==authority_digest,'RELEASE_HANDOFF_AUTHORITY_CHANGED')
+
+
+def reviewed_ordinary_principal(profile_digest, nonce, authority_digest):
+    # Exact prepared Gateway profile already bound by the paired compatibility
+    # intent. Do not use the protected handoff profile's own actor as input.
+    from ..r7_registry_reader_mount import _load_sealed_registry_reader, MOUNT as READER
+    from ..r7_unified_server import _installed_policy_source_digest
+    with _preflight_stage('RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID'):
+        sc.hex_id(profile_digest,64);sc.uuid_id(nonce)
+        loaded=_load_sealed_registry_reader(READER,nonce,_installed_policy_source_digest())
+        sc.need(loaded is not None and loaded[2]==profile_digest,
+                'RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID')
+        composition=sc.loads_strict(loaded[0]._successor_config._raw)
+        sc.need(composition['repository']=='AlexPastukhh/fortis-approvals'
+                and composition['target']=='fortis-approvals'
+                and composition['successorDigest']==authority_digest,
+                'RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID')
+        sc.name(composition['ownerPrincipal'])
+        return composition['ownerPrincipal']
+
+
+def preflight_credentials(runtime, authority_digest, *, owner_principal,
+                          machine_digest='', publisher_digest='',
+                          owner_path=Path('/state/private/owner.sqlite')):
+    with _preflight_stage('RELEASE_HANDOFF_CREDENTIAL_INPUT_INVALID'):
+        return _preflight_credentials(runtime,authority_digest,owner_principal=owner_principal,
+            machine_digest=machine_digest,publisher_digest=publisher_digest,owner_path=owner_path)
+
+
+def _preflight_credentials(runtime, authority_digest, *, owner_principal,
+                          machine_digest='', publisher_digest='',
+                          owner_path=Path('/state/private/owner.sqlite')):
+    """Check the target epoch on the actual source owner DB and RO mounts."""
+    sc.hex_id(authority_digest,64);sc.name(owner_principal)
+    for digest in (machine_digest,publisher_digest):
+        if digest != '': sc.hex_id(digest,64)
+    with _preflight_stage('RELEASE_HANDOFF_PREFLIGHT_MOUNT_INVALID'):
+        _require_preflight_process()
+        loader=object.__new__(ProtectedReleaseMount);loader.root=MOUNT
+        profile,_,keys=loader._load()
+    _validate_reviewed_identity(profile,owner_principal,authority_digest)
+    with _preflight_stage('RELEASE_HANDOFF_STATIC_MATERIAL_INVALID'):
+        _,socket_identity=loader._static_client(profile,keys,writer=False)
+    def confirm_static():
+        with _preflight_stage('RELEASE_HANDOFF_STATIC_MATERIAL_INVALID'):
+            after,_,after_keys=loader._load()
+            sc.need(after==profile and after_keys==keys,'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED')
+            validate_peer_material(_key(),profile['peerKeyDigest'],keys['proof-key'])
+            sc.need(_directory(SOCKET_MOUNT,writer=False)==socket_identity,
+                    'RELEASE_HANDOFF_SOCKET_IDENTITY_CHANGED')
+    epoch=_read_handoff_epoch(runtime,owner_name=profile['owner'],machine_digest=machine_digest,
+        publisher_digest=publisher_digest,owner_path=owner_path,between_reads=confirm_static)
+    sc.need(epoch==profile['credentialGeneration'],'RELEASE_HANDOFF_CREDENTIAL_EPOCH_CHANGED')
+    # The inventory is intentionally not an immutable file; both reads use
+    # the full inventory/retirement contract independently.
+    return sc.digest({'schemaVersion':1,'files':{
+        name:hashlib.sha256(raw).hexdigest() for name,raw in keys.items()},
+        'socketRoot':list(socket_identity)})
+
+
+
+def _read_handoff_epoch(runtime, *, owner_name, machine_digest, publisher_digest,
+                        owner_path=Path('/state/private/owner.sqlite'), between_reads=lambda:None):
+    """Private RO projection shared with the one-time owner-local continuity proof.
+
+    No profile version fallback, no write, no public API or CLI exposing the epoch.
+    Caller must independently establish exact image/config/source and holder scope.
+    """
+    from types import SimpleNamespace
+    import sqlite3
+    from ..r7_unified_server import _runtime_policy_generation, _private_ascii
+    from ..r7_unified_candidate import ACTOR
+    from ..integrations.github.gateway.transport import GitHubHTTPTransport
+    from ..integrations.github.publisher_owner_mount import load_owner_publisher_mount
+    from ..integrations.github.publisher_mount_digest import reviewed_mount_digest
+    from ..powershell_owner_mount import (load_machine_shell_mount, reviewed_machine_mount_digest,
+                                          MOUNT as MACHINE_MOUNT)
+
+    _require_preflight_process()
+    sc.need(type(owner_name) is str and 0<len(owner_name)<=128,ERROR)
+    for digest in (machine_digest,publisher_digest):
+        if digest != '': sc.hex_id(digest,64)
+    def materials():
+        machine=load_machine_shell_mount(expected_actor=ACTOR)
+        publisher,grant=load_owner_publisher_mount()
+        sc.need((machine is not None)==bool(machine_digest)
+                and (publisher is not None)==bool(publisher_digest),ERROR)
+        if machine_digest:
+            _check_owner_readonly_mount(MACHINE_MOUNT)
+            sc.need(reviewed_machine_mount_digest(expected_actor=ACTOR)==machine_digest,
+                    'RELEASE_HANDOFF_MACHINE_MATERIAL_CHANGED')
+        if publisher_digest:
+            _check_owner_readonly_mount(Path('/run/r7-publisher-activation'))
+            sc.need(reviewed_mount_digest()==publisher_digest,
+                    'RELEASE_HANDOFF_PUBLISHER_MATERIAL_CHANGED')
+        return machine,grant
+    with _preflight_stage('RELEASE_HANDOFF_UPSTREAM_MATERIAL_INVALID'):
+        machine,publisher_grant=materials()
+    grant_path='/run/r7-grant/grant';sonar_path='/run/r7-sonar-token/token'
+    grant=_private_ascii(grant_path,max_size=257);sonar=_private_ascii(sonar_path,max_size=4097)
+    sc.need(len(grant)>=32 and len(sonar)>=12 and grant!=sonar
+            and publisher_grant not in (grant,sonar),ERROR)
+    github=GitHubHTTPTransport.from_file()
+    owner_path=Path(owner_path)
+    def owner_file():
+        row=owner_path.lstat()
+        sc.need(owner_path.resolve()==owner_path and stat.S_ISREG(row.st_mode)
+                and row.st_uid==os.geteuid() and stat.S_IMODE(row.st_mode)==0o600
+                and row.st_nlink==1 and 0<row.st_size<=67108864,ERROR)
+        return row.st_dev,row.st_ino
+    before=owner_file()
+    @contextmanager
+    def db():
+        with closing(sqlite3.connect(owner_path.as_uri()+'?mode=ro',uri=True)) as conn:
+            conn.row_factory=sqlite3.Row
+            conn.execute('PRAGMA query_only=ON');conn.execute('BEGIN')
+            sc.need([r['value'] for r in conn.execute(
+                "SELECT value FROM config WHERE setting='owner'")]==[owner_name],ERROR)
+            yield conn
+    def generation(machine,publisher_grant):
+        return _runtime_policy_generation(owner=SimpleNamespace(_db=db),runtime=runtime,
+            grant=grant,sonar_token=sonar,publisher_grant=publisher_grant,
+            github_transport=github,machine_shell=machine,grant_path=grant_path,
+            sonar_token_path=sonar_path,release_handoff=True)
+    first=generation(machine,publisher_grant)
+    between_reads()
+    machine,publisher_grant=materials()
+    sc.need(before==owner_file() and generation(machine,publisher_grant)==first,
+            'RELEASE_HANDOFF_CREDENTIAL_EPOCH_CHANGED')
+    return first
 
 
 def validate_inventory(material):
@@ -94,12 +261,22 @@ class ProtectedReleaseMount:
         self.root=root
         profile,material,keys=self._load()
         self.profile=profile;self._static=keys
-        self.client=OwnerReleaseClient(port=profile['port'],server_ca=str(root/'server-ca.pem'),
-            client_cert=str(root/'client-cert.pem'),client_key=str(root/'client-key.pem'),secret_file=str(root/'bearer'))
+        self.client,_=self._static_client(profile,keys,writer=True)
         self.proof_key=keys['proof-key']
-        sc.need(self.client.secret.encode('ascii')!=self.proof_key
-                and hashlib.sha256(_key()).hexdigest()==profile['peerKeyDigest'],ERROR)
-        _directory(SOCKET_MOUNT,writer=True)
+
+    def _static_client(self,profile,keys,*,writer):
+        root=self.root
+        with _preflight_stage('RELEASE_HANDOFF_TLS_MATERIAL_INVALID'):
+            client=OwnerReleaseClient(port=profile['port'],server_ca=str(root/'server-ca.pem'),
+                client_cert=str(root/'client-cert.pem'),client_key=str(root/'client-key.pem'),
+                secret_file=str(root/'bearer'))
+        sc.need(client.secret.encode('ascii')!=keys['proof-key'],
+                'RELEASE_HANDOFF_PROOF_KEY_SEPARATION_INVALID')
+        with _preflight_stage('RELEASE_HANDOFF_PEER_MATERIAL_CHANGED'):
+            validate_peer_material(_key(),profile['peerKeyDigest'],keys['proof-key'])
+        with _preflight_stage('RELEASE_HANDOFF_SOCKET_ROOT_INVALID'):
+            identity=_directory(SOCKET_MOUNT,writer=writer)
+        return client,identity
 
     def _load(self):
         root=self.root
@@ -108,12 +285,7 @@ class ProtectedReleaseMount:
         sc.need(root.resolve()==root and stat.S_ISDIR(row.st_mode) and row.st_uid==os.geteuid()
                 and stat.S_IMODE(row.st_mode)==0o700 and {p.name for p in root.iterdir()}==FILES,ERROR)
         keys={name:_private_file(root,name,8192) for name in FILES-{'materials.json'}}
-        profile=sc.loads_strict(keys['profile.json'])
-        sc.fields(profile,('schemaVersion','owner','actor','authorityDigest','credentialGeneration','port','peerKeyDigest'))
-        sc.need(type(profile['schemaVersion']) is int and profile['schemaVersion']==1
-                and type(profile['port']) is int and 1024<=profile['port']<=65535,ERROR)
-        sc.name(profile['actor']);sc.need(type(profile['owner']) is str and 0<len(profile['owner'])<=128,ERROR)
-        for k in ('authorityDigest','credentialGeneration','peerKeyDigest'):sc.hex_id(profile[k],64)
+        profile=validate_profile(sc.loads_strict(keys['profile.json']))
         material=sc.loads_strict(_private_file(root,'materials.json',524288))
         actions,_=validate_inventory(material)
         for entry in actions.values():
@@ -151,10 +323,11 @@ class ProtectedReleaseMount:
     def bind(self,core,base,successor,credential_generation):
         from .owner_release_handoff import require_release_handoff_authority
         from .ordinary_handoff_readiness import OrdinaryReadiness
-        profile=self.profile
+        profile=validate_profile(self.profile)
+        sc.need(callable(credential_generation),'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED')
+        _validate_reviewed_identity(profile,successor.owner_principal,successor.successor_digest)
         sc.need(successor.target=='fortis-approvals' and successor.repository=='AlexPastukhh/fortis-approvals'
-                and successor.owner_principal==profile['actor'] and base.auth.owner==profile['owner']
-                and core.authority.sha==successor.successor_digest==profile['authorityDigest'],ERROR)
+                and base.auth.owner==profile['owner'] and core.authority.sha==successor.successor_digest,ERROR)
         require_release_handoff_authority(core,profile['actor'],successor.target)
         from .merge_register import MergeRegisterAdapter,TransportMergeRegisterBinding
         merge=core.adapters.get('release')

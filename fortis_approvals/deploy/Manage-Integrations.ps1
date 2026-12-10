@@ -851,7 +851,7 @@ function Python-Code {
     Private-Process ($Arguments+@('python','-I','-B','-c',$Wrapper)) $InputText
 }
 function Image-CLI {
-    param([string[]]$Command,[string]$InputText='', [switch]$Writable,[string]$StateVolume='')
+    param([string[]]$Command,[string]$InputText='', [switch]$Writable,[string]$StateVolume='',$HandoffSource=$null,$HandoffOwnerBinding=$null)
     $Identity='10001:10001'
     if($Writable){$Identity='0:0'}
     $Arguments=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user',$Identity,
@@ -860,7 +860,35 @@ function Image-CLI {
     if($Writable){$Arguments+=@('--cap-add','CHOWN','--cap-add','DAC_OVERRIDE')}
     $Mount='type=volume,source='+$VaultVolume+',target=/run/fortis-secrets'
     if(-not $Writable){$Mount+=',readonly'}
-    if($StateVolume){Assert-Volume $StateVolume;$Arguments+=@('--mount',('type=volume,source='+$StateVolume+',target=/state,readonly'))}
+    if($HandoffSource){$Mount+=',volume-nocopy'}
+    if($StateVolume){
+        Assert-Volume $StateVolume
+        $StateMount='type=volume,source='+$StateVolume+',target=/state,readonly'
+        if($HandoffSource){$StateMount+=',volume-nocopy'}
+        $Arguments+=@('--mount',$StateMount)
+    }
+    if($HandoffSource){
+        if($Writable -or $Command.Count -ne 1 -or $Command[0] -cne 'check-handoff' -or
+           $StateVolume -cne $HandoffSource.runtime.stateVolume){throw 'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID'}
+        $Extra=[ordered]@{
+            '/run/r7-grant'='fortis-r7-grant';'/run/r7-sonar-token'='fortis-r7-sonar-token'
+            '/run/github-token'=$HandoffSource.runtime.tokenVolume
+            '/run/fortis-release-handoff'='fortis-release-handoff'
+            '/run/fortis-check-authority'='fortis-check-authority'
+            '/run/fortis-check-peer'='fortis-check-peer'
+        }
+        if($HandoffOwnerBinding -and $HandoffOwnerBinding.ContainsKey('readerProfileDigest')){
+            $Extra['/run/r7-registry-reader']=$script:RegistryReaderVolume+'-prepared'
+        }
+        if($script:PublisherActivationVolume){$Extra['/run/r7-publisher-activation']=$script:PublisherActivationVolume}
+        if($script:MachinePowerShellVolume){$Extra['/run/fortis-machine-powershell']=$script:MachinePowerShellVolume}
+        foreach($Destination in $Extra.Keys){
+            $V=$Extra[$Destination]
+            if(-not $V){throw 'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID'}
+            Assert-Volume $V
+            $Arguments+=@('--mount',('type=volume,source='+$V+',target='+$Destination+',readonly,volume-nocopy'))
+        }
+    }
     $Arguments+=@('--mount',$Mount,'--entrypoint','python',$script:Image)
     $Payload=ConvertTo-Json -InputObject @{arguments=$Command;input=$InputText} -Compress -Depth 20
     $Code=@'
@@ -873,6 +901,246 @@ runpy.run_module('fortis_approvals.extensions.cli',run_name='__main__')
     $Encoded=Code64 $Code
     $Wrapper="import base64;exec(compile(base64.b64decode('$Encoded'),'<owner-integrations>','exec'))"
     (Private-Process ($Arguments+@('-I','-B','-c',$Wrapper)) $Payload) | ConvertFrom-Json
+}
+function Get-ReleaseHandoffOwnerBinding {
+    param($Expanding,$OrdinaryIntent)
+    if($Expanding){
+        # The Registry helper validated the exact reviewed enrollment edge.
+        $Principal=$Expanding.review.ownerPrincipal
+        if($Expanding.review.schemaVersion -ne 3 -or -not $Principal -or
+           $Principal -cne $Expanding.registryProfile.sourceWrite.ownerActor){
+            throw 'RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID'
+        }
+        return @{reviewedPrincipal=$Principal}
+    }
+    if($OrdinaryIntent){
+        # The prepared Gateway profile is pinned by the verified intent.
+        return @{readerProfileDigest=$OrdinaryIntent.compatibility.gateway.profileDigest
+            nonce=$OrdinaryIntent.authorization.targetNonce}
+    }
+    throw 'RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID'
+}
+function Assert-ReleaseHandoffPreflightHolders {
+    param($Source)
+    $Roles=@{}
+    if(Read-ReleaseHandoffFlag $Source.runtime){
+        $Record=Read-Private $Source.path
+        if((Get-FileHash -LiteralPath $Source.path -Algorithm SHA256).Hash -ine $Source.hash -or
+           $Record.runtime.pilotId -cne $Source.runtime.pilotId -or
+           $Record.bootstrapReceiver.id -cnotmatch '^[0-9a-f]{64}$'){
+            throw 'RELEASE_HANDOFF_HOLDER_SCOPE_CHANGED'
+        }
+        $Roles[$Source.runtime.pilotId]=@{role='Gateway';image=$Source.runtime.image}
+        $Roles[$Record.bootstrapReceiver.id]=@{role='Registry';image=$Record.bootstrapReceiver.image}
+    }
+    Assert-ReleaseVolumeHolders @('fortis-release-handoff','fortis-check-authority','fortis-check-peer') @() 'RELEASE_HANDOFF_HOLDER_SCOPE_CHANGED' -HandoffRoles $Roles
+}
+function Read-ReleaseCandidateReport {
+    param($Source,[string]$ConfigText,[string]$HandoffAuthority='',$HandoffOwnerBinding=$null,[switch]$OriginalRecovery)
+    if($OriginalRecovery -or -not ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime))){
+        # Original typed Resume/Recover do not launch a candidate. Keep
+        # their old config/receipt audit and owning authority checks.
+        return (Image-CLI @('check') $ConfigText)
+    }
+    if($HandoffAuthority -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_HANDOFF_AUTHORITY_CHANGED'}
+    if(-not $HandoffOwnerBinding){throw 'RELEASE_HANDOFF_REVIEWED_PRINCIPAL_INVALID'}
+    Assert-ReleaseHandoffPreflightHolders $Source
+    $InputText=ConvertTo-Json -InputObject @{config=$ConfigText;authorityDigest=$HandoffAuthority;
+        machineDigest=[string]$script:MachinePowerShellDigest;publisherDigest=[string]$script:PublisherActivationDigest;
+        ownerBinding=$HandoffOwnerBinding} -Compress
+    $Report=Image-CLI @('check-handoff') $InputText -StateVolume $Source.runtime.stateVolume -HandoffSource $Source -HandoffOwnerBinding $HandoffOwnerBinding
+    if($Report.status -ceq 'READY' -and (-not $Report.PSObject.Properties['releaseHandoffStaticDigest'] -or
+        $Report.releaseHandoffStaticDigest -cnotmatch '^[0-9a-f]{64}$')){
+        throw 'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED'
+    }
+    return $Report
+}
+function Assert-ReleaseHandoffRecheck {
+    param($Source,$Check,$Report,[string]$AuthorityDigest,$OwnerBinding,[string]$ConfigText=$script:R.runtime.extensionsConfig)
+    if(-not ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime))){return}
+    $Fresh=Read-ReleaseCandidateReport $Source $ConfigText $AuthorityDigest $OwnerBinding
+    $StoredPin=if($Check.binding -is [Collections.IDictionary]){$Check.binding['releaseHandoffStaticDigest']}
+        else{$P=$Check.binding.PSObject.Properties['releaseHandoffStaticDigest'];if($P){$P.Value}}
+    if($StoredPin -cnotmatch '^[0-9a-f]{64}$' -or $Fresh.status -cne 'READY' -or $Fresh.configurationDigest -cne $Report.configurationDigest -or
+       $Fresh.releaseHandoffStaticDigest -cne $StoredPin -or
+       $Fresh.releaseHandoffStaticDigest -cne $Report.releaseHandoffStaticDigest){
+        throw 'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED'
+    }
+}
+function Assert-OrdinaryHandoffBeforeBegin {
+    param($Source,$Report,$Intent,[string]$ConfigText)
+    if(-not $Report -or -not ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime))){return}
+    # Recheck after the interactive owner gate, before durable context/fence.
+    $Binding=Get-ReleaseHandoffOwnerBinding $null $Intent
+    Assert-ReleaseHandoffRecheck $Source @{binding=$Report} $Report $Intent.compatibility.registry.binding.authorityDigest $Binding $ConfigText
+}
+function Assert-HandoffCredentialPreflightSelfTest {
+    $EnableReleaseHandoff=$false
+    $Saved=@{}
+    $Names=@('R','Image','MachinePowerShellDigest','PublisherActivationDigest','MachinePowerShellVolume',
+        'PublisherActivationVolume','RegistryReaderVolume','TypedHandoff','ExpandingCheck','RegistryBoundReleaseNonce')
+    foreach($Name in $Names){
+        $V=Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue
+        if($V){$Saved[$Name]=$V.Value}
+    }
+    try {
+        $script:MachinePowerShellDigest='b'*64
+        $script:PublisherActivationDigest='c'*64
+        $script:MachinePowerShellVolume='machine-fixture'
+        $script:PublisherActivationVolume='publisher-fixture'
+        $script:RegistryReaderVolume='reader-fixture'
+        $script:Image='sha256:'+('f'*64);$VaultVolume='vault-fixture'
+        $script:R=@{runtime=@{extensionsConfig='{}'}}
+        $script:TypedHandoff=$null
+        $Source=@{hash=('e'*64);runtime=@{stateVolume='fixture';tokenVolume='token-fixture';runId=('a'*32)}}
+        $Fixture=@{digest=('d'*64);last='';calls=0;holders=@();effects=0}
+        function Assert-Volume {}
+        function Docker-Text {return 'fixture-id'}
+        function Inspect-Containers {return $Fixture.holders}
+        # Only the actual isolated process is replaced; Image-CLI, the closed
+        # input, mount selection, report and both prepared entrypoints are real.
+        function Private-Process {
+            param($Arguments,$Payload)
+            $Input=$Payload|ConvertFrom-Json
+            $Fixture.calls++;$Fixture.last=$Input.arguments[0]
+            if($Fixture.last -ceq 'check-handoff'){
+                $V=$Input.input|ConvertFrom-Json
+                if($V.authorityDigest -cne ('a'*64) -or $V.machineDigest -cne ('b'*64) -or
+                   $V.publisherDigest -cne ('c'*64) -or $V.config -cne '{}'){throw 'FIXTURE_HANDOFF_INPUT'}
+                foreach($Arg in @('--read-only','--network','none','--pull=never','10001:10001','--cap-drop','ALL',
+                    'type=volume,source=fixture,target=/state,readonly,volume-nocopy',
+                    'type=volume,source=token-fixture,target=/run/github-token,readonly,volume-nocopy',
+                    'type=volume,source=vault-fixture,target=/run/fortis-secrets,readonly,volume-nocopy',
+                    'type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,readonly,volume-nocopy',
+                    'type=volume,source=fortis-check-authority,target=/run/fortis-check-authority,readonly,volume-nocopy',
+                    'type=volume,source=fortis-check-peer,target=/run/fortis-check-peer,readonly,volume-nocopy',
+                    'type=volume,source=fortis-r7-grant,target=/run/r7-grant,readonly,volume-nocopy',
+                    'type=volume,source=fortis-r7-sonar-token,target=/run/r7-sonar-token,readonly,volume-nocopy',
+                    'type=volume,source=publisher-fixture,target=/run/r7-publisher-activation,readonly,volume-nocopy',
+                    'type=volume,source=machine-fixture,target=/run/fortis-machine-powershell,readonly,volume-nocopy')){
+                    if($Arguments -cnotcontains $Arg){throw 'FIXTURE_HANDOFF_MOUNT_SCOPE'}
+                }
+                if($V.ownerBinding.PSObject.Properties['readerProfileDigest']){
+                    if($V.ownerBinding.readerProfileDigest -cne ('9'*64) -or
+                       $Arguments -cnotcontains 'type=volume,source=reader-fixture-prepared,target=/run/r7-registry-reader,readonly,volume-nocopy'){
+                        throw 'FIXTURE_HANDOFF_READER_SCOPE'
+                    }
+                }elseif($V.ownerBinding.reviewedPrincipal -cne 'fixture-owner'){throw 'FIXTURE_HANDOFF_OWNER_SCOPE'}
+            }
+            return (ConvertTo-Json -Compress @{status='READY';configurationDigest=('f'*64);
+                releaseHandoffStaticDigest=$Fixture.digest;missingCredentials=@()})
+        }
+        $null=Read-ReleaseCandidateReport $Source '{}'
+        if($Fixture.last -cne 'check'){throw 'FIXTURE_LEGACY_CHECK'}
+        $EnableReleaseHandoff=$true
+        $X=@{review=@{schemaVersion=3;ownerPrincipal='fixture-owner'}
+            registryProfile=@{sourceWrite=@{ownerActor='fixture-owner'}}
+            authorization=@{successorAuthorityDigest=('a'*64);sourceRecordDigest=$Source.hash}}
+        $OwnerBinding=Get-ReleaseHandoffOwnerBinding $X $null
+        $Report=Read-ReleaseCandidateReport $Source '{}' ('a'*64) $OwnerBinding
+        $Check=@{binding=@{releaseHandoffStaticDigest=$Report.releaseHandoffStaticDigest}}
+        Assert-ReleaseHandoffRecheck $Source $Check $Report ('a'*64) $OwnerBinding
+        $Intent=@{authorization=@{targetNonce='11111111-1111-4111-8111-111111111111'}
+            compatibility=@{gateway=@{profileDigest=('9'*64)};registry=@{binding=@{authorityDigest=('a'*64)}}}}
+        # Own the fixture nonce even before live initialization / ordinary SelfTest.
+        $script:RegistryBoundReleaseNonce=$Intent.authorization.targetNonce
+        $Ordinary=Get-ReleaseHandoffOwnerBinding $null $Intent
+        $null=Read-ReleaseCandidateReport $Source '{}' ('a'*64) $Ordinary
+        $Fixture.digest='e'*64
+        try{Assert-ReleaseHandoffRecheck $Source $Check $Report ('a'*64) $OwnerBinding;throw 'FIXTURE_ACCEPTED_DRIFT'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED'){throw}}
+        $Fixture.digest=''
+        try{$null=Read-ReleaseCandidateReport $Source '{}' ('a'*64) $OwnerBinding;throw 'FIXTURE_ACCEPTED_MISSING'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED'){throw}}
+        try{$null=Read-ReleaseCandidateReport $Source '{}' 'wrong';throw 'FIXTURE_ACCEPTED_AUTHORITY'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_AUTHORITY_CHANGED'){throw}}
+        $Legacy=[ordered]@{releaseHandoff=$true}
+        $B=[ordered]@{}
+        Set-CheckedHandoffBinding $B @{} $Legacy
+        if(-not (Same-Json $B $Legacy)){throw 'FIXTURE_HISTORICAL_BINDING_CHANGED'}
+        $Pinned=[pscustomobject]@{releaseHandoff=$true;releaseHandoffStaticDigest=('9'*64)}
+        $B=[ordered]@{}
+        Set-CheckedHandoffBinding $B @{} $Pinned
+        if(-not (Same-Json $B $Pinned)){throw 'FIXTURE_ORIGINAL_PIN_CHANGED'}
+        try{Set-CheckedHandoffBinding ([ordered]@{}) @{};throw 'FIXTURE_NEW_APPLY_MISSING_PIN'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED'){throw}}
+        # Original recovery still checks config, but not a fresh target pin.
+        $null=Read-ReleaseCandidateReport $Source '{}' -OriginalRecovery
+        if($Fixture.last -cne 'check'){throw 'FIXTURE_ORIGINAL_REQUIRES_TARGET'}
+        $Mount=[pscustomobject]@{Type='volume';Name='fortis-check-peer'
+            Source='/var/lib/docker/volumes/fortis-check-peer/_data';Destination='/run/fortis-check-peer';RW=$true}
+        $Holder=@{Id='old';Image='fixture-image';Mounts=@($Mount);State=@{Status='exited';Running=$false;Paused=$false;Restarting=$false;Pid=0}
+            HostConfig=@{RestartPolicy=@{Name='no';MaximumRetryCount=0}}}
+        $Fixture.holders=@($Holder)
+        Assert-ReleaseHandoffPreflightHolders $Source
+        $Holder.State.Status='running';$Holder.State.Running=$true;$Holder.State.Pid=123
+        try{Assert-ReleaseHandoffPreflightHolders $Source;throw 'FIXTURE_ACCEPTED_FOREIGN_HOLDER'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_HOLDER_SCOPE_CHANGED'){throw}}
+        Assert-ReleaseVolumeHolders @('fortis-check-peer') @() 'FIXTURE_HOLDER_DENIED' -HandoffRoles @{old=@{role='Gateway';image='fixture-image'}}
+        try{Assert-ReleaseVolumeHolders @('fortis-check-peer') @() 'FIXTURE_HOLDER_DENIED' -HandoffRoles @{old=@{role='Registry';image='fixture-image'}};throw 'FIXTURE_REGISTRY_WRITER'}
+        catch{if($_.Exception.Message -cne 'FIXTURE_HOLDER_DENIED'){throw}}
+        $Fixture.holders=@()
+        # Real ordinary BEGIN entrypoint: no context or fence on drift,
+        # exact material reaches the original durable boundary.
+        $ConfigText='{}';$ReleaseBase=[IO.Path]::GetTempPath()
+        $SourceSha='1'*40;$SuccessorRegistryImage='sha256:'+('2'*64)
+        $Candidate=@{intentDigest=('3'*64);pairDigest=('4'*64);intent=$Intent}
+        function Test-Path {return $false}
+        function Read-OrdinaryNativePreflight {return @{}}
+        function Read-Host {return ($args[0] -replace '^.*type BEGIN SUCCESSOR ','BEGIN SUCCESSOR ')}
+        function Checked-Image-Binding {return @{releaseHandoffStaticDigest=$Report.releaseHandoffStaticDigest}}
+        function Write-Private {
+            param($Path,$Value,[switch]$FlushToDisk)
+            if($Value.targetNonce -cne $Intent.authorization.targetNonce){throw 'FIXTURE_BEGIN_NONCE_CHANGED'}
+            $Fixture.effects++;throw 'FIXTURE_DURABLE_BOUNDARY'
+        }
+        $Fixture.digest='e'*64
+        try{$null=Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report;throw 'FIXTURE_BEGIN_DRIFT_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED'){throw}}
+        if($Fixture.effects){throw 'FIXTURE_BEGIN_DRIFT_EFFECT'}
+        $Fixture.digest=$Report.releaseHandoffStaticDigest
+        try{$null=Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report;throw 'FIXTURE_BEGIN_BOUNDARY_MISSING'}
+        catch{if($_.Exception.Message -cne 'FIXTURE_DURABLE_BOUNDARY'){throw}}
+        if($Fixture.effects -ne 1){throw 'FIXTURE_BEGIN_BOUNDARY_COUNT'}
+        $Fixture.effects=0
+        # Prepared Apply boundaries: stop-intent / receipt verification may
+        # only follow the post-owner-GO recheck. No real file or Docker effect.
+        $CheckedImageRecord=Join-Path $ReleaseBase 'fixture-check.json'
+        $script:R=@{phase='Prepared';activated=$false;probesPassed=$false;runtime=@{pilotId='';extensionsConfig='{}'}}
+        $script:ExpandingCheck=$X
+        $Check.binding.expandingCheck=$X
+        $Check.binding.ordinaryIntentDigest=$Candidate.intentDigest
+        $Context=@{intentDigest=$Candidate.intentDigest;intent=$Intent}
+        $Stop=@{checkedRecordDigest=('7'*64);sourceRecordDigest=$Source.hash}
+        function Get-FileHash {return @{Hash=('7'*64)}}
+        function Read-Private {if($args[0] -eq $CheckedImageRecord){return $Check};return $Context}
+        function Read-ExpandingCompatibility {return $X}
+        function Read-Host {return ($args[0] -replace '^Type ','')}
+        function Verify-Checked-Image {$Fixture.effects++;throw 'FIXTURE_VERIFY_BOUNDARY'}
+        foreach($Mode in @('Expanding','Ordinary')){
+            $Fixture.digest='e'*64
+            try{
+                if($Mode -eq 'Expanding'){Save-ExpandingPreparedAttempt $Source $Report}
+                else{Save-OrdinaryPreparedAttempt $Source $Report $Stop}
+                throw 'FIXTURE_APPLY_DRIFT_ACCEPTED'
+            }catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED'){throw}}
+            if($Fixture.effects){throw 'FIXTURE_APPLY_DRIFT_EFFECT'}
+            $Fixture.digest=$Report.releaseHandoffStaticDigest
+            try{
+                if($Mode -eq 'Expanding'){Save-ExpandingPreparedAttempt $Source $Report}
+                else{Save-OrdinaryPreparedAttempt $Source $Report $Stop}
+                throw 'FIXTURE_APPLY_BOUNDARY_MISSING'
+            }catch{if($_.Exception.Message -cne 'FIXTURE_VERIFY_BOUNDARY'){throw}}
+            if($Fixture.effects -ne 1){throw 'FIXTURE_APPLY_BOUNDARY_COUNT'}
+            $Fixture.effects=0
+        }
+    } finally {
+        foreach($Name in $Names){
+            if($Saved.ContainsKey($Name)){Set-Variable -Scope Script -Name $Name -Value $Saved[$Name]}
+            else{Remove-Variable -Scope Script -Name $Name -ErrorAction SilentlyContinue}
+        }
+    }
+    Write-Host 'FORTIS_HANDOFF_CREDENTIAL_PREFLIGHT_SELFTEST_PASS'
 }
 function Image-OwnerShell-Preflight {
     # Offline, uid-10001, read-only inspection. No client credentials in argv/env/log.
@@ -1764,6 +2032,9 @@ function Save-OrdinaryPreparedAttempt {
             throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'
         }
     }elseif((Read-Host ('Type '+$Confirm)) -cne $Confirm){throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'}
+    if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){
+        Assert-ReleaseHandoffRecheck $Source $Check $Report $Context.intent.compatibility.registry.binding.authorityDigest (Get-ReleaseHandoffOwnerBinding $null $Context.intent)
+    }
     $Fresh=Verify-Checked-Image $Source $Report -PrepareSuccessorStop
     if(-not (Same-Json $Fresh $Stop)){throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'}
     $StopPath=Save-SuccessorApplyStopIntent $Stop
@@ -6276,6 +6547,9 @@ function Save-ExpandingPreparedAttempt {
     $Confirm='APPLY EXPANDING '+$Hash.ToLowerInvariant()
     if((Read-Host ('Type '+$Confirm)) -cne $Confirm){throw 'RELEASE_EXPANDING_OWNER_GO_REQUIRED'}
     $Fresh=Read-ExpandingCompatibility $Source $X
+    if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){
+        Assert-ReleaseHandoffRecheck $Source $Check $Report $Fresh.authorization.successorAuthorityDigest (Get-ReleaseHandoffOwnerBinding $Fresh $null)
+    }
     $Receipt=Verify-Checked-Image $Source $Report -ReturnReceipt
     if(-not (Same-ExpandingJson $Fresh $X) -or
        -not (Same-Json $Receipt $Check.sourceReceipt -Scope receipt) -or
@@ -7717,10 +7991,10 @@ if p['drain'] or p.get('shellAdmission'):
         root=Path('/run/fortis-release-handoff')
         _check_owner_readonly_mount(root)
         profile=sc.loads_strict(_private_file(root,'profile.json',8192))
-        sc.fields(profile,('schemaVersion','owner','actor','authorityDigest','credentialGeneration','port','peerKeyDigest'))
+        from fortis_approvals.extensions.release_handoff_owner_mount import validate_profile
+        validate_profile(profile)
         config=sc.loads_strict(reader._successor_config._raw)
-        sc.need(type(profile['schemaVersion']) is int and profile['schemaVersion']==1
-                and profile['owner']==p['shellOwner'] and profile['actor']==p['shellActor']
+        sc.need(profile['owner']==p['shellOwner'] and profile['actor']==p['shellActor']
                 and profile['actor']==config['ownerPrincipal'] and profile['authorityDigest']==config['successorDigest'],
                 'RELEASE_SHELL_HOST_PROFILE_CHANGED')
         from fortis_approvals.powershell_owner_mount import reviewed_machine_mount_digest
@@ -7959,6 +8233,9 @@ function Prepare-SuccessorMaintenanceContext {
         if(-not $PortalCheck -and (Read-Host ('Confirm exact independently checked successor pair and quiescent worker; type '+$Confirm)) -cne $Confirm){
             throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'
         }
+        if($Report -and ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime))){
+            Assert-OrdinaryHandoffBeforeBegin $Source $Report $Candidate.intent $ConfigText
+        }
         # The typed path opens a durable owning fence AFTER the owner
         # prompt and BEFORE the first private write. A boolean permit is
         # insufficient: the fence must survive helper/worker/peer loss.
@@ -8016,11 +8293,13 @@ function Prepare-SuccessorMaintenanceContext {
         throw 'RELEASE_SUCCESSOR_ORDINARY_CONTEXT_CHANGED'
     }
     $Rows=Read-OrdinarySuccessorSource $Source -PublicationRecovery:$Existing
+    $OriginalBinding=if($HandoffResume){$Context.preflightBinding}else{$null}
+    if($HandoffResume -and -not $OriginalBinding){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
     if($Context.nativeRead.githubRead -ne $true -or
        $Context.nativeRead.intentDigest -cne $Context.intentDigest -or
        $Context.nativeRead.sourceRecordDigest -cne $Source.hash.ToLowerInvariant() -or
        $Context.nativeRead.gatewayId -cne $Rows.gateway.Id -or $Context.nativeRead.registryId -cne $Rows.registry.Id -or
-       ($Report -and -not (Same-Json $Context.preflightBinding (Checked-Image-Binding $Source $Report $null)))){
+       ($Report -and -not (Same-Json $Context.preflightBinding (Checked-Image-Binding $Source $Report $null $OriginalBinding)))){
         throw 'RELEASE_SUCCESSOR_ORDINARY_PREFLIGHT_CHANGED'
     }
     $Publication=(Read-SuccessorPublication $Source).anchor
@@ -8109,6 +8388,9 @@ function Prepare-SuccessorMaintenanceContext {
                         if((Read-Host ('Confirm replacement of proven unused intent; type '+$Confirm)) -cne $Confirm){
                             throw 'RELEASE_SUCCESSOR_ORDINARY_OWNER_GO_REQUIRED'
                         }
+                        if($Report -and ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime))){
+                            Assert-OrdinaryHandoffBeforeBegin $Source $Report $Candidate.intent $ConfigText
+                        }
                         # Retain exact old context and the decisive readback
                         # outside both runtime volumes before changing authority.
                         $Archive=Join-Path $ReleaseBase ('maintenance-unused-'+$Context.intent.authorization.attemptId+'.json')
@@ -8170,7 +8452,7 @@ function Prepare-SuccessorMaintenanceContext {
             if(-not (Same-Json (Read-Private $Path) $Context)){throw 'RELEASE_SUCCESSOR_FREEZE_SEAL_CHANGED'}
         }
     }
-    if($Report){return (Complete-OrdinarySuccessorCheck $Source $Report $Context $script:OrdinaryFreshFreeze)}
+    if($Report){return (Complete-OrdinarySuccessorCheck $Source $Report $Context $script:OrdinaryFreshFreeze $OriginalBinding)}
     return $Context
 }
 
@@ -8206,7 +8488,7 @@ function Read-OrdinaryUnusedHandoff {
            ($Context.PSObject.Properties['handoffIntentDigest'] -and $Context.handoffIntentDigest -cne $Candidate.intentDigest) -or
            -not (Same-Json $Context.intent $Candidate.intent) -or
            $Context.begin -or $Context.registryDigest -or $Context.draining -or $Context.payload -or
-           ($Report -and -not (Same-Json $Context.preflightBinding (Checked-Image-Binding $Source $Report $null))))){
+           ($Report -and (-not $Context.preflightBinding -or -not (Same-Json $Context.preflightBinding (Checked-Image-Binding $Source $Report $null $Context.preflightBinding)))))){
             throw 'RELEASE_HANDOFF_RECOVERY_CONTEXT_CHANGED'
         }
     }
@@ -8266,7 +8548,7 @@ function Invoke-OrdinaryCheck {
 }
 
 function Complete-OrdinarySuccessorCheck {
-    param($Source,$Report,$Context,$Fresh=$null)
+    param($Source,$Report,$Context,$Fresh=$null,$OriginalBinding=$null)
     if(-not $Context.payload){return @{status='MAINTENANCE_DRAINING';attemptId=$Context.draining.attempt.attemptId}}
     $Payload=$Context.payload
     $Path=Successor-CheckRecordPath $Payload.attemptId
@@ -8286,13 +8568,13 @@ function Complete-OrdinarySuccessorCheck {
            $Fresh.seal.interlockDigest -cne $Publication.digest){
             throw 'RELEASE_SUCCESSOR_FREEZE_SEAL_CHANGED'
         }
-        $Path=Save-Checked-Image $Source $Report $Fresh.sourceReceipt $Payload $Fresh.seal $Fresh.transitions
+        $Path=Save-Checked-Image $Source $Report $Fresh.sourceReceipt $Payload $Fresh.seal $Fresh.transitions $OriginalBinding
         $Stored=Read-Private $Path
     }
     if($Stored.schema -cne 'fortis-extension-image-check-v1' -or $Stored.phase -cne 'Ready'){
         throw 'RELEASE_SUCCESSOR_CHECK_RECORD_CHANGED'
     }
-    Assert-Checked-Image-Binding $Stored.binding (Checked-Image-Binding $Source $Report $Payload)
+    Assert-Checked-Image-Binding $Stored.binding (Checked-Image-Binding $Source $Report $Payload $OriginalBinding)
     $Digest=Complete-SuccessorMaintenanceCheck $Source $Context $Stored
     return @{status='CHECK_SEALED';checkedImageRecord=$Path;interlockDigest=$Digest;attemptId=$Payload.attemptId}
 }
@@ -8461,8 +8743,9 @@ function Assert-OrdinaryBeginSelfTest {
             checked=@{phase='CHECK_SEALED';sequence=7}}
         $Fixture.contextPath=$Path;$Fixture.loseFreezePublish=$true;$Fixture.checkWrites=0
         function Successor-CheckRecordPath {param($AttemptId) if($AttemptId -cne $NextId){throw 'FIXTURE_WRONG_CHECK'};return $CheckPath}
-        function Checked-Image-Binding {param($Source,$Report,$Maintenance)
+        function Checked-Image-Binding {param($Source,$Report,$Maintenance,$OriginalBinding=$null)
             $B=[ordered]@{sourceHash=$Source.hash;configurationDigest=$Report.configurationDigest}
+            if($OriginalBinding){Set-CheckedHandoffBinding $B $Report $OriginalBinding}
             if($Maintenance){$B.ordinaryIntentDigest=(Read-Private $Fixture.contextPath).intentDigest}
             return $B}
         function Assert-Checked-Image-Binding {param($Stored,$Expected)
@@ -8615,6 +8898,70 @@ function Assert-OrdinaryBeginSelfTest {
            $Fixture.anchor.record.phase -cne 'CHECK_SEALED' -or -not (Same-Json $Sealed $Again) -or $Fixture.go -ne 2 -or $Fixture.writes -ne 1 -or
            $Fixture.replace -ne 1 -or $Fixture.publish -ne 1 -or $Fixture.freeze -ne 1 -or
            $Fixture.nativeReads -ne 2){throw 'FIXTURE_ORDINARY_BEGIN_REPLAY'}
+        # Same exact original typed context, historic absence or original
+        # static pin. The target readiness report is deliberately unavailable.
+        # Neither path may mint a fresh Begin, project or freeze.
+        function Read-Host {param($Prompt)
+            if($Prompt -notlike '*RESUME SUCCESSOR CHECK*'){throw 'FIXTURE_RESUME_PROMPT'}
+            return ('RESUME SUCCESSOR CHECK '+$New.intentDigest)}
+        $SavedContext=Read-Private $Path
+        $SavedContext|Add-Member -NotePropertyName handoffIntentDigest -NotePropertyValue $New.intentDigest
+        $SavedCheck=Read-Private $CheckPath
+        $SavedContext.preflightBinding|Add-Member -NotePropertyName releaseHandoff -NotePropertyValue $true
+        foreach($HasPin in @($false,$true)){
+            if($HasPin){
+                $SavedContext.preflightBinding|Add-Member -NotePropertyName releaseHandoffStaticDigest -NotePropertyValue ('8'*64)
+            }
+            Write-Private $Path $SavedContext -FlushToDisk
+            $SavedCheck.binding=Checked-Image-Binding $Source $Report $SavedContext.payload $SavedContext.preflightBinding
+            Write-Private $CheckPath $SavedCheck -FlushToDisk
+            $Before=$Fixture.files[$Path];$BeforeCheck=$Fixture.files[$CheckPath]
+            try{$null=Prepare-SuccessorMaintenanceContext $Source $null -Report @{configurationDigest=('8'*64)} -HandoffIntentDigest $New.intentDigest -HandoffResume;throw 'FIXTURE_RESUME_DRIFT_ACCEPTED'}
+            catch{if($_.Exception.Message -cne 'RELEASE_SUCCESSOR_ORDINARY_PREFLIGHT_CHANGED'){throw}}
+            $Resumed=Prepare-SuccessorMaintenanceContext $Source $null -Report $Report -HandoffIntentDigest $New.intentDigest -HandoffResume
+            if($Resumed.status -cne 'CHECK_SEALED' -or $Fixture.files[$Path] -cne $Before -or
+               $Fixture.files[$CheckPath] -cne $BeforeCheck -or $Fixture.projection -ne $Projected -or
+               $Fixture.writes -ne 1 -or $Fixture.freeze -ne 1){throw 'FIXTURE_TYPED_RESUME_REPLAY'}
+        }
+        # Actual typed Recover of a proven unused expired intent. Retain the
+        # original file and old binding; no fresh target check or Begin.
+        $OldContext=(Read-Private $Archive).context
+        $OldContext|Add-Member -NotePropertyName handoffIntentDigest -NotePropertyValue $OriginalCandidate.intentDigest
+        $OldContext.preflightBinding|Add-Member -NotePropertyName releaseHandoff -NotePropertyValue $true
+        $Normal.registryInstanceId='fixture-instance';$Normal.scopeDigest='7'*64
+        $CP=@{sourceRevision=5;snapshotRevision=8;eventDigest=('6'*64);profileDigest=('5'*64)}
+        $HS=@{holds=@();instanceId=$Normal.registryInstanceId;scopeDigest=$Normal.scopeDigest
+            snapshotRevision=$CP.snapshotRevision;eventDigest=$CP.eventDigest}
+        $OriginalCandidate.intent.compatibility.registry.checkpoint=$CP
+        $OriginalCandidate.intent.compatibility.registry.holdSnapshot=$HS
+        $OldContext.intent=$OriginalCandidate.intent
+        $Fixture.files=@{};Write-Private $Path $OldContext -FlushToDisk
+        $Fixture.anchor.record=$Normal;$Fixture.anchor.state='Committed';$Fixture.retireCalls=0
+        $Fixture.readbacks=0;$Fixture.allowRetire=$false
+        function Read-Host {param($Prompt)
+            if($Prompt -notlike '*RETIRE EXPIRED SUCCESSOR*'){throw 'FIXTURE_RETIRE_PROMPT'}
+            return ('RETIRE EXPIRED SUCCESSOR '+$OriginalCandidate.intentDigest)}
+        function State-Helper {param($Payload,$Mounts,[switch]$Root)
+            if(-not $Root -or $Payload.action -cne 'successor_begin_intent' -or $Payload.mode -cne 'revoke-expired-handoff'){
+                throw 'FIXTURE_RECOVERY_WRONG_EFFECT'}
+            $Fixture.retireCalls++
+            return @{revoked=$true;intentDigest=$OriginalCandidate.intentDigest;pairDigest=$OriginalCandidate.pairDigest}}
+        function Invoke-SuccessorControllerPeer {param($Source,$IntentDigest,[switch]$Readback)
+            if(-not $Readback -or $IntentDigest -cne $OriginalCandidate.intentDigest -or $Fixture.retireCalls -ne 1){
+                throw 'FIXTURE_RECOVERY_REPLAY'}
+            $Fixture.readbacks++
+            return @{result='PROTECTED_PAIR_BEGIN_NOT_APPLIED';intentDigest=$IntentDigest;revoked=$true;expired=$true
+                exactPredecessor=$true;receipts=$null;holdSnapshot=$HS;checkpoint=$CP}}
+        $Before=$Fixture.files[$Path]
+        try{$null=Read-OrdinaryUnusedHandoff $Source $OriginalCandidate @{configurationDigest=('8'*64)} {return $true};throw 'FIXTURE_RECOVERY_DRIFT_ACCEPTED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_RECOVERY_CONTEXT_CHANGED'){throw}}
+        try{$null=Read-OrdinaryUnusedHandoff $Source $OriginalCandidate $Report {return $false};throw 'FIXTURE_RECOVERY_DENIAL_IGNORED'}
+        catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_RECOVERY_DENIED'){throw}}
+        if($Fixture.retireCalls -or $Fixture.readbacks -or $Fixture.files.Count -ne 1){throw 'FIXTURE_RECOVERY_DENIED_EFFECT'}
+        $Recovered=Read-OrdinaryUnusedHandoff $Source $OriginalCandidate $Report {return $true}
+        if($Recovered.result -cne 'PROTECTED_PAIR_BEGIN_NOT_APPLIED' -or $Fixture.retireCalls -ne 1 -or
+           $Fixture.readbacks -ne 1 -or $Fixture.files[$Path] -cne $Before -or
+           -not (Same-Json (Read-Private $Archive).absence $Recovered)){throw 'FIXTURE_RECOVERY_ORIGINAL_CHANGED'}
     } finally {
         $script:Image=$PreviousImage;$script:RegistryBoundReleaseNonce=$PreviousNonce
         $script:PreserveUncertainRequests=$PreviousUncertain;$script:PreserveClaimedJobs=$PreviousClaimed
@@ -8847,10 +9194,11 @@ function Assert-OperationalMaintenanceHolders {
     Assert-ReleaseVolumeHolders @('fortis-r7-maintenance-interlock-v3','fortis-r7-maintenance-anchor-v3') $Allowed $ErrorCode -RetainedReadOnly $Retained -ReturnedStatus $ReturnedStatus
 }
 function Assert-ReleaseVolumeHolders {
-    param([string[]]$Volumes,[string[]]$Allowed,[string]$ErrorCode,$RetainedReadOnly=$null,$ReturnedStatus=$null)
+    param([string[]]$Volumes,[string[]]$Allowed,[string]$ErrorCode,$RetainedReadOnly=$null,$ReturnedStatus=$null,$HandoffRoles=$null)
     $Ids=@((Docker-Text @('ps','-aq','--no-trunc')) -split '\r?\n'|Where-Object{$_})
     foreach($C in @(Inspect-Containers $Ids)){
         if($Allowed -ccontains $C.Id){continue}
+        $SeenHandoff=@{}
         foreach($M in $C.Mounts){
             $NameField=$M.PSObject.Properties['Name']
             $MountName=if($NameField){[string]$NameField.Value}else{''}
@@ -8862,6 +9210,27 @@ function Assert-ReleaseVolumeHolders {
                 if($MountName -ceq $V -or ($MountSource -and ($MountSource -ceq $Root -or
                    $MountSource.StartsWith($Root+'/',[StringComparison]::Ordinal) -or
                    $Root.StartsWith($MountSource.TrimEnd('/')+'/',[StringComparison]::Ordinal)))){
+                    if($null -ne $HandoffRoles){
+                        $Destination='/run/'+$V
+                        if($SeenHandoff.ContainsKey($V)){throw $ErrorCode}
+                        $SeenHandoff[$V]=$true
+                        if($M.Type -cne 'volume' -or $MountName -cne $V -or $MountSource -cne $Root -or
+                           $M.Destination -cne $Destination -or $M.RW -isnot [bool] -or
+                           ($V -cne 'fortis-check-peer' -and $M.RW)){throw $ErrorCode}
+                        if($C.State.Status -cin @('created','exited') -and
+                           $C.State.Running -eq $false -and $C.State.Paused -eq $false -and
+                           $C.State.Restarting -eq $false -and $C.State.Pid -eq 0 -and
+                           $C.HostConfig.RestartPolicy.Name -ceq 'no' -and
+                           $C.HostConfig.RestartPolicy.MaximumRetryCount -eq 0){continue}
+                        $Expected=$HandoffRoles[$C.Id]
+                        if(-not $Expected -or $C.Image -cne $Expected.image -or $C.State.Status -cne 'running' -or
+                           $C.State.Running -ne $true -or $C.State.Paused -ne $false -or
+                           $C.State.Restarting -ne $false -or $C.State.Pid -le 0){throw $ErrorCode}
+                        $Role=$Expected.role
+                        if(($Role -ceq 'Gateway' -and $M.RW -eq ($V -ceq 'fortis-check-peer')) -or
+                           ($Role -ceq 'Registry' -and $V -cne 'fortis-release-handoff' -and -not $M.RW)){continue}
+                        throw $ErrorCode
+                    }
                     $Destination=if($V -ceq 'fortis-r7-maintenance-interlock-v3'){'/run/r7-maintenance'}
                         elseif($V -ceq 'fortis-r7-maintenance-anchor-v3'){'/run/r7-maintenance-anchor'}else{''}
                     if($Destination -and $RetainedReadOnly -and $RetainedReadOnly.ContainsKey($C.Id) -and
@@ -9446,8 +9815,31 @@ function Sha256-Utf8 {
 
 # Checked source SHA and protected receipt authorize reuse of the exact Check-built
 # Docker image, never a tag. Recheck source/inputs/state before stopping Gateway.
+# Preserve the exact historic pin (including absence) only when the caller
+# is reconciling its original context. This is not a new Apply admission.
+function Set-CheckedHandoffBinding {
+    param($Binding,$Report,$OriginalBinding=$null)
+    $Binding['releaseHandoff']=$true
+    if($OriginalBinding){
+        if($OriginalBinding.releaseHandoff -ne $true){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
+        $HasPin=if($OriginalBinding -is [Collections.IDictionary]){
+            $OriginalBinding.Contains('releaseHandoffStaticDigest')
+        }else{[bool]$OriginalBinding.PSObject.Properties['releaseHandoffStaticDigest']}
+        if($HasPin){
+            $Pin=$OriginalBinding.releaseHandoffStaticDigest
+            if($Pin -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_HANDOFF_ORIGINAL_CONTEXT_REQUIRED'}
+            $Binding['releaseHandoffStaticDigest']=$Pin
+        }
+    }else{
+        $Pin=if($Report -is [Collections.IDictionary]){$Report['releaseHandoffStaticDigest']}
+            else{$P=$Report.PSObject.Properties['releaseHandoffStaticDigest'];if($P){$P.Value}}
+        if($Pin -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED'}
+        $Binding['releaseHandoffStaticDigest']=$Pin
+    }
+}
+
 function Checked-Image-Binding {
-    param($Source,$Report,$Maintenance)
+    param($Source,$Report,$Maintenance,$OriginalBinding=$null)
     $ConfigHash='';$ProbeHash=''
     if($Auto -and $Action -cin @('Check','Apply')){
         $ConfigHash=Sha256-Utf8 $script:AutoConfigText
@@ -9508,7 +9900,9 @@ function Checked-Image-Binding {
         confirmWorkerQuiescent=[bool]$ConfirmWorkerQuiescent
     }
     if($script:MachineMaterialNonce){$Binding['machineMaterialNonce']=$script:MachineMaterialNonce}
-    if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){$Binding['releaseHandoff']=$true}
+    if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){
+        Set-CheckedHandoffBinding $Binding $Report $OriginalBinding
+    }
     if($script:RegistryDelivery){$Binding['registryDelivery']=$script:RegistryDelivery}
     if($script:CorrectivePair){$Binding['correctivePair']=$script:CorrectivePair}
     if($script:ExpandingCheck){$Binding['expandingCheck']=$script:ExpandingCheck}
@@ -9543,7 +9937,7 @@ function Checked-Image-Binding {
     return $Binding
 }
 function Save-Checked-Image {
-    param($Source,$Report,$Receipt,$Maintenance,$Seal,$Transitions)
+    param($Source,$Report,$Receipt,$Maintenance,$Seal,$Transitions,$OriginalBinding=$null)
     if((-not $Build -and -not $script:RegistryPrebuiltCheck) -or $Action -cne 'Check'){throw 'RELEASE_CHECKED_IMAGE_BUILD_REQUIRED'}
     if($Maintenance -and ($null -eq $Seal -or $null -eq $Receipt -or $null -eq $Transitions)){
         throw 'RELEASE_SUCCESSOR_FREEZE_SEAL_CHANGED'
@@ -9557,7 +9951,7 @@ function Save-Checked-Image {
         $Path=Join-Path $Directory 'record.json'
     }
     $Record=[ordered]@{schema='fortis-extension-image-check-v1';phase='Ready'
-        binding=(Checked-Image-Binding $Source $Report $Maintenance);sourceReceipt=$Receipt
+        binding=(Checked-Image-Binding $Source $Report $Maintenance $OriginalBinding);sourceReceipt=$Receipt
         growthWitness=$script:GrowthWitness}
     if($Maintenance){
         $Record['maintenanceSeal']=$Seal
@@ -12382,6 +12776,7 @@ if($Action -eq 'SelfTest'){
     Assert-BackupCleanupSelectionSelfTest
     Assert-ContainerInventorySelfTest
     Assert-CheckedImagePreflightSelfTest
+    Assert-HandoffCredentialPreflightSelfTest
     Assert-EnrollmentUncertainScopeSelfTest
     Assert-SuccessorPublicationSelfTest
     Assert-SuccessorLatestPublicationSelfTest
@@ -14742,13 +15137,23 @@ if((Read-ObservatoryProvider $PublicConfig) -and -not $EnableObservatoryNetwork)
 }
 if($EnableObservatoryNetwork){Assert-ObservatoryConfig $ConfigText}
 Step 'CONFIG_AND_CREDENTIAL_PREFLIGHT'
-$Report=Image-CLI @('check') $ConfigText
-if($Action -eq 'Apply'){
-    if($CheckedImageRecord -and @($Report.missingCredentials).Count){
+$HandoffAuthority='';$HandoffOwnerBinding=$null
+$OriginalHandoffRecovery=($Action -ceq 'Check' -and $script:TypedHandoff -and $HandoffMode -cin @('Resume','Recover'))
+if(-not $OriginalHandoffRecovery -and ($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $SourceForOwnerShell.runtime))){
+    $HandoffAuthority=if($script:ExpandingCheck){$script:ExpandingCheck.authorization.successorAuthorityDigest}
+        elseif($OrdinaryCandidate){$OrdinaryCandidate.intent.compatibility.registry.binding.authorityDigest}
+        else{''}
+    $HandoffOwnerBinding=Get-ReleaseHandoffOwnerBinding $script:ExpandingCheck $(if($OrdinaryCandidate){$OrdinaryCandidate.intent}else{$null})
+}
+$Report=Read-ReleaseCandidateReport $SourceForOwnerShell $ConfigText $HandoffAuthority $HandoffOwnerBinding -OriginalRecovery:$OriginalHandoffRecovery
+if($Action -eq 'Apply' -and @($Report.missingCredentials).Count){
+    if($CheckedImageRecord -or $EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $SourceForOwnerShell.runtime)){
         throw 'RELEASE_CHECKED_IMAGE_CREDENTIAL_CHANGED'
     }
     foreach($Alias in @($Report.missingCredentials)){Put-Credential $Alias}
-    $Report=Image-CLI @('check') $ConfigText
+    # Re-read only after a real credential mutation. The first READY result
+    # already checks identical immutable inputs when there was no mutation.
+    $Report=Read-ReleaseCandidateReport $SourceForOwnerShell $ConfigText $HandoffAuthority $HandoffOwnerBinding
 }
 if($Report.status -cne 'READY'){throw 'RELEASE_CONFIG_OR_CREDENTIAL_NOT_READY'}
 if($OrdinaryPairRequested -or $Bootstrap289 -or $ExpandingPairRequested){

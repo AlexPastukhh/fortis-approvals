@@ -23,7 +23,7 @@ def stdin_json(limit=65536):
     return loads_strict(raw)
 
 
-def check_config(value, vault=None):
+def _checked_config_runtime(value, vault=None):
     config = ExtensionConfig(value)
     providers = discover(tuple(config.value['providers']))
     actors = {DEFAULT_ACTOR}  # The supported R7 launcher provisions this one machine actor.
@@ -37,9 +37,21 @@ def check_config(value, vault=None):
             if op.credential:
                 alias = settings['credentials'][op.credential]
                 if not runtime.vault.readiness(alias)['ready']: missing.add(alias)
-    return {'status': 'READY' if not missing else 'CREDENTIALS_REQUIRED',
+    result = {'status': 'READY' if not missing else 'CREDENTIALS_REQUIRED',
         'configurationDigest': runtime.digest, 'missingCredentials': sorted(missing),
         'operations': [row for report in reports for row in report['operations']]}
+    return result,runtime
+
+
+def check_config(value, vault=None, *, handoff_authority=None,
+                 handoff_machine_digest='', handoff_publisher_digest='', handoff_owner_principal=None):
+    result,runtime=_checked_config_runtime(value,vault)
+    if handoff_authority is not None and result['status']=='READY':
+        from .release_handoff_owner_mount import preflight_credentials
+        result['releaseHandoffStaticDigest'] = preflight_credentials(
+            runtime,handoff_authority,owner_principal=handoff_owner_principal,machine_digest=handoff_machine_digest,
+            publisher_digest=handoff_publisher_digest)
+    return result
 
 
 def frozen_probe_set(probes):
@@ -272,7 +284,7 @@ class DefinitionTests(unittest.TestCase):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('check', 'credential', 'scaffold', 'catalog', 'probe', 'probe-frozen', 'check-frozen-probes', 'activate', 'credential-status', 'gate-status', 'gate-record-status'))
+    parser.add_argument('command', choices=('check', 'check-handoff', 'credential', 'scaffold', 'catalog', 'probe', 'probe-frozen', 'check-frozen-probes', 'activate', 'credential-status', 'gate-status', 'gate-record-status'))
     parser.add_argument('--root', default='/run/fortis-secrets')
     parser.add_argument('--source-root')
     parser.add_argument('--name')
@@ -305,6 +317,32 @@ def main():
                 'configurationDigest': runtime.digest}
         elif args.command == 'check':
             result = check_config(stdin_json(), CredentialVault(args.root))
+        elif args.command == 'check-handoff':
+            value=stdin_json(262144)
+            check(type(value) is dict and set(value)=={'config','authorityDigest','machineDigest','publisherDigest','ownerBinding'}
+                  and type(value['config']) is str and len(value['config'].encode())<=65536
+                  and type(value['authorityDigest']) is str
+                  and re.fullmatch('[a-f0-9]{64}',value['authorityDigest'])
+                  and all(type(value[k]) is str and (value[k]=='' or
+                          re.fullmatch('[a-f0-9]{64}',value[k]))
+                          for k in ('machineDigest','publisherDigest')),
+                  'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID')
+            binding=value['ownerBinding']
+            check(type(binding) is dict,'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID')
+            from .release_handoff_owner_mount import reviewed_ordinary_principal
+            if set(binding)=={'reviewedPrincipal'}:
+                principal=binding['reviewedPrincipal']
+                check(type(principal) is str and 0<len(principal)<=128,
+                      'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID')
+            else:
+                check(set(binding)=={'readerProfileDigest','nonce'},
+                      'RELEASE_HANDOFF_PREFLIGHT_INPUT_INVALID')
+                principal=reviewed_ordinary_principal(binding['readerProfileDigest'],binding['nonce'],
+                                                       value['authorityDigest'])
+            result=check_config(loads_strict(value['config']),CredentialVault(args.root),
+                                handoff_authority=value['authorityDigest'],handoff_owner_principal=principal,
+                                handoff_machine_digest=value['machineDigest'],
+                                handoff_publisher_digest=value['publisherDigest'])
         elif args.command == 'check-frozen-probes':
             result = check_frozen_probes(stdin_json())
         elif args.command == 'activate':
