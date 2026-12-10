@@ -11,7 +11,30 @@ readback и принятого source. [Current state](guides/FORTIS-APPROVALS-S
 не означает допуск к нему действующего Gateway (UC-CONT-018).
 Это **единственный backlog этого репозитория**. Пункты здесь не разрешают менять Production. Общее Docker, Tunnel, Windows/Mirror и multi-agent направление принадлежат своим репозиториям; здесь только Gateway-specific задачи. Принятый результат и техническая история остаются в датированных evidence и source runbooks.
 
-## Registry Functional V1 — handoff epoch and stock readiness (2026-12-10)
+## Registry Functional V1 — bounded final enrollment evidence (2026-12-10)
+
+PR #311 delivered the F1–F4 source correction with successful exact-head CI,
+merge, source sync and actual paired image readback. The installed #303
+remains NORMAL at the observed cut; #311 is the seventh intermediate manual
+edge, not a lawful final paired edge. Its original Impact declaration lacks
+Registry image-rebuild. Do not edit historical evidence or repeat #309.
+The seven-edge evidence envelope was 232700 bytes; a conservative local model
+of the eighth edge exceeded the former 256 KiB material bound.
+
+The next candidate keeps the existing eight-edge and per-provider-record
+bounds, exact paired Impact requirement, owner review and all digest/receipt
+checks. Only incoming and digest-namespaced enrollment evidence receive a
+384 KiB bound, shared by Preview, reader, expanding seal and ordinary
+retention. Preview denies an oversized canonical eventual envelope before
+owner review. Existing material and other bounds remain unchanged.
+The final delivery must declare both paired image rebuilds and verify actual
+whole-chain size and exact CI before merge. The external owner Preview
+transport must admit the actual bounded spec without widening stock JSON
+limits. Final candidate source/CI, private continuity, protected authority,
+one corrected bootstrap and actual useful ordinary CD acceptance remain open.
+No new runtime acceptance is claimed here.
+
+## Registry Functional V1 — handoff epoch and stock readiness (#311 historical source candidate, 2026-12-10)
 
 Local source candidate on #309 main: the actual #309 returned before
 activation with RELEASE_HANDOFF_CREDENTIAL_EPOCH_CHANGED, restoring #303

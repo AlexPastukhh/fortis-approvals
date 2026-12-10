@@ -943,7 +943,8 @@ def _retained_bootstrap_pins(view):
 
 
 def _retained_registry_material(root, pins, view, expected_profile_sha256, review_sha256, evidence_sha256):
-    from .protected_transition import _retained_source_evidence, _pinned_bootstrap_material
+    from .protected_transition import (_retained_source_evidence, _pinned_bootstrap_material,
+        enrollment_material_limit)
     from ..integrations.registry_contracts import semantic_contract as sc
     from ..workflow.common import MAX_BUNDLE
     source_pins={'profile.json':expected_profile_sha256,
@@ -972,7 +973,7 @@ def _retained_registry_material(root, pins, view, expected_profile_sha256, revie
         sc.need(not any(row[0]['kind']=='OWNER_REVIEWED_ENROLLMENT_EDGE' for row in rows),
                 'SEMANTIC_ENROLLMENT_EDGE_CHANGED')
     limits={n:MAX_BUNDLE if n.endswith('.bundle') else 32 if n.endswith('.key')
-            else 65536 if n=='profile.json' else 262144 for n in source_pins}
+            else 65536 if n=='profile.json' else enrollment_material_limit(n) for n in source_pins}
     return source_pins,limits
 
 
@@ -1277,7 +1278,8 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
     the four additional evidence files through the existing seal helper.
     """
     from .protected_transition import (prepare_expanding_pair, staged_domain,
-        _corrective_snapshot_copy, verify_registry_enrollment_edge, enrollment_checkpoint, enrollment_material_names)
+        _corrective_snapshot_copy, verify_registry_enrollment_edge, enrollment_checkpoint, enrollment_material_names,
+        enrollment_material_limit)
     from .release_event_journal import ReleaseEventJournal
     from ..r7_registry_reader_mount import _check_owner_readonly_mount, _seal_bootstrap_material
     from ..integrations.registry.read_contract import private_planner_key
@@ -1348,7 +1350,7 @@ def prepare_expanding_registry_material(expected_profile_sha256, *, first, enrol
             additions=verify_registry_enrollment_edge(enrollment,view,root=evidence_root,incoming=True)
         sc.need(not set(additions)&set(source_pins),'SOURCE_EXPANDING_MATERIAL_HISTORY_CHANGED')
         source_pins.update(additions)
-        limits.update({n:MAX_BUNDLE if n.endswith('.bundle') else 262144 for n in additions})
+        limits.update({n:MAX_BUNDLE if n.endswith('.bundle') else enrollment_material_limit(n) for n in additions})
         projected=mc.staged_registry_profile({**config,'semantic':{**pins,'enrollment':enrollment,
             'peerKeyDigest':peer_key_digest,'frameKeyDigest':frame_key_digest},
             'sourceWrite':{**config['sourceWrite'],'policyAuthorityDigest':auth['successorAuthorityDigest']}},

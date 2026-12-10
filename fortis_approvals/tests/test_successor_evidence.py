@@ -64,6 +64,34 @@ class HistoricalAuthorityPinsTests(unittest.TestCase):
             _verify_authority_provenance(bad)
 
 
+class EnrollmentEvidenceBoundsTests(unittest.TestCase):
+    def test_scoped_exact_evidence_bounds(self):
+        from fortis_approvals.registry import protected_transition as pt
+        cap=pt.MAX_ENROLLMENT_EVIDENCE_BYTES
+        self.assertEqual(cap,393216)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            root.chmod(0o700)
+            for name in ('enrollment-evidence.json','enrollment-'+'a'*64+'-evidence.json',
+                         'bootstrap-evidence.json','enrollment-review.json',
+                         'enrollment-'+'A'*64+'-evidence.json'):
+                limit=cap if name in ('enrollment-evidence.json','enrollment-'+'a'*64+'-evidence.json') else 262144
+                self.assertEqual(pt.enrollment_material_limit(name),limit)
+                path=root/name
+                for length in (limit,limit+1):
+                    value={'x':'x'*(length-len(sc.canonical({'x':''}).encode()))}
+                    raw=sc.canonical(value).encode()
+                    self.assertEqual(len(raw),length)
+                    path.write_bytes(raw);path.chmod(0o600)
+                    if length==limit:
+                        self.assertEqual(pt._pinned_bootstrap_material(root,name,sha(raw)),value)
+                        with self.assertRaisesRegex(Denied,'SOURCE_BOOTSTRAP_EVIDENCE_PIN_CHANGED'):
+                            pt._pinned_bootstrap_material(root,name,'0'*64)
+                    else:
+                        with self.assertRaisesRegex(Denied,'REGISTRY_PRIVATE_READ_CONFIG_INVALID'):
+                            pt._pinned_bootstrap_material(root,name,sha(raw))
+
+
 class ImpactTests(unittest.TestCase):
     def setUp(self):
         validator=os.getenv('FORTIS_SUCCESSOR_VALIDATOR_FIXTURE')

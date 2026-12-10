@@ -306,9 +306,21 @@ def bootstrap_source_prefix(view,store):
             'predecessorReceipt':prior[1]}
 
 
+# The bounded manual enrollment batch can contain eight original provider
+# records. Only enrollment evidence (incoming and retained) needs this
+# larger file budget; other bootstrap material keeps its existing bound.
+MAX_ENROLLMENT_EVIDENCE_BYTES = 384 * 1024
+
+
+def enrollment_material_limit(name):
+    return (MAX_ENROLLMENT_EVIDENCE_BYTES
+            if re.fullmatch(r'enrollment(?:-[0-9a-f]{64})?-evidence\.json', name)
+            else 262144)
+
+
 def _pinned_bootstrap_material(root,name,pin):
     sc.hex_id(pin,64)
-    raw=_owner_runtime_bytes(root/name,262144)
+    raw=_owner_runtime_bytes(root/name,enrollment_material_limit(name))
     sc.need(hashlib.sha256(raw).hexdigest()==pin,'SOURCE_BOOTSTRAP_EVIDENCE_PIN_CHANGED')
     value=sc.loads_strict(raw)
     sc.need(sc.canonical(value).encode()==raw,'SOURCE_BOOTSTRAP_EVIDENCE_INVALID')
@@ -1356,10 +1368,15 @@ def preview_enrollment_review(config, domain, *, proposal, ci, body, head_bundle
         sc.need(config['scope']==domain.store.scope and config['instanceId']==domain.store.instance_id
                 and writer['policyAuthorityDigest']==predecessor_authority
                 and predecessor_authority!=successor_authority,'SOURCE_ENROLLMENT_EDGE_PREDECESSOR')
+        existing=config['semantic'].get('enrollment')
+        # The final review digest is always 64 hex characters. Bound the
+        # exact eventual canonical evidence envelope before reviewing it.
+        sc.need(len(sc.canonical({'schemaVersion':3 if existing is not None else 2,
+            'reviewDigest':'0'*64,'delivery':delivery}).encode())<=MAX_ENROLLMENT_EVIDENCE_BYTES,
+            'SOURCE_ENROLLMENT_EVIDENCE_SIZE_LIMIT')
         edges=_manual_delivery(config,domain,delivery,head_bundle,action_revision=action_revision)
         final=edges[-1]
         sc.need(p==final['proposal'] and ci==final['ci'] and body==final['body'],'SOURCE_MANUAL_DELIVERY_CHANGED')
-        existing=config['semantic'].get('enrollment')
         content={'schemaVersion':3 if existing is not None else 2,'checkpoint':checkpoint,'proposal':p,'task':final['task'],
                  'actionRevision':action_revision,'deliveryDigest':sc.digest(delivery),
                  'predecessorAuthorityDigest':predecessor_authority,'successorAuthorityDigest':successor_authority,

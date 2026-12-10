@@ -151,7 +151,8 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         task='registry-ordinary-release-ready-20261130' if index==0 else f'manual-delivery-fixture-{index+1}'
         if prior_run:task='fixture-release-handoff-epoch-'+str(index)
         merged_at=(3001 if prior_run else 2001)+index
-        p.update(number=(301 if next_epoch else p['number'])+index,baseSha=base,expectedSourceRevision=baseline['sourceRevision']+index)
+        number=900+index if prior_run and index else (301 if next_epoch else p['number'])+index
+        p.update(number=number,baseSha=base,expectedSourceRevision=baseline['sourceRevision']+index)
         git(local_seed,'checkout','-b','task/'+task)
         (local_seed/'enrollment.txt').write_text(f'isolated enrollment edge {index}\n')
         git(local_seed,'add','enrollment.txt')
@@ -184,6 +185,14 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             'base':{'sha':base,'ref':'main','repo':{'full_name':p['repository']}},
             'merged_by':{'login':p['repository'].split('/')[0]},'body':body,
             'merged_at':datetime.fromtimestamp(merged_at,timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}
+        if prior_run and forward and manual_edges==8:
+            # Model the raw provider payload of a large real chain. Every
+            # record remains under the unchanged per-record limit; the
+            # last occupies that limit exactly. Never export actual data.
+            size=65536 if index==manual_edges-1 else 24000
+            pr['fixturePadding']=''
+            pr['fixturePadding']='x'*(size-len(sc.canonical(pr).encode()))
+            test.assertEqual(len(sc.canonical(pr).encode()),size)
         provider_prs[p['number']]=pr
         edges.append(dict(proposal=p,observation=o,ci=ci,body=body,task=task,
             ownerMergeBase64=base64.b64encode(sc.canonical(pr).encode()).decode(),mergedAt=merged_at))
@@ -294,6 +303,12 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
         reviewDigest=revpin,observation=o,ci=final['ci'],body=final['body'],bundleSha256=bundle_sha,
         ownerMergeBase64=final['ownerMergeBase64'],mergedAt=final['mergedAt'])
     evpin=put(evroot/'enrollment-evidence.json',evidence)
+    if prior_run and forward and manual_edges==8:
+        size=(evroot/'enrollment-evidence.json').stat().st_size
+        test.assertGreater(size,262144)
+        test.assertLessEqual(size,pt.MAX_ENROLLMENT_EVIDENCE_BYTES)
+        print('LINKED_V3_LARGE_EVIDENCE_BYTES',size,flush=True)
+
     receipt=h.inspect_state(gs,github=True,native=True,**ident)
     en=dict(sourceDigest=new_source,semantic=sem,semanticDigest=pin(sem),context=ctx,contextDigest=pin(ctx),authorityDigest=sc.digest(successor))
     keys=root/'keys';keys.mkdir(mode=0o700)
@@ -390,12 +405,20 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
             preview_root=root/'preview';preview_root.mkdir(mode=0o700)
             put(preview_root/'enrollment-head.bundle',bundles[merge].read_bytes())
             from fortis_approvals.tests.registry_image_fixture import run as registry_image
-            def image_preview(**extra):
+            def image_preview(spec=preview_spec, deny=None, **extra):
                 return registry_image('preview_expanding_registry',old_r_pin,config=(cfg,old_r,pins),
                     state=original.path,phase=(normal,mc.latest_projection(normal,committed=True,registry_digest=None)),
-                    provider_impact=impact,transition_fixture=True,
-                    kwargs=dict(normal=normal,spec=preview_spec,gateway={**projected,'root':str(old_g)},
+                    provider_impact=impact,transition_fixture=True,deny=deny,
+                    kwargs=dict(normal=normal,spec=spec,gateway={**projected,'root':str(old_g)},
                                 evidence_root=preview_root,key_root=keys,**extra))
+            if forward and manual_edges==8:
+                oversized=copy.deepcopy(preview_spec)
+                for edge in oversized['delivery']['edges']:
+                    pr=sc.loads_strict(base64.b64decode(edge['ownerMergeBase64']))
+                    pr['fixturePadding']=''
+                    pr['fixturePadding']='x'*(65536-len(sc.canonical(pr).encode()))
+                    edge['ownerMergeBase64']=base64.b64encode(sc.canonical(pr).encode()).decode()
+                image_preview(spec=oversized,deny='SOURCE_ENROLLMENT_EVIDENCE_SIZE_LIMIT')
             preview=image_preview()
             test.assertEqual(preview['reviewContent'],{k:v for k,v in review.items() if k!='ownerReviewProofDigest'})
             test.assertFalse(preview['deploymentAuthorized'])
@@ -580,6 +603,13 @@ def exercise(test,lin,req,normal,cfg,old_r,retained,seed,baseline,previous,prior
                 test.assertEqual(gw['registryProfileDigest'],reg['profileDigest'])
                 test.assertFalse(reg['deploymentAuthorized'])
                 test.assertFalse(gw['deploymentAuthorized'])
+                if prior_run and forward and manual_edges==8:
+                    names=pt.enrollment_material_names(rcfg['semantic']['enrollment']['edge'])
+                    name=next(k for k,v in names.items() if v=='enrollment-evidence.json')
+                    test.assertGreater((nrroot/name).stat().st_size,262144)
+                    test.assertEqual((nrroot/name).read_bytes(),(roots['registry']/name).read_bytes())
+                    test.assertEqual(sha((nrroot/name).read_bytes()),evpin)
+                    print('LINKED_V3_LARGE_EVIDENCE_ORDINARY_RETENTION_PASS',flush=True)
                 ncfg=read(nrroot/'profile.json')
                 with patch.object(boot,'_successor_inputs',return_value=(ncfg,nrroot,ncfg['semantic'])), \
                      patch.object(boot,'_BOOTSTRAP_INCUMBENT_CONFIG',roots['registry']/'profile.json'):
@@ -961,6 +991,7 @@ print('LINKED_ORIGINAL_298_STARTUP_CONTRACT_PASS')
             read(anchor)['previous'],read(anchor)['previousRegistryDigest'],core=first_core,
             gateway_root=roots['gateway'],gateway_profile=read(roots['gateway']/'profile.json'),
             old_composition=read(roots['gateway']/'successor.json'),new_source=sha(b'next reviewed handoff epoch'),
-            old_peer=old_peer,validator=validator,forward=next_epoch=='next_epoch_forward',manual_edges=1,
+            old_peer=old_peer,validator=validator,forward=next_epoch=='next_epoch_forward',
+            manual_edges=8 if next_epoch=='next_epoch_forward' else 1,
             prior_run={'state':gt,'base':core._reviewed_history.incumbent},
             base_previous_scope=base_previous_scope,base_predecessor=base_predecessor,compile_replay=compile_replay)

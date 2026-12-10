@@ -82,4 +82,51 @@ Need (-not (Test-Registry-Bootstrap-ReadOnlySocket "[$socket,$socket]" $socketVo
 $metadata=@(& (Join-Path (Split-Path $PSScriptRoot -Parent) 'fortis_approvals/tests/docker_inspect_metadata_fixture.ps1'))
 if(@($metadata | Where-Object {$_ -ceq 'FORTIS_DOCKER_METADATA_STRICTMODE_FIXTURES_PASS'}).Count -ne 1){throw 'WINDOWS_METADATA_FIXTURES_REQUIRED'}
 $metadata
+# Exercise the stock native serializer/parser on a synthetic large paired
+# Preview DTO. Load only pure owning functions, not controller entrypoints.
+& {
+    $deploy=Join-Path (Split-Path $PSScriptRoot -Parent) 'fortis_approvals/deploy'
+    $functions=@{
+        'Manage-Integrations.ps1'=@('Test-Release-Json-Key','Get-Release-Json-ChildScope',
+            'ConvertTo-BoundedReleaseValue','Get-BoundedReleaseTree','ConvertTo-BoundedReleaseJson')
+        'Run-GitHub-Pilot-E2E.ps1'=@('ConvertFrom-BoundedPrivateJson')
+    }
+    foreach($entry in $functions.GetEnumerator()){
+        $tokens=$null;$errors=$null
+        $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $deploy $entry.Key),[ref]$tokens,[ref]$errors)
+        Need (@($errors).Count -eq 0) 'ENROLLMENT_WIRE_SOURCE_AST'
+        $found=@($ast.EndBlock.Statements|Where-Object{
+            $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -cin $entry.Value})
+        Need ($found.Count -eq $entry.Value.Count) 'ENROLLMENT_WIRE_OWNING_FUNCTIONS'
+        foreach($function in $found){. ([scriptblock]::Create($function.Extent.Text))}
+    }
+    $edges=@(for($i=0;$i -lt 8;$i++){
+        $size=if($i -eq 7){65536}else{24000}
+        $raw='{"fixture":"'+('x'*($size-14))+'"}'
+        $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($raw))
+        $checks=@(for($j=0;$j -lt 5;$j++){
+            [ordered]@{name=('fixture-check-'+$j);headSha=('a'*40);conclusion='success';checkRunId=($i*10+$j)}
+        })
+        [ordered]@{proposal=[ordered]@{number=(900+$i);baseSha=('b'*40);headSha=('c'*40)}
+            observation=[ordered]@{mergeSha=('d'*40);parents=@(('b'*40),('c'*40))}
+            ci=[ordered]@{checks=$checks;policyDigest=('e'*64)}
+            body=('fixture body '+('x'*5000));ownerMergeBase64=$encoded;mergedAt=(3000+$i)}
+    })
+    $dto=[ordered]@{role='Preview';spec=[ordered]@{
+        schema='fortis-first-enrollment-preview-v2';delivery=[ordered]@{edges=$edges;bundleSha256=('f'*64)}}
+        authorization=[ordered]@{targetNonce='11111111-1111-4111-8111-111111111111'}
+        normal=[ordered]@{phase='NORMAL';sequence=36};verifyOnly=$false}
+    $wire=ConvertTo-BoundedReleaseJson $dto -Scope paired-input
+    $length=[Text.Encoding]::UTF8.GetByteCount($wire)
+    Need ($length -gt 348000 -and $length -le 1048576) 'ENROLLMENT_WIRE_FIXTURE_SIZE'
+    $decoded=ConvertFrom-BoundedPrivateJson $wire
+    Need ($decoded.spec.delivery.edges.Count -eq 8 -and $decoded.verifyOnly -eq $false) 'ENROLLMENT_WIRE_SHAPE'
+    for($i=0;$i -lt 8;$i++){
+        Need ($decoded.spec.delivery.edges[$i].ownerMergeBase64 -ceq $edges[$i].ownerMergeBase64 -and
+            $decoded.spec.delivery.edges[$i].body -ceq $edges[$i].body -and
+            $decoded.spec.delivery.edges[$i].ci.checks.Count -eq 5) 'ENROLLMENT_WIRE_ROUNDTRIP'
+    }
+    Assert-Rejected { $null=ConvertTo-BoundedReleaseJson @{a=('x'*262144);b=('y'*262144)} -Scope paired-input } 'RELEASE_RECORD_JSON_CHAR_BUDGET_EXCEEDED'
+    Write-Output 'FORTIS_NATIVE_LARGE_ENROLLMENT_WIRE_FIXTURE_PASS'
+}
 Write-Output 'E13B_WINDOWS_VOLUME_CONTROLLER_FIXTURES_PASS'
