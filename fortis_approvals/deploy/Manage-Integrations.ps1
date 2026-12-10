@@ -978,7 +978,7 @@ function Assert-HandoffCredentialPreflightSelfTest {
     $EnableReleaseHandoff=$false
     $Saved=@{}
     $Names=@('R','Image','MachinePowerShellDigest','PublisherActivationDigest','MachinePowerShellVolume',
-        'PublisherActivationVolume','RegistryReaderVolume','TypedHandoff','ExpandingCheck')
+        'PublisherActivationVolume','RegistryReaderVolume','TypedHandoff','ExpandingCheck','RegistryBoundReleaseNonce')
     foreach($Name in $Names){
         $V=Get-Variable -Name $Name -Scope Script -ErrorAction SilentlyContinue
         if($V){$Saved[$Name]=$V.Value}
@@ -1042,6 +1042,8 @@ function Assert-HandoffCredentialPreflightSelfTest {
         Assert-ReleaseHandoffRecheck $Source $Check $Report ('a'*64) $OwnerBinding
         $Intent=@{authorization=@{targetNonce='11111111-1111-4111-8111-111111111111'}
             compatibility=@{gateway=@{profileDigest=('9'*64)};registry=@{binding=@{authorityDigest=('a'*64)}}}}
+        # Own the fixture nonce even before live initialization / ordinary SelfTest.
+        $script:RegistryBoundReleaseNonce=$Intent.authorization.targetNonce
         $Ordinary=Get-ReleaseHandoffOwnerBinding $null $Intent
         $null=Read-ReleaseCandidateReport $Source '{}' ('a'*64) $Ordinary
         $Fixture.digest='e'*64
@@ -1087,7 +1089,11 @@ function Assert-HandoffCredentialPreflightSelfTest {
         function Read-OrdinaryNativePreflight {return @{}}
         function Read-Host {return ($args[0] -replace '^.*type BEGIN SUCCESSOR ','BEGIN SUCCESSOR ')}
         function Checked-Image-Binding {return @{releaseHandoffStaticDigest=$Report.releaseHandoffStaticDigest}}
-        function Write-Private {$Fixture.effects++;throw 'FIXTURE_DURABLE_BOUNDARY'}
+        function Write-Private {
+            param($Path,$Value,[switch]$FlushToDisk)
+            if($Value.targetNonce -cne $Intent.authorization.targetNonce){throw 'FIXTURE_BEGIN_NONCE_CHANGED'}
+            $Fixture.effects++;throw 'FIXTURE_DURABLE_BOUNDARY'
+        }
         $Fixture.digest='e'*64
         try{$null=Prepare-SuccessorMaintenanceContext $Source $Candidate -Report $Report;throw 'FIXTURE_BEGIN_DRIFT_ACCEPTED'}
         catch{if($_.Exception.Message -cne 'RELEASE_HANDOFF_STATIC_MATERIAL_CHANGED'){throw}}
