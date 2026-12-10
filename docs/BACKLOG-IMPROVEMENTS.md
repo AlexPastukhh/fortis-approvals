@@ -11,6 +11,32 @@ readback и принятого source. [Current state](guides/FORTIS-APPROVALS-S
 не означает допуск к нему действующего Gateway (UC-CONT-018).
 Это **единственный backlog этого репозитория**. Пункты здесь не разрешают менять Production. Общее Docker, Tunnel, Windows/Mirror и multi-agent направление принадлежат своим репозиториям; здесь только Gateway-specific задачи. Принятый результат и техническая история остаются в датированных evidence и source runbooks.
 
+## Registry Functional V1 — handoff epoch and stock readiness (2026-12-10)
+
+Local source candidate on #309 main: the actual #309 returned before
+activation with RELEASE_HANDOFF_CREDENTIAL_EPOCH_CHANGED, restoring #303
+NORMAL seq36. The separate #308 authority-replay correction is retained.
+The changed full runtime digest explains an old handoff epoch mismatch
+if the actual original credential inputs are equal; that equality remains
+unproved. Use explicit V2 release-specific credential/config
+identity, leaving global policy generation and independent exact
+source/authority/admission proofs unchanged. Shared static startup and RO
+candidate preflight validate reviewed principal, TLS/proof/peer material,
+socket root and bounded holder scope; seal every immutable handoff file
+and socket-root identity, separate from mutable inventory. Check actual
+ordinary BEGIN/freeze context and both prepared Apply boundaries; preserve
+original typed recovery and historical binding, without fresh Apply on an
+absent/changed pin. Skip the identical second config check only when no
+credentials were provisioned; retain fresh receipt/admission/health checks.
+See [handoff contract](OWNER-POWERSHELL.md#release-specific-handoff--local-source-candidate-not-installed).
+Owner accepted V2 design and understanding; F1–F4 correction is local
+candidate pending exact independent source/readiness review. Targeted
+synthetic tests, including actual owning controller paths under isolated
+fixtures, are not native PS5.1 or actual startup evidence. Exact-head CI/Impact,
+publication/merge/sync, actual old-material continuity and separately reviewed
+inactive one-time transition remain open. No publication, installation or
+ordinary delivery acceptance is claimed by this candidate.
+
 ## Registry Functional V1 — reviewed Executor transition (2026-12-10)
 
 The #308 Gateway stopped while replaying historical authority. The installed

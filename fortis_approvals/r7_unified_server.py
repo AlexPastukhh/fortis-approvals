@@ -88,7 +88,7 @@ def _installed_policy_source_digest():
     return hashlib.sha256(canonical(manifest).encode()).hexdigest()
 
 
-def _owner_release_unified_policy(extensions, release_nonce, credential_generation):
+def _owner_release_unified_policy(extensions, release_nonce, credential_generation, release_handoff_generation=None):
     if extensions is None or 'ownerPolicyEditor' not in extensions.value:
         return None
     import uuid
@@ -98,12 +98,13 @@ def _owner_release_unified_policy(extensions, release_nonce, credential_generati
     from .extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn
     return R7UnifiedPolicySourceOptIn(_installed_policy_source_digest(),credential_generation,
         allow_label_policy_upgrade=extensions.value.get('ownerPolicyAuthorityUpgrade')=='OWNER_LABELS_V1',
-        allow_all_method_policy_upgrade=extensions.value.get('ownerPolicyAuthorityUpgrade')=='OWNER_ALL_METHODS_V1')
+        allow_all_method_policy_upgrade=extensions.value.get('ownerPolicyAuthorityUpgrade')=='OWNER_ALL_METHODS_V1',
+        release_handoff_generation=release_handoff_generation)
 
 
 def _runtime_policy_generation(*, owner, runtime, grant, sonar_token,
                                publisher_grant, github_transport, machine_shell,
-                               grant_path, sonar_token_path):
+                               grant_path, sonar_token_path, release_handoff=False):
     # Never return secrets or a reusable assertion. Bind loaded identities
     # and current protected material; missing/rotated material stops edits.
     from .core import Denied, canonical
@@ -136,8 +137,16 @@ def _runtime_policy_generation(*, owner, runtime, grant, sonar_token,
                 # A disabled configured alias may legitimately be absent.
                 # This is identity data, never authority to make it ready.
                 credentials.append([service,role,alias,'UNAVAILABLE'])
-    material.update(ownerKeys=keys,extensionCredentials=credentials,
-                    configurationDigest=runtime.digest)
+    material.update(ownerKeys=keys,extensionCredentials=credentials)
+    if release_handoff:
+        # Explicit V2 domain: same credential inputs and exact canonical
+        # config, but not the implementation/source digest. The stock
+        # release/manifest pins and authority checks still bind that digest.
+        material.update(purpose='RELEASE_HANDOFF_CREDENTIAL_V2',
+                        configurationDigest=runtime.configuration_identity)
+    else:
+        # Preserve every existing policy/approval generation byte.
+        material['configurationDigest']=runtime.digest
     return hashlib.sha256(canonical(material).encode()).hexdigest()
 
 
@@ -194,12 +203,16 @@ def create_servers(*, state, grant_path, sonar_token_path, cert_path,
     owner_origin, machine_host = runtime_endpoints()
     github_transport = None
     identity = {}
-    unified = _owner_release_unified_policy(
-        extensions,release_nonce,lambda: _runtime_policy_generation(
+    def generation(*, release_handoff=False):
+        return _runtime_policy_generation(
             owner=identity['owner'],runtime=identity['runtime'],grant=grant,
             sonar_token=sonar_token,publisher_grant=publisher_grant,
             github_transport=github_transport,machine_shell=machine_shell,
-            grant_path=grant_path,sonar_token_path=sonar_token_path))
+            grant_path=grant_path,sonar_token_path=sonar_token_path,
+            release_handoff=release_handoff)
+    unified = _owner_release_unified_policy(
+        extensions,release_nonce,generation,
+        lambda: generation(release_handoff=True))
     if unified is not None and (github_pilot is not None or analysis_review is not None):
         from .integrations.github.gateway.transport import GitHubHTTPTransport
         github_transport = GitHubHTTPTransport.from_file()

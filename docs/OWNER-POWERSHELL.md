@@ -170,7 +170,7 @@ CHECK_SEALED or Installed. The existing receipt DTO and journal remain
 unchanged.
 
 The source composition now loads the exact owner-private read-only
-`/run/fortis-release-handoff` profile and immutable material inventory only
+`/run/fortis-release-handoff` profile and independently validated mutable material inventory only
 under the reviewed paired successor. Its separately mounted authority peer
 uses `/run/fortis-check-authority` and `/run/fortis-check-peer`, authenticated
 fresh requests and exact original CHECK authorization at the owning locks.
@@ -178,6 +178,48 @@ The pre-ASK witness is immutable; only the contiguous own authorization
 chains are admissible, and the full post-ASK witness is sealed and rechecked
 on frozen/copied state. A matching Pending context may be settled only as
 the original; no new begin is implied.
+
+The proposed V2 protected handoff profile explicitly separates the
+release-specific credential generation from the full source-dependent
+owner-policy generation. The latter remains byte-compatible with its
+previous formula. Handoff V2 binds the same loaded credential inputs and
+the canonical complete extension configuration, but not the packaged
+framework/provider source digest. Exact image/source/configurationDigest,
+controller, reviewed authority and maintenance/admission proofs remain
+independent mandatory bindings. An ordinary change of code with unchanged
+credentials, configuration and authority does not require rewriting the
+shared private profile. Any change to those bindings fails closed; this
+does not authorize an automatic profile migration or credential rotation.
+V1 profiles cannot be silently reinterpreted as V2.
+
+Stock paired Check/Apply use the candidate image's RO, network-disabled
+credential preflight against the actual source owner DB and reviewed
+mounts. The same generation formula and static TLS, peer-key, proof-key
+and reviewed principal validation are used at startup. Expanding derives
+the principal from the exact reviewed enrollment edge; ordinary uses the
+exact sealed prepared reader (not the actor asserted by the private handoff
+profile). The socket root is checked RO before start, RW at the owning
+Gateway startup; host holder scope is checked independently. The checked
+image binds a digest of every immutable handoff file and socket-root
+identity, including the peer-key commitment, but not the separately validated
+mutable inventory. The post-owner-GO check precedes the ordinary context
+fence/BEGIN; the original freeze is bound to the exact context and admission.
+Both prepared Apply entrypoints recheck that pin before the stop intent and
+stop. The controller lock and existing live authority, receipt, exclusion,
+startup/health and recovery checks are not replaced by this preflight.
+Evidence/DeliveryEvidence, Return and Apply with the exact AttemptRecord
+retain their original readback paths. Explicit typed Resume/Recover reconcile
+the original binding (including historic absence of the static pin) and
+the original authority and peer effects, without requiring fresh target
+readiness or creating another BEGIN. A fresh Apply requires the full current
+pin; a historical recovery readback is not a new Apply admission.
+Bounded diagnostics do not return credential generations or private bytes.
+This is source/readiness validation, not a proof of full live startup.
+The first V1-to-V2 private transition needs a separate reviewed owner
+operation verifying the old historical generation, actual retained
+credential/material continuity, exact new reviewed authority and inactive
+holder scope, retaining the original bytes. No change of live incumbent
+profile, automatic fallback, new grant or new runtime service is implied.
 
 Protected Windows startup is explicitly selected, not provisioned by this
 source. See the Executor API owning contract for the shared existing-only

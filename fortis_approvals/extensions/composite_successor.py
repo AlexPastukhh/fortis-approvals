@@ -797,7 +797,10 @@ class ReviewedRegistrySuccessor:
         if release_handoff is not None:
             from .release_handoff_owner_mount import ProtectedReleaseMount
             if type(release_handoff) is ProtectedReleaseMount:
-                release_handoff,peer=release_handoff.bind(core,portal,self,opt_in.credential_generation)
+                need(callable(opt_in.release_handoff_generation),
+                        'RELEASE_HANDOFF_CREDENTIAL_EPOCH_REQUIRED')
+                release_handoff,peer=release_handoff.bind(
+                    core,portal,self,opt_in.release_handoff_generation)
         owner_guard=compose_release_owner(portal,owner,access,self.gate,owner_route,release_handoff)
         owner_guard._release_authority_peer=peer
         owner_guard._reply=portal._reply
