@@ -8,7 +8,7 @@ import base64
 import hashlib
 import uuid
 
-from ..core import Denied, Stale
+from ..core import ApprovalError, Denied, Stale
 from ..integrations.github.contract import validate_github_read_projection
 from ..integrations.github.gateway.adapter import GitHubAdapter
 from ..integrations.github.post_merge_proof_bindings import _impact_yaml, _paths, EvidenceEnvelopeError
@@ -30,6 +30,34 @@ BLOCKED_REASONS={
     'GITHUB_RELEASE_CI_JOBS_NOT_SUCCESSFUL':'CI_NOT_READY',
 }
 BLOCKED_CODES=frozenset(BLOCKED_REASONS.values())|{'DRAFT','BASE_NOT_MAIN'}
+DISCOVERY_STAGES=frozenset(('inventory-initial','inventory-final','main','pr','catalog',
+                            'head_tree','compare','projection'))
+
+
+class DiscoveryObservationFailure(RuntimeError):
+    """Bounded diagnostic for the read phase only; no provider text or credentials."""
+
+    def __init__(self, stage, exc, number=None):
+        from ..workflow.error_diagnostics import category
+        sc.need(stage in DISCOVERY_STAGES,'DISCOVERY_DIAGNOSTIC_INVALID')
+        sc.need(number is None or type(number) is int and 0<number<=1000000,
+                'DISCOVERY_DIAGNOSTIC_INVALID')
+        self.diagnostic = {'stage': stage, 'code': category(exc)}
+        if number is not None:
+            self.diagnostic['number'] = number
+        super().__init__('DISCOVERY_OBSERVATION_FAILED')
+
+
+def _discovery_observation(stage, call, *, number=None):
+    try:
+        return call()
+    except (ApprovalError, ValueError, TypeError, KeyError, UnicodeError,
+            DiscoveryObservationFailure):
+        # Preserve the existing domain/contract classification, including
+        # BASE_CHANGED and stale/incomplete scan rejection.
+        raise
+    except Exception as exc:
+        raise DiscoveryObservationFailure(stage, exc, number) from None
 
 
 def _sha(data):
@@ -81,7 +109,7 @@ class NativeMergeDiscovery:
         self._guard(actor,'successor_pr_evidence',guard)
         return value
 
-    def observe(self,actor,row,*,retain=False,reviewed=None):
+    def observe(self,actor,row,*,retain=False,reviewed=None,diagnostic=False):
         number=row['number'];head=row['head']['sha'];base=row['base']['sha']
         sc.need(type(number) is int and 0<number<=1000000)
         sc.hex_id(head,40);sc.hex_id(base,40)
@@ -89,7 +117,9 @@ class NativeMergeDiscovery:
                 and not row['draft'] and not row['merged'])
         identity={'number':number,'headSha':head,'baseSha':base}
         def get(kind,suffix,params=None):
-            return self._get(actor,kind,identity,suffix,params)
+            call=lambda:self._get(actor,kind,identity,suffix,params)
+            return (_discovery_observation(kind,call,number=number)
+                    if diagnostic else call())
         def pr():
             raw=get('pr','pulls/'+str(number))
             sc.need(self.adapter._project_pull(raw)==row and raw.get('merged') is False
@@ -182,7 +212,9 @@ class NativeMergeDiscovery:
             projected,material=self.project.evidence(actor,detached)
             projected=lc.proposal(projected)
         else:
-            projected=lc.proposal(self.project(actor,detached))
+            call=lambda:lc.proposal(self.project(actor,detached))
+            projected=(_discovery_observation('projection',call,number=number)
+                       if diagnostic else call())
         sc.need(all(projected[k]==observed[k] for k in ('repository','number','headSha','baseSha',
                 'treeSha','bodyDigest','catalogSha256','impactDigest','pathsDigest')),
                 'SOURCE_DISCOVERY_PROJECTION_CHANGED')
@@ -269,7 +301,7 @@ class NativeMergeDiscovery:
 
     def __call__(self,actor,repository):
         sc.need(repository==self.repository,'SOURCE_DISCOVERY_REPOSITORY_DENIED')
-        first=self._list(actor)
+        first=_discovery_observation('inventory-initial',lambda:self._list(actor))
         proposals=[]
         for row in first:
             reason=None
@@ -279,7 +311,7 @@ class NativeMergeDiscovery:
                 reason='BASE_NOT_MAIN'
             else:
                 try:
-                    proposals.append(self.observe(actor,row))
+                    proposals.append(self.observe(actor,row,diagnostic=True))
                 except Denied as exc:
                     reason=BLOCKED_REASONS.get(str(exc))
                     if reason is None:raise
@@ -288,6 +320,6 @@ class NativeMergeDiscovery:
                 # return partially observed evidence or invent an approval.
                 proposals.append({'number':row['number'],'state':'BLOCKED','reason':reason})
         # Never submit part of an unstable/incomplete discovery batch.
-        if self._list(actor)!=first:
+        if _discovery_observation('inventory-final',lambda:self._list(actor))!=first:
             raise Stale('SOURCE_DISCOVERY_INVENTORY_CHANGED')
         return proposals

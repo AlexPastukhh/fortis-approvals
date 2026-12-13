@@ -676,10 +676,15 @@ ORDINARY_RESOURCE_ROLES=('gateway-image','registry-image','registry-prepared','r
 
 def ordinary_resource_candidate(candidate):
     sc.fields(candidate,('releaseId','sourceSha','sourceRevision','sourceCursor','treeSha','catalogSha256',
-        'normalDigest','registrationDigest','proposalDigest','planDigest'))
+        'normalDigest','registrationDigest','proposalDigest','planDigest','buildBinding'))
     sc.uuid_id(candidate['releaseId']);sc.revision(candidate['sourceRevision'])
     for k in ('sourceSha','sourceCursor','treeSha'):sc.hex_id(candidate[k],40)
     for k in ('catalogSha256','normalDigest','registrationDigest','proposalDigest','planDigest'):sc.hex_id(candidate[k],64)
+    from .successor_impact import validate_registered_build_binding
+    binding=validate_registered_build_binding(candidate['buildBinding'])
+    sc.need(all(binding[k]==candidate[k] for k in ('releaseId','registrationDigest','proposalDigest'))
+            and binding['sourceRevision']<=candidate['sourceRevision']
+            and all(binding['inputs'][k]==candidate[k] for k in ('sourceSha','treeSha','catalogSha256')),ERROR)
     return candidate
 
 def _request(value):
@@ -702,13 +707,17 @@ def _request(value):
         return value
     if type(value) is dict and value.get('operation') in ('ordinary_candidate','ordinary_resource'):
         op=value['operation']
-        sc.fields(value,('schemaVersion','nonce','operation') if op=='ordinary_candidate' else
-                  ('schemaVersion','nonce','operation','candidate','targetNonce','effect'))
-        sc.need(type(value['schemaVersion']) is int and value['schemaVersion']==1,ERROR)
-        sc.uuid_id(value['nonce'])
+        fields=('schemaVersion','nonce','operation','controllerSha256')
+        sc.fields(value,fields if op=='ordinary_candidate' else fields+('candidate','targetNonce','effect'))
+        # Old controller clients must not silently ignore the new proof.
+        # Only new resource admission changes version; historical phases,
+        # retirement and readback retain their own original contracts.
+        sc.need(type(value['schemaVersion']) is int and value['schemaVersion']==2,ERROR)
+        sc.uuid_id(value['nonce']);sc.hex_id(value['controllerSha256'],64)
         if op=='ordinary_resource':
-            ordinary_resource_candidate(value['candidate']);sc.uuid_id(value['targetNonce'])
-            sc.need(value['effect'] in ORDINARY_RESOURCE_ROLES,ERROR)
+            candidate=ordinary_resource_candidate(value['candidate']);sc.uuid_id(value['targetNonce'])
+            sc.need(value['effect'] in ORDINARY_RESOURCE_ROLES
+                    and candidate['buildBinding']['inputs']['controllerSha256']==value['controllerSha256'],ERROR)
         return value
     if type(value) is dict and value.get('operation')=='prepare_ordinary':
         sc.fields(value,('schemaVersion','nonce','operation','pins'))
@@ -763,15 +772,15 @@ def authorize_accepted_anchor(job,marker_digest,*,replacement_marker=None,root=S
     return _authority_exchange(_request(value),root,key_root,False)
 
 
-def ordinary_candidate(*,root=SOCKET_MOUNT,key_root=KEY_MOUNT):
-    return _authority_exchange(_request({'schemaVersion':1,'nonce':str(uuid.uuid4()),
-        'operation':'ordinary_candidate'}),root,key_root,False)
+def ordinary_candidate(*,controller_sha256,root=SOCKET_MOUNT,key_root=KEY_MOUNT):
+    return _authority_exchange(_request({'schemaVersion':2,'nonce':str(uuid.uuid4()),
+        'operation':'ordinary_candidate','controllerSha256':controller_sha256}),root,key_root,False)
 
 
-def authorize_ordinary_resource(candidate,target_nonce,effect,*,root=SOCKET_MOUNT,key_root=KEY_MOUNT):
-    return _authority_exchange(_request({'schemaVersion':1,'nonce':str(uuid.uuid4()),
-        'operation':'ordinary_resource','candidate':candidate,'targetNonce':target_nonce,'effect':effect}),
-        root,key_root,False)
+def authorize_ordinary_resource(candidate,target_nonce,effect,*,controller_sha256,root=SOCKET_MOUNT,key_root=KEY_MOUNT):
+    return _authority_exchange(_request({'schemaVersion':2,'nonce':str(uuid.uuid4()),
+        'operation':'ordinary_resource','controllerSha256':controller_sha256,'candidate':candidate,
+        'targetNonce':target_nonce,'effect':effect}),root,key_root,False)
 
 
 def _authority_exchange(value,root,key_root,local):
@@ -806,7 +815,9 @@ def _authority_exchange(value,root,key_root,local):
         return result
     if value['operation']=='ordinary_candidate':
         result=reply['postWitnessDigest']
-        if result is not None:ordinary_resource_candidate(result)
+        if result is not None:
+            ordinary_resource_candidate(result)
+            sc.need(result['buildBinding']['inputs']['controllerSha256']==value['controllerSha256'],ERROR)
         return result
     sc.hex_id(reply['postWitnessDigest'],64)
     return reply['postWitnessDigest']

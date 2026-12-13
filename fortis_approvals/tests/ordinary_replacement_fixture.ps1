@@ -57,6 +57,9 @@ function New-OrdinaryNamedResource {param($Record,$Role,$Name) $null=Rpc 'resour
 function Invoke-OrdinaryResourceRoots {param($Record,$Names,$Image,[switch]$Initialize)
     Rpc 'roots' @{nonce=$Record.targetNonce;initialize=[bool]$Initialize}
 }
+function Assert-OrdinaryBuildBinding {param($Candidate,$ControllerSha) if($Candidate.buildBinding.inputs.controllerSha256 -cne $ControllerSha){throw 'FIXTURE_CONTROLLER_CHANGED'}}
+function New-OrdinaryBuildContext {param($Record) # Explicit Docker/context fixture seam.
+}
 function Assert-OrdinaryResourceCapacity {}
 function Assert-OrdinaryPreparationAdmission {}
 function Sha256-Utf8 {param([string]$Text) Rpc 'sha' $Text}

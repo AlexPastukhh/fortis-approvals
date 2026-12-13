@@ -1,11 +1,14 @@
 """Owner-configured verification of ordinary merge accounting in Registry."""
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import stat
 import tempfile
 
 from ..extensions.maintenance_interlock_reader import InterlockReservations, read_owner_interlock, read_latest_interlock
-from ..extensions.successor_impact import SuccessorImpact
+from ..core import Denied
+from ..extensions.successor_impact import (SuccessorImpact, ordinary_build_inputs_from_git,
+    ordinary_image_specs)
 from ..integrations.github.publisher_source import import_source_bundle
 from ..integrations.registry_contracts import merge_evidence as proof, semantic_contract as sc
 from ..r7_registry_reader_mount import _check_owner_readonly_mount
@@ -39,6 +42,7 @@ class ProtectedSourceWrite:
         self._internal = internal
         self._profile_digest = profile_digest
         self.reservations = InterlockReservations()
+        self._build_cache = {}
         self._check_source()
         # A staged reader can open a verified frozen state. New source
         # effects and the read-only preflight are restricted to NORMAL.
@@ -219,29 +223,85 @@ class ProtectedSourceWrite:
                 and (action == 'SOURCE_LOOKUP'
                      or self._phase()['phase'] == 'NORMAL'))
 
-    def verify(self, request):
-        config = self._config
-        sc.need(request['kind'] == 'MERGE', 'REGISTRY_SOURCE_WRITER_SCOPE')
-
+    def _evidence(self, request):
+        sc.need(request['kind']=='MERGE','REGISTRY_SOURCE_WRITER_SCOPE')
         self._check_source()
-        proposal, observed = request['proposal'], request['observation']
-        merge = observed['mergeSha']
-        header, bundle = proof.read_evidence(proof.MOUNT, merge, **self._identity)
-        body = header['body']
-        sc.need(header == proof.make_header(proposal, observed, body, bundle),
+        proposal,observed=request['proposal'],request['observation']
+        header,bundle=proof.read_evidence(proof.MOUNT,observed['mergeSha'],**self._identity)
+        sc.need(header==proof.make_header(proposal,observed,header['body'],bundle),
                 'REGISTRY_SOURCE_EVIDENCE_CHANGED')
+        return header,bundle
+
+    @contextmanager
+    def _evidence_repository(self, request, header, bundle):
         with tempfile.TemporaryDirectory(prefix='registry-source-proof-') as tmp:
-            scratch = Path(tmp)
-            git = Git(scratch/'git')
-            repository = scratch/'source.git'
+            scratch=Path(tmp)
+            git=Git(scratch/'git');repository=scratch/'source.git'
             git.run(['init','--bare','--template=',repository])
-            source = scratch/'main.bundle'
-            source.write_bytes(bundle)
-            import_source_bundle(git,repository,source,expected=merge,target='main')
-            verifier = SuccessorImpact(
+            source=scratch/'main.bundle';source.write_bytes(bundle)
+            import_source_bundle(git,repository,source,
+                expected=request['observation']['mergeSha'],target='main')
+            yield git,repository,scratch
+
+    def _remember_build(self, request, header, git, repository):
+        # This derivation cannot change the original registration verdict.
+        # A failed or unsupported binding remains UNKNOWN at the planner.
+        try:
+            value=ordinary_build_inputs_from_git(git,repository,request['proposal'],request['observation'])
+        except (Denied,OSError,ValueError,TypeError,KeyError,RuntimeError):
+            return
+        cache_key=sc.digest(request)
+        self._build_cache.pop(cache_key,None)
+        self._build_cache[cache_key]=(sc.digest(header),sc.canonical(value))
+        while len(self._build_cache)>4:
+            del self._build_cache[next(iter(self._build_cache))]
+
+    def warm_build_binding(self, view):
+        # Reconstruct from the accepted journal and exact retained evidence
+        # on startup, not by a new source registration or provider request.
+        # Missing proof never prevents passive startup; it blocks the plan.
+        from .release_planner import ordinary_source_row
+        from .release_domain import key
+        try:
+            items=[]
+            for spec in ordinary_image_specs():
+                subject={'repository':self._repository,'targetId':spec['targetId'],
+                         'environment':spec['environment']}
+                state=view['states'][key(subject)]
+                if state['desired'] is None:return
+                items.append({'subject':subject,'source':state['desired']['source']})
+            row=ordinary_source_row(view,items,visible=lambda _:True)
+            if row is None:return
+            request,_=row
+            header,bundle=self._evidence(request)
+            with self._evidence_repository(request,header,bundle) as (git,repository,_):
+                self._remember_build(request,header,git,repository)
+        except (Denied,OSError,ValueError,TypeError,KeyError,RuntimeError):
+            return
+
+    def build_inputs(self, request):
+        # Warm-cache read only. Recheck the exact protected proof bytes;
+        # do not import Git or run a validator in the short READ deadline.
+        cached=self._build_cache.get(sc.digest(request))
+        if cached is None:return None
+        try:
+            header,_=self._evidence(request)
+            if sc.digest(header)!=cached[0]:return None
+            return sc.loads_strict(cached[1])
+        except (Denied,OSError,ValueError,TypeError,KeyError,RuntimeError):
+            return None
+
+    def verify(self, request):
+        config=self._config
+        header,bundle=self._evidence(request)
+        with self._evidence_repository(request,header,bundle) as (git,repository,scratch):
+            verifier=SuccessorImpact(
                 validator_repository=self._root/'validator.git',
                 validator_revision=config['validatorRevision'],
-                source_repository=repository, state_root=scratch,
-                repository=self._repository, binding=config['impactBinding'],
-                build_pins=config['buildPins'], profile_digest=self._profile_digest)
-            return verifier.verify_registered_merge(request, read_merged_body=lambda *_:body)
+                source_repository=repository,state_root=scratch,
+                repository=self._repository,binding=config['impactBinding'],
+                build_pins=config['buildPins'],profile_digest=self._profile_digest)
+            accepted=verifier.verify_registered_merge(request,read_merged_body=lambda *_:header['body'])
+            if accepted is True:
+                self._remember_build(request,header,git,repository)
+            return accepted

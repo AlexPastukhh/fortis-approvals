@@ -33,8 +33,12 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
         # The original fixture uses super(); initialize via a separate
         # fixture instance and reuse its isolated resources.
         f=fixture.MergeRegisterTests('test_one_owner_ask_exact_merge_receipt_and_source_cursor')
-        f.setUp(paired=self._testMethodName in ('test_protected_gateway_mount_binds_registered_parent_without_grants','test_registered_resource_candidate'))
+        corrective=self._testMethodName=='test_three_target_corrective_manual_admission_not_ordinary_resources'
+        f.setUp(paired=corrective or self._testMethodName in (
+            'test_protected_gateway_mount_binds_registered_parent_without_grants','test_registered_resource_candidate'),
+            corrective=corrective)
         self.addCleanup(f.doCleanups)
+        self._fixture_owner=f
         self.__dict__.update({k:v for k,v in vars(f).items() if not k.startswith('_')})
         self.source_allowed=True
         self.frames=SemanticFrameService(self.service,frame_key=b'f'*32,generation='a'*64,
@@ -100,7 +104,10 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
     def test_protected_gateway_mount_binds_registered_parent_without_grants(self):
         self._protected_gateway_mount()
 
-    def _protected_gateway_mount(self,resources=False):
+    def test_three_target_corrective_manual_admission_not_ordinary_resources(self):
+        self._protected_gateway_mount(resources=True,corrective=True)
+
+    def _protected_gateway_mount(self,resources=False,corrective=False):
         import hashlib
         from types import SimpleNamespace
         from fortis_approvals.extensions import composite_journal as journal
@@ -177,9 +184,21 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
             compose_release_owner(base,base,access,self.gate,lambda env:RouteAdmission(False),binding)
             self.assertTrue(authority.credentials())
             import uuid
-            query={'schemaVersion':1,'nonce':str(uuid.uuid4()),'operation':'ordinary_candidate'}
-            if resources:
+            query={'schemaVersion':2,'nonce':str(uuid.uuid4()),'operation':'ordinary_candidate',
+                   'controllerSha256':getattr(self,'fixture_controller_sha','7'*64)}
+            if resources and not corrective:
+                old={k:v for k,v in query.items() if k!='controllerSha256'}
+                with self.assertRaises(Denied):authority.check({**old,'schemaVersion':1})
+                with self.assertRaises(Denied):authority.check({**query,'controllerSha256':'0'*64})
+                resolver=self.service.ordinary_resolver
+                self.service.ordinary_resolver=lambda _:None
+                try:
+                    with self.assertRaises(Denied):authority.check(query)
+                finally:self.service.ordinary_resolver=resolver
                 candidate=authority.check(query)
+                original_build=candidate['buildBinding']
+                self.assertEqual(original_build['inputs']['controllerSha256'],query['controllerSha256'])
+                self.assertEqual(original_build['releaseId'],parent['requestId'])
                 self.assertEqual(candidate['releaseId'],parent['requestId'])
                 self.assertEqual(candidate['sourceSha'],self.domain.snapshot()['sourceCursor'])
                 self.assertEqual(candidate['sourceCursor'],candidate['sourceSha'])
@@ -192,11 +211,39 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
                 self.assertNotEqual(candidate['sourceSha'],candidate['sourceCursor'])
                 self.assertEqual(candidate['sourceCursor'],later['observation']['mergeSha'])
                 self.assertEqual(candidate['sourceRevision'],self.domain.snapshot()['sourceRevision'])
+                self.assertEqual(candidate['buildBinding'],original_build)
                 request={**query,'operation':'ordinary_resource','candidate':candidate,
                          'targetNonce':str(uuid.uuid4()),'effect':'gateway-image'}
                 self.assertEqual(len(authority.check(request)),64)
                 with self.assertRaises(Denied):authority.check({**request,'effect':'arbitrary'})
                 with self.assertRaises(Denied):authority.check({**request,'candidate':{**candidate,'sourceSha':'f'*40}})
+                with self.assertRaises(Denied):authority.check({**request,'controllerSha256':'0'*64})
+                tampered=copy.deepcopy(candidate)
+                tampered['buildBinding']['inputs']['archiveDigest']='0'*64
+                with self.assertRaises(Denied):authority.check({**request,'candidate':tampered})
+                real_read=self.transport.read
+                def altered(actor,operation,params):
+                    result=real_read(actor,operation,params)
+                    if operation=='plan_batch':
+                        data=result['data']
+                        data['buildGroups'][0]['identity']['recipeDigest']='0'*64
+                        data['planFingerprint']=sc.digest({k:v for k,v in data.items() if k!='planFingerprint'})
+                    return result
+                with patch.object(self.transport,'read',side_effect=altered):
+                    with self.assertRaises(Denied):authority.check(query)
+                # A public PLAN_READY can legitimately carry static build
+                # groups without the additional registered pair witness.
+                # It is never enough for a fresh private automatic effect.
+                def public_only(actor,operation,params):
+                    result=real_read(actor,operation,params)
+                    if operation=='plan_batch':
+                        data=result['data']
+                        self.assertEqual(data['status'],'PLAN_READY')
+                        data.pop('ordinaryBuildBinding')
+                        data['planFingerprint']=sc.digest({k:v for k,v in data.items() if k!='planFingerprint'})
+                    return result
+                with patch.object(self.transport,'read',side_effect=public_only):
+                    with self.assertRaises(Denied):authority.check(query)
             else:
                 with self.assertRaises(Denied):authority.check(query)
             self.assertTrue(binding.status_allowed(self.owner.owner,actor,'releaseId',parent['requestId']))
@@ -243,6 +290,56 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
             # The actual composition calls original registration and current
             # Registry wire. Policy checks live in the separate private peer.
             self.assertEqual(authority.prepare_admission(self.owner.owner,actor,preparation),sc.digest(receipt))
+            if corrective:
+                # The exact third windows-update is not silently stripped.
+                # This is the existing manual/prebuilt admission of the pair,
+                # not an automatic resource candidate or a deployment GO.
+                from fortis_approvals.registry.owner_functional_v1_bootstrap import verify_ordinary_registration
+                ctx,pin=self.binding.completed_parent(self.owner.owner,actor,parent['requestId'],repository,target)
+                registration={'releaseId':parent['requestId'],'operationId':ctx.step_id,
+                    'proposal':ctx.params['proposal'],'receiptDigest':pin}
+                self.assertEqual(len(registration['proposal']['targets']),3)
+                third=next(t for t in registration['proposal']['targets']
+                           if t['subject']['targetId']=='gateway-owner-controller')
+                self.assertEqual(third['actions'],['windows-update'])
+                self.assertEqual(third['subject']['environment'],'windows-owner')
+                verify_ordinary_registration(view,registration,receipt['sourceCursor'])
+                from fortis_approvals.registry.release_domain import key as subject_key
+                self.assertEqual(view['states'][subject_key(third['subject'])]['desired']['source']['sourceSha'],
+                                 receipt['sourceCursor'])
+                self.assertIsNone(view['states'][subject_key(third['subject'])]['installed'])
+                with self.assertRaises(Denied):authority.check(query)
+                truncated=copy.deepcopy(registration)
+                truncated['proposal']['targets'].remove(third)
+                with self.assertRaises(Denied):verify_ordinary_registration(view,truncated,receipt['sourceCursor'])
+                self.assertEqual(self.provider.calls,1)
+                # Same original readback used by the incumbent PS helper.
+                from fortis_approvals.extensions.merge_register import completed_parent_readback
+                with core._db() as db:
+                    db.execute('PRAGMA query_only=ON');db.execute('BEGIN')
+                    original,pin=completed_parent_readback(db,self.owner.owner,actor,parent['requestId'],repository,target)
+                self.assertEqual(registration,{'releaseId':parent['requestId'],'operationId':original.step_id,
+                    'proposal':original.params['proposal'],'receiptDigest':pin})
+                import os,subprocess
+                from pathlib import Path
+                pwsh=os.getenv('FORTIS_ORDINARY_PREPARATION_PWSH')
+                if pwsh:
+                    repo=Path(__file__).resolve().parents[2]
+                    blob=subprocess.check_output(['git','-C',str(repo),'show',
+                        '7ca492154c262993bf61bdd4f814bd5b40e2c7a1:fortis_approvals/deploy/Manage-Integrations.ps1'])
+                    self.assertEqual(hashlib.sha256(blob).hexdigest(),
+                        '71113a43acebf66c5c142467e028d998af93bb3b6ee42cfd93c05e76f94ed54f')
+                    stock=self.root/'incumbent-controller.ps1';stock.write_bytes(blob)
+                    reg=self.root/'original-registration.json';reg.write_text(sc.canonical(registration))
+                    result=subprocess.run([pwsh,'-NoProfile','-NonInteractive','-File',
+                        str(repo/'fortis_approvals/tests/ordinary_preparation_fixture.ps1')],
+                        cwd=repo,env={**os.environ,'FORTIS_TEST_CORRECTIVE_STOCK':str(stock),
+                            'FORTIS_TEST_CORRECTIVE_REGISTRATION':str(reg),
+                            'FORTIS_TEST_CORRECTIVE_SOURCE':receipt['sourceCursor']},
+                        capture_output=True,text=True,timeout=45)
+                    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+                    self.assertIn('INCUMBENT_PUBLIC_PREBUILT_TRIPLE_PROJECTION_PASS',result.stdout)
+                    print(result.stdout.strip(),flush=True)
             for bad in ({**preparation,'sourceSha':'f'*40},{**preparation,'normalDigest':'f'*64},
                         {**preparation,'releaseId':str(uuid.uuid4())}):
                 with self.assertRaises(Denied):authority.prepare_admission(self.owner.owner,actor,bad)
@@ -312,7 +409,7 @@ class SourceTransportTests(LineageFixture,unittest.TestCase):
                         self.assertEqual(binding.readiness(self.owner.owner,actor,job['releaseId'])['reason'],'REGISTRY_CHECKPOINT_CHANGED')
                         self.assertFalse(binding.admission_ready(self.owner.owner,actor,job))
                     probe.assert_called_once()
-            if resources:
+            if resources and not corrective:
                 # The actual scoped candidate detects a lawful Registry
                 # suffix, but the peer may not grant retirement without
                 # its independent existing read_handoff ALLOW.

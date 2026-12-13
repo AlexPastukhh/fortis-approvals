@@ -3183,8 +3183,29 @@ class ImpactTests(unittest.TestCase):
             desired_policies[coord]=desired
 
         inventory_rows(desired_policies)
+        def discover():
+            code,prior,_=self.call(PREFIX+'/discover-status',b'',cookie=cookie,method='GET')
+            self.assertEqual(code,200,prior)
+            ident=str(uuid.uuid4())
+            previous=prior['attempt']['requestId'] if prior['attempt'] else None
+            code,reserved,_=self.call(PREFIX+'/discover-prepare',
+                {'requestId':ident,'previous':previous},cookie=cookie,csrf=csrf)
+            self.assertEqual((code,reserved['attempt']['state']),(200,'RESERVED'),reserved)
+            code,rows,headers=self.call(PREFIX+'/discover',{'requestId':ident},cookie=cookie,csrf=csrf)
+            self.assertEqual(code,200,rows)
+            status,out,_=self.call(PREFIX+'/discover-status/'+ident,b'',cookie=cookie,method='GET')
+            self.assertEqual(status,200,out)
+            attempt=out['attempt']
+            self.assertEqual((attempt['requestId'],attempt['state'],attempt['result']),
+                             (ident,'COMPLETE',rows))
+            self.assertFalse(attempt['acknowledged'])
+            status,ack,_=self.call(PREFIX+'/discover-ack',
+                {'requestId':ident,'digest':attempt['digest']},cookie=cookie,csrf=csrf)
+            self.assertEqual(status,200,ack)
+            self.assertTrue(ack['attempt']['acknowledged'])
+            return code,rows,headers
         start=perf_counter()
-        code,rows,_=self.call(PREFIX+'/discover',{},cookie=cookie,csrf=csrf)
+        code,rows,_=discover()
         self.assertEqual(code,200,rows)
         self.assertEqual(len(rows),1)
         self.assertEqual(rows[0]['state'],'PENDING',rows)
@@ -3211,7 +3232,7 @@ class ImpactTests(unittest.TestCase):
             proposed=core._read(decision['requestId'])['request']['params']
             first,second=lc.merge_expansion(decision['requestId'],proposed)['steps']
             endpoint.external=True
-            code,external_rows,_=self.call(PREFIX+'/discover',{},cookie=cookie,csrf=csrf)
+            code,external_rows,_=discover()
             self.assertEqual((code,external_rows),(200,[{'number':7,'state':'BLOCKED',
                                                    'reason':'EXTERNAL_MERGE'}]))
             retired=core._read(decision['requestId'])
@@ -3251,7 +3272,7 @@ class ImpactTests(unittest.TestCase):
                 'ceremonyId':challenge['ceremonyId'],'response':self.key.assert_(challenge)},
                 cookie=cookie,csrf=csrf)
             self.assertEqual((code,result['state']),(200,'REJECTED'))
-            code,refresh,_=self.call(PREFIX+'/discover',{},cookie=cookie,csrf=csrf)
+            code,refresh,_=discover()
             self.assertEqual((code,refresh[0]['requestId'],refresh[0]['state']),
                              (200,decision['requestId'],'REJECTED'))
             code,new,_=self.call(PREFIX+'/repropose',{'requestId':decision['requestId']},

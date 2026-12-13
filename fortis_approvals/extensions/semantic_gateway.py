@@ -67,7 +67,20 @@ class GatewayRegistrySemanticTransport:
         return wire.open_reply(self.key,req,frame)
 
     def read(self,actor,operation,params):
-        return self._call(actor,'READ',{'operation':operation,'params':params})
+        result=self._call(actor,'READ',{'operation':operation,'params':params})
+        if operation=='plan_batch' and 'ordinaryBuildBinding' in result['data']:
+            from .successor_impact import validate_registered_build_binding
+            data=result['data'];binding=validate_registered_build_binding(data['ordinaryBuildBinding'])
+            # No nested build descriptor can extend the caller's selected
+            # scope. The owning Registry still checks the per-subject grant.
+            sc.need(binding['instanceId']==result['instanceId']
+                    and binding['sourceRevision']<=result['sourceRevision']
+                    and binding['inputs']['catalogSha256']==result['catalogSha256']
+                    and sorted([r['subject'] for r in binding['inputs']['roles']],key=sc.subject_key)
+                        ==sorted([i['subject'] for i in params['items']],key=sc.subject_key)
+                    and data['planFingerprint']==sc.digest({k:v for k,v in data.items() if k!='planFingerprint'}),
+                    'SEMANTIC_BUILD_BINDING_CHANGED')
+        return result
 
     def owner_write(self,actor,operation,params,*,operation_id,assertion_source,parent_id=None,group=None):
         body={'operation':operation,'params':params,'operationId':operation_id,

@@ -11,6 +11,68 @@ readback и принятого source. [Current state](guides/FORTIS-APPROVALS-S
 не означает допуск к нему действующего Gateway (UC-CONT-018).
 Это **единственный backlog этого репозитория**. Пункты здесь не разрешают менять Production. Общее Docker, Tunnel, Windows/Mirror и multi-agent направление принадлежат своим репозиториям; здесь только Gateway-specific задачи. Принятый результат и техническая история остаются в датированных evidence и source runbooks.
 
+## Registry Functional V1 — discovery boundary and diagnostics (2026-12-12)
+
+Local corrective slice on accepted paired #312 base. Actual owner Board
+read succeeded but discovery returned OUTCOME_UNCONFIRMED; original cause
+is UNKNOWN. Fresh native machine inventory has 14 open PRs, all 13
+non-drafts have stale base and #8 is draft. Not owner discovery proof or a
+candidate registration.
+
+Capabilities load, login and global refresh no longer invoke discovery.
+Explicit owner button uses the same complete bounded scan, scope and
+original approval guards. Unexpected native read failures expose only
+allowlisted stage/category/optional validated PR number. No separate
+passive PR-preview endpoint or new grant.
+
+P1 from independent review of the original local slice: an error released
+the client single-flight guard before queue readback. Corrected locally
+using a durable scoped reservation UUID and predecessor CAS in the Core
+companion table. Prepare and dispatch are separate; only RESERVED can be
+cancelled, and a committed RUNNING scan is never dispatched again. The
+complete result or proven no-mutation outcome is committed before HTTP
+reply. Exact status and original outcome digest are needed for
+acknowledgement. The UI also reads pending/unresolved successfully before
+acknowledging, and cannot release on a skipped, failed or truncated read.
+No new scan while an unacknowledged outcome exists, across tabs/reopen.
+UNKNOWN or interrupted RUNNING persists, with write-ahead original
+SUBMIT/SETTLE UUID references; no timeout, blind retry or manual reset.
+Actual unknown-outcome accounting/recovery would need a separate reviewed
+original-result route; no auto-recovery claimed. Table created only in
+mutable admission, validated on reopen. Full staged schema/byte pins
+remain exact; an already active empty-parent successor may match the
+original pin only by removing the exact validated discovery table and
+its autoindex from the schema projection. Other schema changes fail.
+
+Local source/test slice, not exact PR-head evidence, CI, installation or
+actual G7. The discovery-only P1 review was accepted; its original ledger
+source is retained. The integrated WIP now affects Gateway and Registry
+images and the Windows owner controller. Registered paired build inputs,
+exact receipt binding and resource authority fail closed. Local fixtures
+cover the three-target corrective registration, manual paired admission,
+rejection by the automatic pair-only resource path, and exact Core clone
+with the original UNKNOWN discovery fence. Actual native registration,
+prebuilt artifact evidence, protected Windows corrective delivery and
+controller rebind are still open. No artificial Impact, repeated enrollment
+or automatic recovery. Accepted G6 and policy rev24 retained.
+
+Owner UX now separates passive reads, explicit scan/ACK, original one-use
+ASK readback, original release history and current Installed. Local
+workplaces, bounded dashboard, exact UUID navigation and reload are covered
+by fixtures; full actual V2/V3.2.4 parity, serving-version matrix and
+end-to-end ordinary CD remain open. Integrated review precedes publication.
+V14 review correction: public Batch retains known static pins for single,
+mixed and paired selections. Dynamic witness enriches only an exact
+matching pair; fresh private automatic candidate still requires that
+witness and v2 admission. Incumbent #312 public PrepareOrdinary branch
+locally exercised with original OrdinaryReleaseId, owning HostRoot and
+full triple receipt projected into both image helpers. OS/Docker/peer
+seams are fixtures; actual Windows compatibility remains open. Separate
+native authorized PR list READ on opening/refresh remains an explicit
+G8 implementation gap. Pending before ACK is a bounded first page;
+terminal digest and original attempt, not complete queue coverage,
+prove the scan outcome.
+
 ## Registry Functional V1 — bounded final enrollment evidence (2026-12-10)
 
 PR #311 delivered the F1–F4 source correction with successful exact-head CI,

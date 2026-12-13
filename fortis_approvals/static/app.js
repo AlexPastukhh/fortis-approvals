@@ -1,7 +1,10 @@
 'use strict';
 const $=id=>document.getElementById(id);
-let csrf=null,selected=null,tab='pending',pendingIds=null,pollBusy=false,decisionBusy=false;
+let csrf=null,selected=null,tab='dashboard',pendingIds=null,pollBusy=false,decisionBusy=false;
+let ownerReadback={pending:null,unresolved:null,history:null};
 let shellConfigured=false,shellBusy=false;
+let originalOpenEpoch=0;
+const originalUuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const pollingIntervalMs=5000;
 function status(message,error=false){$('status').textContent=message;$('status').classList.toggle('error',error);}
 async function api(path,body=null,secured=false){
@@ -9,7 +12,7 @@ async function api(path,body=null,secured=false){
  if(body!==null){headers['Content-Type']='application/json';if(secured)headers['X-Fortis-CSRF']=csrf;}
  const response=await fetch(path,{method:body===null?'GET':'POST',headers,credentials:'same-origin',cache:'no-store',
   ...(body===null?{}:{body:JSON.stringify(body)})});
- const data=await response.json();if(!response.ok){const error=new Error(data.error||`HTTP ${response.status}`);error.httpStatus=response.status;error.preEffect=data.preEffect===true;error.requestId=data.requestId;throw error;}
+ const data=await response.json();if(!response.ok){const error=new Error(data.error||`HTTP ${response.status}`);error.httpStatus=response.status;error.preEffect=data.preEffect===true;error.requestId=data.requestId;error.discoveryDiagnostic=data.diagnostic;throw error;}
  return data;
 }
 const decode=text=>Uint8Array.from(atob(text.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
@@ -41,20 +44,22 @@ async function ceremony(begin,registration=false){
   userHandle:r.userHandle==null?null:encode(r.userHandle)}};
 }
 function signedOut(message){
- csrf=null;pendingIds=null;selected=null;document.title='Fortis Approvals';
+ originalOpenEpoch++;csrf=null;pendingIds=null;selected=null;ownerReadback={pending:null,unresolved:null,history:null};
+ renderDashboard();$('requests').replaceChildren();$('workspace-freshness').textContent='Последнее подтверждённое чтение: неизвестно.';document.title='Fortis Approvals';
  $('workspace').hidden=true;$('signin').hidden=false;$('detail').replaceChildren();
  $('powershell-command').value='';$('powershell-result').textContent='Команды ещё не выполнялись.';
  shellConfigured=false;$('powershell-execute').disabled=true;
  if($('policy-review-button'))clearPolicyReview('Сессия владельца завершена.');
  policyPreviewRow=null;providerInventory=null;policyReviewCapabilities=null;
  resetLocalDenyPanel();resetUnifiedPolicyPanel();
+ semanticDiscoveryExpected=null;semanticDiscoveryUnconfirmed=false;
  resetRegistryFunctional();resetSemanticRegistry();
  if(message)status(message,true);
 }
 async function login(){const begin=await api('/v1/login/begin',{});const response=await ceremony(begin);
  const result=await api('/v1/login/finish',{ceremonyId:begin.ceremonyId,response});csrf=result.csrf;
  $('signin').hidden=true;$('registration').hidden=true;$('workspace').hidden=false;status('Вход подтверждён');
- pendingIds=null;await refresh();await loadRegistryFunctional();await loadSemanticRegistry();}
+ pendingIds=null;switchWorkspaceTab('dashboard',true);await refresh();await loadRegistryFunctional();await loadSemanticRegistry();await restoreOriginalAddress();}
 function notifyOnNewPending(rows){
  const next=new Set(rows.map(r=>r.requestId));
  if(pendingIds!==null){
@@ -71,49 +76,152 @@ function notifyOnNewPending(rows){
  }
  pendingIds=next;
  document.title=(next.size?`(${next.size}) `:'')+'Fortis Approvals';
- $('pending-count').textContent=next.size?` · ${next.size}`:'';
+ $('pending-count').textContent=next.size?` · ${next.size}${next.size>=100?'+':''}`:'';
+ $('workspace-pending-count').textContent=$('pending-count').textContent;
 }
 function render(rows){
+ if(['pending','unresolved','history'].includes(tab)&&$('request-kind').value==='pr')
+  rows=rows.filter(isPRRequest);
  $('requests').replaceChildren();
  for(const row of rows){const btn=document.createElement('button');btn.type='button';btn.dataset.requestId=row.requestId;
-  btn.textContent=`${row.request.service} · ${row.request.operation} · ${row.request.target} (${row.state})`;
-  btn.onclick=()=>show(row);$('requests').append(btn);}
+  btn.textContent=requestLabel(row);
+  btn.onclick=()=>tab==='releases'?openOriginal(row):show(row,true);$('requests').append(btn);}
  if(selected){const matching=rows.find(r=>r.requestId===selected.requestId);
   if(matching && !decisionBusy && (matching.state!==selected.state || matching.fingerprint!==selected.fingerprint))show(matching);
  }
  if(!selected && !$('detail').childElementCount){const p=document.createElement('p');p.textContent='Выберите заявку.';$('detail').append(p);}
 }
+function isPRRequest(row){return row.request?.service==='release'&&row.request.operation==='merge_and_register';}
+function requestLabel(row){
+ const r=row.request,p=r.params??{};
+ const name=isPRRequest(row)?'PR #'+(p.number??'?')+' · '+(p.repository??r.target):r.service+' · '+r.operation+' · '+r.target;
+ return name+' · '+(isRegisteredOriginal(row)?'зарегистрирован (доставка отдельно)':row.state);
+}
+function ownerHistoryRows(){return ownerReadback.history?.items??[];}
+function releaseRows(){
+ // An EXECUTED merge is a known original registration, not a proof of
+ // delivery state. Deduplicate only exact original IDs from owning lists.
+ const found=new Map();
+ for(const r of [...(ownerReadback.pending?.items??[]),...(ownerReadback.unresolved?.items??[]),...ownerHistoryRows()])
+  if(isRegisteredOriginal(r)&&originalUuid.test(r.requestId))found.set(r.requestId,r);
+ return [...found.values()];
+}
+async function openOriginal(row){
+ const hash=originalAddress(row);
+ if(!hash)return;
+ setOriginalAddress(hash,true);await restoreOriginalAddress();
+}
+function renderDashboard(){
+ function panel(id,title,rows,empty,coverage,destination,linkText,limit=3){
+  const area=$(id);area.replaceChildren();
+  const heading=document.createElement('h3');heading.textContent=title;area.append(heading);
+  const note=document.createElement('p');note.className='small';note.textContent=coverage;area.append(note);
+  if(!rows.length){const p=document.createElement('p');p.textContent=empty;area.append(p);}
+  for(const row of rows.slice(0,limit)){
+   if(!originalUuid.test(row.requestId))continue;
+   const item=document.createElement('button');item.type='button';item.className='dashboard-row';item.textContent=requestLabel(row);
+   item.onclick=action(()=>openOriginal(row));area.append(item);
+  }
+  const link=document.createElement('button');link.type='button';link.textContent=linkText;
+  link.onclick=action(async()=>{switchWorkspaceTab(destination);await refresh();});area.append(link);
+ }
+ const p=ownerReadback.pending,u=ownerReadback.unresolved,h=ownerReadback.history;
+ const pending=p?.items??[],unresolved=u?.items??[],releases=releaseRows();
+ const problems=new Set(unresolved.map(r=>r.requestId)),decisions=new Set(pending.map(r=>r.requestId));
+ const work=ownerHistoryRows().filter(r=>['APPROVED','DISPATCHED'].includes(r.state)&&
+   !problems.has(r.requestId)&&!decisions.has(r.requestId));
+ const workIds=new Set(work.map(r=>r.requestId));
+ for(const r of releases)if(!workIds.has(r.requestId)&&!problems.has(r.requestId)&&!decisions.has(r.requestId))work.push(r);
+ panel('dashboard-decisions','Нужно ваше решение',pending,
+  p?'В прочитанной очереди решений нет.':'UNKNOWN · очередь не прочитана.',
+  p?'Загружено '+pending.length+(pending.length>=100?'+ (ограниченная выборка)':''):'Данные недоступны.','pending','Все ожидающие');
+ panel('dashboard-problems','Требуют разбора',unresolved,
+  u&&!u.truncated&&u.total===0?'В прочитанной области инцидентов нет.':'UNKNOWN · полное отсутствие проблем не подтверждено.',
+  u?'Загружено '+unresolved.length+' из '+u.total+(u.truncated?' · часть списка':''):'Данные недоступны.','unresolved','Все инциденты');
+ panel('dashboard-work','В работе и в ожидании',work,
+  'Нет найденных карточек в прочитанной выборке. Это не отсутствие активной доставки.',
+  h?'Последняя страница истории: '+h.items.length+' записей; регистрация не доказывает текущую фазу доставки.':'История недоступна · UNKNOWN.',
+  'releases','Все найденные выпуски');
+}
+function renderDashboardDiscovery(){
+ const box=$('dashboard-discovery');box.replaceChildren();
+ box.hidden=!semanticCaps?.discoveryConfigured;
+ if(box.hidden)return;
+ const title=document.createElement('h3');title.textContent='Проверка PR';box.append(title);
+ box.append(line('Исход',!semanticDiscoveryKnown?'UNKNOWN':semanticDiscoveryAttempt?
+  semanticDiscoveryAttempt.state+' · '+(semanticDiscoveryAttempt.acknowledged?'подтверждён':'нужна сверка'):'Нет сохранённой попытки'));
+ const link=document.createElement('button');link.type='button';link.textContent='Открыть проверку PR';
+ link.onclick=action(async()=>{switchWorkspaceTab('pending');$('request-kind').value='pr';await refresh();});box.append(link);
+}
+function renderReleaseList(){
+ const rows=releaseRows();
+ $('release-coverage').textContent='Найдено '+rows.length+' зарегистрированных выпусков из доступной ограниченной истории; не полный реестр. '+
+  (ownerReadback.history?'История прочитана.':'История UNKNOWN.');
+ // No assertion of current state from a registration alone. Only exact
+ // owning readback can classify a release as completed or active.
+ render(rows);
+}
 async function refresh(){
  if(!csrf||pollBusy||decisionBusy)return;
  pollBusy=true;
+ const session=csrf,active=()=>csrf===session;
  try{
-  // Always check pending, including while the History tab is selected.
-  const pending=await api('/v1/owner/pending');
-  notifyOnNewPending(pending);
-  let unresolved={items:[],total:0,truncated:false};
+  // Independent passive reads; failure of one does not erase another
+  // source or turn unavailable data into a confirmed empty list.
   try{
-   unresolved=await api('/v1/owner/unresolved');
-   $('unresolved-tab').disabled=false;
+   const pending=await api('/v1/owner/pending');
+   if(!active())return;
+   if(!Array.isArray(pending))throw Error('PENDING_UNKNOWN');
+   ownerReadback.pending={items:pending};notifyOnNewPending(pending);
   }catch(err){
-   if(err.httpStatus!==404)throw err;
-   // The immutable legacy OwnerPortal may still serve the same static UI.
-   // Keep Pending/History usable, but do not misreport an empty incident list.
-   $('unresolved-tab').disabled=true;
-   if(tab==='unresolved')status('Разбор инцидентов не поддерживается этой версией Portal.',true);
+   if(!active())return;
+   ownerReadback.pending=null;$('pending-count').textContent=' · ?';$('workspace-pending-count').textContent=' · ?';
+   if(err.httpStatus===403)throw err;
   }
-  $('unresolved-count').textContent=unresolved.total?' · '+unresolved.total:'';
-  const rows=tab==='pending'?pending:tab==='history'?await api('/v1/owner/history'):
-    tab==='unresolved'?unresolved.items:null;
-  if(rows!==null)render(rows);
-  if(unresolved.truncated && tab==='unresolved')status(
-    'Список ограничен 100 записями. Есть ещё блокирующие заявки.',true);
+  try{
+   const unresolved=await api('/v1/owner/unresolved');
+   if(!active())return;
+   if(!Array.isArray(unresolved.items)||!Number.isSafeInteger(unresolved.total)||
+       unresolved.total<unresolved.items.length||typeof unresolved.truncated!=='boolean')throw Error('UNRESOLVED_UNKNOWN');
+   ownerReadback.unresolved=unresolved;$('unresolved-tab').disabled=false;
+   $('unresolved-count').textContent=unresolved.total?' · '+unresolved.total:'';
+  }catch(err){
+   if(!active())return;
+   ownerReadback.unresolved=null;$('unresolved-count').textContent=' · ?';
+   $('unresolved-tab').disabled=err.httpStatus===404;
+   if(err.httpStatus===403)throw err;
+  }
+  if(['dashboard','releases','history'].includes(tab)){
+   try{
+    const history=await api('/v1/owner/history');
+    if(!active())return;
+    if(!Array.isArray(history))throw Error('HISTORY_UNKNOWN');
+    ownerReadback.history={items:history};
+   }catch(err){
+    if(!active())return;
+    ownerReadback.history=null;
+    if(err.httpStatus===403)throw err;
+   }
+  }
+  if(!active())return;
+  $('workspace-freshness').textContent='Очередь: '+(ownerReadback.pending?'прочитана':'UNKNOWN')+
+   ' · инциденты: '+(ownerReadback.unresolved?'прочитаны':'UNKNOWN')+' · '+new Date().toLocaleString('ru-RU');
+  if(tab==='dashboard')renderDashboard();
+  else if(tab==='releases')renderReleaseList();
+  else if(['pending','unresolved','history'].includes(tab)){
+   const value=ownerReadback[tab];
+   render(value?.items??[]);
+   if(!value)status('Список недоступен · UNKNOWN',true);
+  }
+  if(ownerReadback.unresolved?.truncated&&tab==='unresolved')status(
+    'Список ограничен. Есть ещё блокирующие заявки.',true);
   if(selected&&!decisionBusy){
    const id=selected.requestId;
    const current=await api('/v1/owner/requests/'+id);
-   if(selected&&selected.requestId===id&&
+   if(active()&&selected&&selected.requestId===id&&current.requestId===id&&
      (selected.state!==current.state||selected.fingerprint!==current.fingerprint))show(current);
   }
- }catch(err){if(err.httpStatus===403){signedOut('Сессия истекла — войдите снова.');}
+ }catch(err){if(!active())return;if(err.httpStatus===403){signedOut('Сессия истекла — войдите снова.');}
   else status('Нет связи с сервисом: '+err.message,true);
  }finally{pollBusy=false;}
 }
@@ -128,8 +236,61 @@ function lockDetailActions(locked){
   button.disabled=locked||button.dataset.policyDenied==='true';
  }
 }
-function show(row){
- selected=row;const area=$('detail');area.replaceChildren();
+function isRegisteredOriginal(row){
+ return row.request?.service==='release'&&row.request.operation==='merge_and_register'&&
+  row.state==='EXECUTED'&&row.request.params?.classification==='deployment'&&
+  row.request.target==='fortis-approvals'&&row.request.params.repository==='AlexPastukhh/fortis-approvals';
+}
+function isOrdinaryOriginal(row){
+ if(!isRegisteredOriginal(row))return false;
+ const p=row.request.params,targets=p.targets;
+ return Array.isArray(targets)&&[['fortis-gateway','production'],['fortis-registry-pilot','non-production']].every(([id,env])=>
+  targets.some(t=>t?.subject?.repository===p.repository&&t.subject.targetId===id&&t.subject.environment===env));
+}
+function originalAddress(row){
+ return originalUuid.test(row.requestId)?'#'+(isRegisteredOriginal(row)?'release':'request')+'/'+row.requestId:'';
+}
+function setOriginalAddress(hash,push=false){
+ if(!window.location||!window.history||window.location.hash===hash)return;
+ window.history[push?'pushState':'replaceState'](null,'',window.location.pathname+window.location.search+hash);
+}
+async function restoreOriginalAddress(){
+ if(!csrf)return;
+ const hash=window.location?.hash??'',match=/^#(request|release)\/([0-9a-f-]{36})$/.exec(hash);
+ const view=/^#view\/(dashboard|pending|unresolved|history|releases|semantic-registry|providers|powershell|settings)$/.exec(hash);
+ if(view){
+  originalOpenEpoch++;selected=null;$('detail').replaceChildren();
+  switchWorkspaceTab(view[1],true);await refresh();
+  if(view[1]==='semantic-registry'&&semanticCaps)await semanticList();
+  if(view[1]==='providers')await loadProviderInventory();
+  if(view[1]==='powershell')await loadOwnerShell();
+  return;
+ }
+ const n=++originalOpenEpoch,session=csrf;
+ if(!match||!originalUuid.test(match[2])){
+  selected=null;$('detail').replaceChildren();
+  return;
+ }
+ const [_,kind,id]=match;
+ selected=null;switchWorkspaceTab(kind==='release'?'releases':'history',true);
+ if(kind==='release')renderReleaseList();else render(ownerHistoryRows());
+ $('detail').replaceChildren(line('Исходный ID',id),line('Статус','Чтение исходной карточки…'));
+ const current=()=>csrf===session&&originalOpenEpoch===n&&window.location?.hash===hash;
+ try{
+  const row=await api('/v1/owner/requests/'+id);
+  if(!current())return;
+  if(row.requestId!==id||!row.request||(kind==='release'&&!isRegisteredOriginal(row)))throw Error('Исходный объект не подтверждён');
+  show(row,false,true);
+ }catch(e){
+  if(!current())return;
+  if(e.message==='OWNER_SESSION_REQUIRED'){signedOut('Сессия истекла — войдите снова.');return;}
+  $('detail').replaceChildren(line('Исходный ID',id),line('Статус','UNKNOWN · '+e.message));
+ }
+}
+window.addEventListener?.('popstate',()=>restoreOriginalAddress());
+window.addEventListener?.('hashchange',()=>restoreOriginalAddress());
+function show(row,pushAddress=false,autoRead=false){
+ originalOpenEpoch++;setOriginalAddress(originalAddress(row),pushAddress);selected=row;const area=$('detail');area.replaceChildren();
  const h=document.createElement('h2');h.textContent=row.request.service+' · '+row.request.operation;
  area.append(h,line('Состояние',row.state));
  const machinePowerShell=row.request.service==='powershell'&&row.request.operation==='execute';
@@ -207,6 +368,28 @@ function show(row){
   assess.title='Только чтение сохранённых событий и receipts, без запуска операции.';
   assess.onclick=action(()=>assessIncident(row));controls.append(assess);
  }
+ const originalRead=row.request.service==='read-authorization'&&row.request.operation==='approve'&&
+  row.state==='EXECUTED'&&row.result?.readApproved===true&&
+  semanticCaps?.ownerActor===row.actor&&row.request.params?.actor===row.actor&&
+  row.request.params?.query?.service==='registry'&&
+  row.request.params.query.requestId===row.requestId&&row.request.target===semanticCaps.target;
+ if(originalRead){
+  const read=document.createElement('button');read.type='button';
+  read.textContent='Прочитать по исходному разрешению (однократно)';
+  const result=document.createElement('pre');result.setAttribute('role','status');
+  read.onclick=action(async()=>{
+   if(read.disabled||selected!==row)return;
+   const session=csrf;read.disabled=true;
+   try{
+    const out=await api(semanticPrefix+'/read-original',{requestId:row.requestId},true);
+    if(csrf!==session||selected!==row)return;
+    if(out.requestId!==row.requestId||!out.data)throw Error('Исходное чтение не подтверждено');
+    result.textContent='Исходное чтение получено · '+row.requestId+'\n'+JSON.stringify(out.data,null,2);
+   }catch(e){if(csrf===session&&selected===row)result.textContent='Чтение не подтверждено: '+e.message+
+     ' · разрешение могло быть использовано; автоматически повторять нельзя.';}
+  });
+  controls.append(read,result);
+ }
  if(row.state==='APPROVED'){
   const cancel=document.createElement('button');cancel.type='button';
   cancel.textContent='Отменить до выполнения';
@@ -260,12 +443,14 @@ function show(row){
  if(row.request.service==='release'&&row.request.operation==='merge_and_register'&&row.state==='EXECUTED'){
   if(row.request.params?.classification==='no-deployment'){
    area.append(line('Релиз','Зарегистрирован без развёртывания. Windows CHECK не требуется.'));
-  }else if(row.request.target==='fortis-approvals'&&row.request.params?.repository==='AlexPastukhh/fortis-approvals'){
-   ordinaryCheckCard(area,row);
+  }else if(isOrdinaryOriginal(row)){
+   ordinaryCheckCard(area,row,autoRead);
+  }else if(isRegisteredOriginal(row)){
+   area.append(line('Релиз','Регистрация подтверждена; это не парная доставка Gateway/Registry. Проверяйте целевые компоненты в Registry.'));
   }
  }
 }
-function ordinaryCheckCard(area,row){
+function ordinaryCheckCard(area,row,autoRead=false){
  const prefix='/v1/owner/release-handoff',releaseId=row.requestId;
  const panel=document.createElement('section'),title=document.createElement('h3');
  title.textContent='Ordinary CHECK';panel.append(title);
@@ -274,9 +459,40 @@ function ordinaryCheckCard(area,row){
  const checkButton=document.createElement('button');checkButton.type='button';checkButton.textContent='Подтвердить CHECK';checkButton.disabled=true;
  const recoverButton=document.createElement('button');recoverButton.type='button';
  recoverButton.textContent='Уточнить исходное задание без повторного запуска';recoverButton.disabled=true;
- panel.append(detail,refreshButton,checkButton,recoverButton);area.append(panel);
+ const installedArea=document.createElement('div');installedArea.setAttribute('role','status');
+ installedArea.textContent='Installed сейчас: UNKNOWN · требуется отдельное чтение Registry.';
+ panel.append(detail,refreshButton,checkButton,recoverButton,installedArea);area.append(panel);
  let revision=0,job=null,recovery=null,busy=false,uncertain=false,phase=null,heldContinuation=null;
- const current=n=>selected===row&&panel.isConnected&&n===revision;
+ const session=csrf;
+ const current=n=>csrf===session&&selected===row&&panel.isConnected&&n===revision;
+ async function readInstalled(n){
+  installedArea.replaceChildren(line('Installed сейчас','UNKNOWN · чтение Registry'));
+  const subjects=(row.request.params.targets??[]).map(t=>t.subject);
+  const caps=semanticCaps;
+  if(!caps||caps.repository!==row.request.params.repository||!subjects.length||
+    subjects.some(x=>x?.repository!==caps.repository||!x.targetId||!x.environment)){
+   installedArea.replaceChildren(line('Installed сейчас','UNKNOWN · точный Registry scope недоступен'));return;
+  }
+  const lines=[];
+  for(const subject of subjects){
+   if(!current(n))return;
+   const label=subject.targetId+' · '+subject.environment;
+   try{
+    if(semanticCaps!==caps)throw Error('Контекст Registry изменился');
+    const q=semanticRequest('get_component',{subject});
+    const response=await api(semanticPrefix+'/read-passive',q,true),snapshot=response.data,c=snapshot?.data;
+    if(response.state||response.requestId!==q.requestId||!c?.subject||
+       semanticSubjectKey(c.subject)!==semanticSubjectKey(subject)||
+       !Number.isSafeInteger(snapshot.snapshotRevision))throw Error('Снимок не подтверждён');
+    const i=c.installed,verified=i?.validity==='LAST_ACCEPTED_TECHNICAL_OBSERVATION';
+    lines.push(line(label,(verified?i.source.sourceSha:'UNKNOWN')+' · снимок Registry '+snapshot.snapshotRevision+
+      (verified?' · последнее принятое наблюдение '+semanticDate(i.observedAt):'')+
+      ' · Desired '+(c.desired?.source?.sourceSha??'UNKNOWN')));
+   }catch(e){lines.push(line(label,'UNKNOWN · '+e.message));}
+  }
+  if(current(n)&&semanticCaps===caps)installedArea.replaceChildren(line('Installed сейчас',
+   'Отдельные принятые наблюдения Registry; не проверка runtime и не квитанция этого выпуска.'),...lines);
+ }
  function offerPhase(ready){
     if(ready.phaseApproval&&ready.phaseApproval.state!=='AUTHORIZED'){
      const decision=ready.phaseApproval;phase=decision.nextPhase;
@@ -324,7 +540,7 @@ function ordinaryCheckCard(area,row){
     }else if(saved.state==='CHECK_SEALED'){
      const delivery=saved.deliveryOutcome;
      if(delivery?.phase==='NORMAL'&&delivery.completionDigest){
-      detail.textContent='NORMAL · Исходная доставка и Registry receipts подтверждены.';
+      detail.textContent='Исторический NORMAL · Исходная доставка и Registry receipts подтверждены.';
      }else if(delivery?.phase==='RETURNED_RECOVERY_HOLD'){
       detail.textContent='RETURNED · Исходный runtime восстановлен; RECOVERY_HOLD сохранён. Не Installed, требуется разрешение удержаний.';
      }else if(delivery?.unused){
@@ -413,6 +629,7 @@ function ordinaryCheckCard(area,row){
     }
    }
   }catch(e){if(current(n))detail.textContent='Статус недоступен / UNKNOWN: '+e.message;}
+  finally{if(current(n))await readInstalled(n);}
  }
  refreshButton.onclick=action(async()=>{if(!busy)await read();});
  recoverButton.onclick=action(async()=>{
@@ -438,6 +655,7 @@ function ordinaryCheckCard(area,row){
   }catch(e){if(current(n))detail.textContent='Ответ не подтверждён: '+e.message;}
   finally{busy=false;refreshButton.disabled=false;if(current(n))await read();}
  });
+ if(autoRead)void read();
 }
 function decisionMessage(result){
  const id=result.requestId;
@@ -597,16 +815,27 @@ $('show-enroll').onclick=()=>{$('registration').hidden=!$('registration').hidden
 $('enroll').onsubmit=action(async()=>{const begin=await api('/v1/enroll/begin',{invitation:$('invitation').value});
  const response=await ceremony(begin,true);await api('/v1/enroll/finish',{ceremonyId:begin.ceremonyId,response});
  $('invitation').value='';$('registration').hidden=true;status('Ключ зарегистрирован. Теперь войдите.');});
-function switchWorkspaceTab(which){
+function switchWorkspaceTab(which,preserveAddress=false){
+ if(!preserveAddress){originalOpenEpoch++;setOriginalAddress('#view/'+which,true);selected=null;$('detail').replaceChildren();}
  if(which!=='providers'){resetLocalDenyPanel();resetUnifiedPolicyPanel();}
  tab=which;
- $('approval-view').hidden=['powershell','providers','semantic-registry'].includes(which);
+ const requests=['pending','unresolved','history'].includes(which);
+ $('approval-view').hidden=!requests&&which!=='releases';
+ $('request-navigation').hidden=!requests;
+ $('release-navigation').hidden=which!=='releases';
+ $('dashboard-view').hidden=which!=='dashboard';
+ $('settings-view').hidden=which!=='settings';
+ $('discovery-workspace').hidden=!requests;
  $('semantic-registry-view').hidden=which!=='semantic-registry';
  $('powershell-view').hidden=which!=='powershell';
  $('providers-view').hidden=which!=='providers';
- for(const id of ['pending','unresolved','history','powershell','providers','semantic-registry']){
-  $(''+id+'-tab').setAttribute('aria-pressed',String(which===id));
- }
+ for(const id of ['dashboard','pending','unresolved','history','releases','powershell','providers','semantic-registry','settings'])
+  $(id+'-tab').setAttribute('aria-pressed',String(which===id));
+ $('requests-tab').setAttribute('aria-pressed',String(requests));
+ $('management-menu').setAttribute('data-active',String(['providers','powershell','settings'].includes(which)));
+ if(!['providers','powershell','settings'].includes(which))$('management-menu').open=false;
+ if(which==='dashboard')renderDashboard();
+ if(which==='releases')renderReleaseList();
 }
 async function loadOwnerShell(){
  const caps=await api('/v1/owner/powershell/capabilities');
@@ -642,6 +871,11 @@ async function ownerPowerShellExecute(){
   throw err;
  }finally{shellBusy=false;$('powershell-execute').disabled=!shellConfigured;}
 }
+$('dashboard-tab').onclick=action(async()=>{switchWorkspaceTab('dashboard');await refresh();});
+$('requests-tab').onclick=action(async()=>{switchWorkspaceTab('pending');await refresh();});
+$('releases-tab').onclick=action(async()=>{switchWorkspaceTab('releases');await refresh();});
+$('settings-tab').onclick=action(()=>switchWorkspaceTab('settings'));
+$('request-kind').onchange=()=>{if(['pending','unresolved','history'].includes(tab))render(ownerReadback[tab]?.items??[]);};
 $('pending-tab').onclick=action(async()=>{switchWorkspaceTab('pending');selected=null;$('detail').replaceChildren();await refresh();});
 $('history-tab').onclick=action(async()=>{switchWorkspaceTab('history');selected=null;$('detail').replaceChildren();await refresh();});
 $('unresolved-tab').onclick=action(async()=>{switchWorkspaceTab('unresolved');selected=null;$('detail').replaceChildren();await refresh();});
@@ -1396,8 +1630,11 @@ $('registry-refresh').onclick=action(loadRegistryFunctional);
 // Live semantic panel: no mock data, no calculated deployment status.
 const semanticPrefix='/v1/owner/registry/semantic';
 let semanticCaps=null,semanticRows=[],semanticSelected=new Map(),semanticBusy=false,semanticEpoch=0;
+let semanticDiscoveryRun=null,semanticDiscoveryAttempt=null,semanticDiscoveryKnown=false;
+let semanticDiscoveryUnconfirmed=false,semanticDiscoveryExpected=null;
 let semanticCursor=null,semanticView='list_components',semanticUnknown=null,semanticCatalog=null,semanticListed=false,semanticPagePin=null;
 const semanticPendingReads=new Map();
+let semanticReadChoice=null,semanticReadBusy=false,semanticApprovedRead=null;
 let semanticChecks=[],semanticRowActions=[];
 let semanticDraft=null,semanticPreview=null,semanticHistoryEpoch=0,semanticPlanVisible=false;
 function invalidateSemanticPlan(){
@@ -1418,14 +1655,34 @@ function closeSemanticDraft(){
  $('semantic-submit-preview').hidden=true;$('semantic-report-confirm').hidden=false;
 }
 function resetSemanticRegistry(){
- semanticEpoch++;semanticHistoryEpoch++;semanticPlanVisible=false;semanticCaps=null;semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPendingReads.clear();semanticCatalog=null;semanticPagePin=null;semanticListed=false;closeSemanticDraft();semanticSummary();
+ semanticEpoch++;semanticHistoryEpoch++;semanticPlanVisible=false;semanticCaps=null;semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPendingReads.clear();semanticReadChoice=null;semanticApprovedRead=null;semanticCatalog=null;semanticPagePin=null;semanticListed=false;closeSemanticDraft();semanticSummary();
  $('semantic-registry-tab').hidden=true;$('semantic-registry-rows').replaceChildren();
  $('semantic-registry-result').textContent='';$('semantic-report-form').hidden=true;
+ semanticDiscoveryKnown=false;semanticDiscoveryAttempt=null;
  resetDiscoveryPresentation();
  semanticControls();
 }
 function semanticControls(){
  const ready=!!semanticCaps&&!semanticBusy&&!semanticUnknown&&semanticSelected.size>0;
+ const discovery=!!semanticCaps?.discoveryConfigured;
+ const needsReadback=semanticDiscoveryUnconfirmed||!semanticDiscoveryKnown||
+  (semanticDiscoveryAttempt!==null&&!semanticDiscoveryAttempt.acknowledged);
+ $('semantic-discover').hidden=!discovery;
+ $('semantic-discover').disabled=!discovery||!!semanticDiscoveryRun||needsReadback;
+ $('semantic-discovery-observe').hidden=!discovery;
+ $('semantic-discovery-observe').disabled=!!semanticDiscoveryRun;
+ $('semantic-discovery-readback').hidden=!discovery||!needsReadback;
+ $('semantic-discovery-readback').disabled=!!semanticDiscoveryRun;
+ $('semantic-discovery-cancel').hidden=!discovery||!semanticDiscoveryKnown||
+  semanticDiscoveryAttempt?.state!=='RESERVED';
+ $('semantic-discovery-cancel').disabled=!!semanticDiscoveryRun;
+ $('semantic-discovery-coverage').hidden=!discovery;
+ const attempt=$('semantic-discovery-attempt');
+ attempt.hidden=!discovery;
+ attempt.textContent=!semanticDiscoveryKnown?'Исход проверки PR не прочитан.':
+  semanticDiscoveryAttempt===null?'Проверок PR пока нет.':
+  'Проверка '+semanticDiscoveryAttempt.requestId+' · '+semanticDiscoveryAttempt.state+
+   (semanticDiscoveryAttempt.acknowledged?' · исход подтверждён':' · требуется сверка исхода');
  const rows=[...semanticSelected.values()];
  $('semantic-plan').disabled=!ready||rows.some(r=>!r.desired);
  $('semantic-begin').disabled=!ready||rows.some(r=>!r.desired||r.activeAttempt||r.incidentStatus||r.maintenanceProfile?.beginRequired||r.maintenanceProfile?.stateFreeze);
@@ -1438,7 +1695,24 @@ function semanticControls(){
  $('semantic-next').hidden=!semanticCursor;$('semantic-next').disabled=semanticBusy;
  $('semantic-board').disabled=!semanticCaps||semanticBusy;$('semantic-active').disabled=!semanticCaps||semanticBusy;
  $('semantic-maintenance').disabled=!semanticCaps||semanticBusy;$('semantic-filter').disabled=!semanticCaps;
- for(const {button,row,report} of semanticRowActions)button.disabled=!semanticCaps||semanticBusy||!!semanticUnknown||!semanticCanDraft(row,report);
+ for(const {button,row,report} of semanticRowActions)button.disabled=!semanticCaps||semanticBusy||!!semanticUnknown||!semanticCanDraft(row,report); renderSemanticReadChoice();
+ $('workspace-scope').textContent=semanticCaps?'Registry · '+semanticCaps.repository+' · '+semanticCaps.target:
+  'Область Registry: недоступна / UNKNOWN.';
+ renderDashboardDiscovery();
+}
+function semanticReadChoiceCurrent(choice){
+ return !!choice&&csrf===choice.session&&semanticCaps?.target===choice.target&&
+  semanticEpoch===choice.epoch&&semanticHistoryEpoch===choice.historyEpoch&&choice.current();
+}
+function renderSemanticReadChoice(){
+ const choice=semanticReadChoice,active=semanticReadChoiceCurrent(choice);
+ $('semantic-read-consent').hidden=!active;
+ $('semantic-read-consent-submit').disabled=!active||semanticReadBusy;
+ if(!active)return;
+ const pending=semanticPendingReads.has(choice.key);
+ $('semantic-read-consent-detail').textContent=(pending?'Исходное чтение: ':'Для чтения требуется отдельное решение: ')+
+  choice.q.operation+' · '+JSON.stringify(choice.q.params)+' · '+choice.q.requestId;
+ $('semantic-read-consent-submit').textContent=pending?'Прочитать по исходному разрешению':'Запросить разрешение на это чтение';
 }
 function semanticRequest(operation,params,service='registry'){
  return {requestId:crypto.randomUUID(),service,operation,target:semanticCaps.target,params,reason:'Owner Portal'};
@@ -1487,17 +1761,171 @@ async function loadSemanticRegistry(){
   if(semanticCaps&&(semanticCaps.repository!==caps.repository||semanticCaps.target!==caps.target)){resetSemanticRegistry();epoch=semanticEpoch;}
   semanticCaps=caps;$('semantic-registry-tab').hidden=false;
   if(!semanticListed)$('semantic-registry-status').textContent='Данные не загружены.';semanticControls();
-  if(caps.discoveryConfigured){
-   resetDiscoveryPresentation();
-   try{const rows=await api(semanticPrefix+'/discover',{},true);
-    if(csrf!==session||epoch!==semanticEpoch)return;
-    showDiscoveryStatus(rows,caps.repository);await refresh();}
-   catch(err){if(csrf===session&&epoch===semanticEpoch){
-    discoveryPresentationError('Обнаружение PR недоступно: '+err.message);
-   }}
-  }else resetDiscoveryPresentation();
+  // Loading or refreshing the Board must not create or settle requests.
+  if(!caps.discoveryConfigured){semanticDiscoveryKnown=false;semanticDiscoveryAttempt=null;resetDiscoveryPresentation();}
+  else if(!semanticDiscoveryRun){
+   semanticDiscoveryKnown=false;semanticControls();
+   try{
+    const attempt=await readDiscoveryAttempt();
+    if(csrf===session&&epoch===semanticEpoch&&!semanticDiscoveryRun){
+     semanticDiscoveryAttempt=attempt;semanticDiscoveryKnown=true;
+     if(!semanticDiscoveryUnconfirmed){
+      if(attempt?.acknowledged)renderDiscoveryOutcome(attempt,caps.repository);
+      else resetDiscoveryPresentation();
+     }
+    }
+   }catch(_err){
+    // A failed status read cannot enable a new scan. Board stays available.
+    if(csrf===session&&epoch===semanticEpoch&&!semanticDiscoveryRun)semanticDiscoveryKnown=false;
+   }
+  }
+  semanticControls();
  }catch(err){if(csrf===session&&epoch===semanticEpoch)semanticUnavailable(
   err.httpStatus===403&&err.message==='POLICY_DENIED'?'Registry · DENY (POLICY_DENIED)':'Registry недоступен · UNKNOWN');}
+}
+const discoveryTerminal=new Set(['COMPLETE','NO_EFFECT','CANCELLED']);
+function discoveryAttempt(value){
+ if(!value||!Object.prototype.hasOwnProperty.call(value,'attempt'))throw Error('DISCOVERY_STATUS_UNKNOWN');
+ const row=value.attempt;
+ if(row===null)return null;
+ const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+ if(!row||!uuid.test(row.requestId)||(row.previous!==null&&!uuid.test(row.previous))||
+  !['RESERVED','RUNNING','COMPLETE','NO_EFFECT','CANCELLED','UNKNOWN'].includes(row.state)||
+  !/^[0-9a-f]{64}$/.test(row.digest)||typeof row.acknowledged!=='boolean'||
+  (row.acknowledged&&!discoveryTerminal.has(row.state))||
+  !Array.isArray(row.mutations)||row.mutations.length>240||
+  row.mutations.some(m=>!m||!['SUBMIT','SETTLE'].includes(m.kind)||!uuid.test(m.requestId))||
+  (row.state==='COMPLETE'&&(!Array.isArray(row.result)||row.result.length>220))||
+  (row.state==='NO_EFFECT'&&(!row.result||typeof row.result.code!=='string'))||
+  (!['COMPLETE','NO_EFFECT'].includes(row.state)&&row.result!==null))throw Error('DISCOVERY_STATUS_UNKNOWN');
+ return row;
+}
+async function readDiscoveryAttempt(id=null){
+ return discoveryAttempt(await api(semanticPrefix+'/discover-status'+(id?'/'+id:'')));
+}
+function discoveryScope(){
+ return {session:csrf,repository:semanticCaps.repository,target:semanticCaps.target};
+}
+function currentDiscovery(run){
+ return semanticDiscoveryRun===run&&csrf===run.session&&semanticCaps?.discoveryConfigured&&
+  semanticCaps.repository===run.repository&&semanticCaps.target===run.target;
+}
+function sameDiscoveryScope(a,b){
+ return a&&b&&a.session===b.session&&a.repository===b.repository&&a.target===b.target;
+}
+async function readDiscoveryQueues(run){
+ // Do not use refresh(): it may skip because of polling or swallow errors.
+ // Pending is a bounded first page (100), not an inventory/absence proof.
+ // Original durable outcome + digest, not queue coverage, admits ACK.
+ const pending=await api('/v1/owner/pending');
+ const unresolved=await api('/v1/owner/unresolved');
+ if(!Array.isArray(pending)||!unresolved||!Array.isArray(unresolved.items)||
+    !Number.isSafeInteger(unresolved.total)||unresolved.total!==unresolved.items.length||
+    unresolved.truncated!==false)throw Error('DISCOVERY_QUEUES_UNKNOWN');
+ if(!currentDiscovery(run))throw Error('DISCOVERY_SCOPE_CHANGED');
+ ownerReadback.pending={items:pending};ownerReadback.unresolved=unresolved;
+ notifyOnNewPending(pending);
+ $('unresolved-count').textContent=unresolved.total?' · '+unresolved.total:'';
+ if(tab==='dashboard')renderDashboard();
+ if(!decisionBusy&&tab==='pending')render(pending);
+ if(!decisionBusy&&tab==='unresolved')render(unresolved.items);
+}
+async function confirmDiscoveryOutcome(run){
+ // An exact durable outcome, not the contents of the general queues,
+ // is the owning readback. Only then may an ACK permit the next scan.
+ const row=await readDiscoveryAttempt();
+ if(!currentDiscovery(run))throw Error('DISCOVERY_SCOPE_CHANGED');
+ const expected=semanticDiscoveryExpected;
+ if(sameDiscoveryScope(expected,run)&&expected.prepareConfirmed&&row?.requestId!==expected.id){
+  const original=await readDiscoveryAttempt(expected.id);
+  if(!currentDiscovery(run)||!original?.acknowledged||original.requestId!==expected.id||
+      !discoveryTerminal.has(original.state))throw Error('DISCOVERY_ORIGINAL_REQUIRED');
+ }
+ semanticDiscoveryAttempt=row;semanticDiscoveryKnown=true;
+ if(row&&!discoveryTerminal.has(row.state)){
+  semanticDiscoveryUnconfirmed=true;
+  discoveryPresentationError(row.state==='RESERVED'?
+   'Проверка зарезервирована, но ещё не начата. Можно явно отменить резерв.':
+   'Исход проверки PR не подтверждён. Новая проверка запрещена.');
+  return;
+ }
+ await readDiscoveryQueues(run);
+ if(row&&!row.acknowledged){
+  const ack=discoveryAttempt(await api(semanticPrefix+'/discover-ack',
+    {requestId:row.requestId,digest:row.digest},true));
+  if(!currentDiscovery(run)||!ack?.acknowledged||ack.requestId!==row.requestId||ack.digest!==row.digest)
+   throw Error('DISCOVERY_ACK_UNKNOWN');
+  semanticDiscoveryAttempt=ack;
+ }
+ if(!currentDiscovery(run))throw Error('DISCOVERY_SCOPE_CHANGED');
+ semanticDiscoveryUnconfirmed=false;semanticDiscoveryExpected=null;
+ renderDiscoveryOutcome(row,run.repository);
+}
+function renderDiscoveryOutcome(row,repository){
+ if(row?.state==='COMPLETE')showDiscoveryStatus(row.result,repository);
+ else if(row?.state==='NO_EFFECT'){
+  const d=row.result;
+  discoveryPresentationError('Исход подтверждён: без изменений · '+(d.stage?d.stage+' · ':'')+
+   d.code+(Number.isInteger(d.number)?' · PR #'+d.number:''));
+ }else resetDiscoveryPresentation();
+}
+function discoveryError(run,err){
+ if(!currentDiscovery(run))return;
+ // Re-read exact server state explicitly; never infer absence from HTTP,
+ // an empty queue, or an unavailable refresh.
+ semanticDiscoveryUnconfirmed=true;semanticDiscoveryKnown=false;
+ const d=err.discoveryDiagnostic;
+ const detail=d&&typeof d.stage==='string'&&typeof d.code==='string'?
+  ' · '+d.stage+' · '+d.code+(Number.isInteger(d.number)?' · PR #'+d.number:''):'';
+ discoveryPresentationError('Обнаружение PR недоступно: '+err.message+detail+
+  ' · Проверьте исходную попытку. Новая проверка запрещена.');
+}
+async function discoverSemanticPRs(){
+ if(!csrf||!semanticCaps?.discoveryConfigured||semanticDiscoveryRun||!semanticDiscoveryKnown||
+    semanticDiscoveryUnconfirmed||(semanticDiscoveryAttempt&&!semanticDiscoveryAttempt.acknowledged))return;
+ const run={...discoveryScope(),id:crypto.randomUUID(),previous:semanticDiscoveryAttempt?.requestId??null,
+  prepareConfirmed:false};
+ semanticDiscoveryRun=run;semanticDiscoveryExpected=run;semanticDiscoveryUnconfirmed=true;
+ semanticDiscoveryKnown=false;semanticControls();resetDiscoveryPresentation();
+ try{
+  const reserved=discoveryAttempt(await api(semanticPrefix+'/discover-prepare',
+    {requestId:run.id,previous:run.previous},true));
+  if(!currentDiscovery(run)||reserved?.requestId!==run.id||reserved.previous!==run.previous||
+      reserved.state!=='RESERVED'||reserved.acknowledged)throw Error('DISCOVERY_RESERVATION_UNKNOWN');
+  run.prepareConfirmed=true;
+  await api(semanticPrefix+'/discover',{requestId:run.id},true);
+  await confirmDiscoveryOutcome(run);
+ }catch(err){discoveryError(run,err);}
+ finally{if(semanticDiscoveryRun===run){semanticDiscoveryRun=null;semanticControls();}}
+}
+async function observeDiscovery(){
+ if(!csrf||!semanticCaps?.discoveryConfigured||semanticDiscoveryRun)return;
+ const run=discoveryScope();semanticDiscoveryRun=run;semanticControls();
+ try{
+  const row=await readDiscoveryAttempt();
+  if(!currentDiscovery(run))return;
+  semanticDiscoveryAttempt=row;semanticDiscoveryKnown=true;
+  // Observing a terminal result never sends ACK or lifts a local unknown
+  // fence. A separate explicit reconciliation can do that.
+  if(row?.state==='COMPLETE'||row?.state==='NO_EFFECT')renderDiscoveryOutcome(row,run.repository);
+ }catch(err){discoveryError(run,err);}
+ finally{if(semanticDiscoveryRun===run){semanticDiscoveryRun=null;semanticControls();}}
+}
+async function reconcileDiscovery(cancel=false){
+ if(!csrf||!semanticCaps?.discoveryConfigured||semanticDiscoveryRun)return;
+ if(cancel&&(!semanticDiscoveryKnown||semanticDiscoveryAttempt?.state!=='RESERVED'))return;
+ const run=discoveryScope(),original=semanticDiscoveryAttempt;
+ semanticDiscoveryRun=run;semanticDiscoveryUnconfirmed=true;semanticControls();
+ try{
+  if(cancel){
+   const result=discoveryAttempt(await api(semanticPrefix+'/discover-cancel',
+     {requestId:original.requestId},true));
+   if(!currentDiscovery(run)||result?.requestId!==original.requestId||result.state!=='CANCELLED')
+    throw Error('DISCOVERY_CANCELLATION_UNKNOWN');
+  }
+  await confirmDiscoveryOutcome(run);
+ }catch(err){discoveryError(run,err);}
+ finally{if(semanticDiscoveryRun===run){semanticDiscoveryRun=null;semanticControls();}}
 }
 function semanticText(parent,tag,text){const node=document.createElement(tag);node.textContent=String(text??'UNKNOWN');parent.append(node);return node;}
 function semanticDate(value){
@@ -1518,7 +1946,7 @@ function semanticMaintenance(parent,profile,digest){
  if(/^[0-9a-f]{64}$/.test(digest??''))details.append(line('Версия ограничений',digest));
 }
 function semanticUnknownRow(row){
- return !['QUEUED','DEPLOYED','IN_PROGRESS'].includes(row.planningState)||!!row.incidentStatus;
+ return row.installed?.validity!=='LAST_ACCEPTED_TECHNICAL_OBSERVATION'||!['QUEUED','DEPLOYED','IN_PROGRESS'].includes(row.planningState)||!!row.incidentStatus;
 }
 function semanticActionable(row){
  return row.deployable&&(row.planningState!=='DEPLOYED'||!!row.incidentStatus||!!row.activeAttempt||
@@ -1598,26 +2026,63 @@ function semanticRender(){
  }
  semanticControls();
 }
-async function semanticRead(operation,params,current=()=>true){
+async function semanticRead(operation,params,current=()=>true,retry=null){
  if(!semanticCaps)throw Error('Registry недоступен · UNKNOWN');
- const key=JSON.stringify([operation,params,semanticCaps.target]);
- const q=semanticPendingReads.get(key)??semanticRequest(operation,params),session=csrf;
- const response=await api(semanticPrefix+'/read',q,true);
- if(csrf!==session)throw Error('Сессия изменена');
- if(response.state){
-  if(response.state==='PENDING'||response.state==='APPROVED')semanticPendingReads.set(key,q);
-  else semanticPendingReads.delete(key);
-  if(current())$('semantic-registry-result').textContent=response.state+' · '+q.requestId+' · подтверждение через очередь; повторите исходный READ после одобрения.';
-  throw Error('READ не выполнен: '+response.state+'; данные не получены.');}
- semanticPendingReads.delete(key);
- return response.data;
+ const key=JSON.stringify([operation,params,semanticCaps.target]),session=csrf;
+ // Only a freshly explicit original read may feed the same rendering path.
+ // This value is consumed once and never triggers a second provider read.
+ const approved=semanticApprovedRead;semanticApprovedRead=null;
+ if(approved){
+  if(approved.key!==key||approved.session!==session)throw Error('Исходное чтение относится к другому контексту');
+  return approved.data;
+ }
+ semanticReadChoice=null;renderSemanticReadChoice();
+ const q=semanticPendingReads.get(key)??semanticRequest(operation,params);
+ const epoch=semanticEpoch,historyEpoch=semanticHistoryEpoch,target=semanticCaps.target;
+ try{
+  const response=await api(semanticPrefix+'/read-passive',q,true);
+  if(csrf!==session||epoch!==semanticEpoch||historyEpoch!==semanticHistoryEpoch||!current())throw Error('Контекст чтения изменился');
+  if(response.state||!response.data)throw Error('Пассивное чтение не подтверждено');
+  return response.data;
+ }catch(err){
+  if(err.httpStatus===403&&err.message==='READ_APPROVAL_REQUIRED'&&retry&&
+    csrf===session&&epoch===semanticEpoch&&historyEpoch===semanticHistoryEpoch&&current()){
+   semanticReadChoice={key,q,session,epoch,historyEpoch,target,current,retry};
+   renderSemanticReadChoice();
+  }
+  throw err;
+ }
+}
+async function explicitSemanticRead(){
+ const choice=semanticReadChoice;
+ if(!semanticReadChoiceCurrent(choice)||semanticReadBusy||semanticBusy)return;
+ semanticReadBusy=true;renderSemanticReadChoice();
+ // Preserve original UUID even if the request ACK is lost. No automatic
+ // /read calls, including after approval, refresh or navigation.
+ semanticPendingReads.set(choice.key,choice.q);
+ try{
+  const response=await api(semanticPrefix+'/read',choice.q,true);
+  if(!semanticReadChoiceCurrent(choice))return;
+  if(response.requestId!==choice.q.requestId)throw Error('Исходное чтение не подтверждено');
+  if(response.state){
+   $('semantic-registry-result').textContent=response.state+' · '+choice.q.requestId+
+    ' · решение в очереди; затем явно прочитайте по исходному разрешению.';
+   return;
+  }
+  if(!response.data)throw Error('Исходное чтение не подтверждено');
+  semanticPendingReads.delete(choice.key);semanticReadChoice=null;
+  semanticApprovedRead={key:choice.key,session:choice.session,data:response.data};
+  try{await choice.retry();}finally{semanticApprovedRead=null;}
+ }finally{semanticReadBusy=false;renderSemanticReadChoice();}
 }
 async function semanticList(append=false){
  if(!semanticCaps||semanticBusy)return;
  const session=csrf,epoch=++semanticEpoch;semanticHistoryEpoch++;closeSemanticDraft();semanticBusy=true;semanticControls();
  if(!append){invalidateSemanticPlan();semanticRows=[];semanticCursor=null;semanticPagePin=null;semanticListed=false;semanticSelected.clear();semanticRowActions=[];$('semantic-registry-rows').replaceChildren();semanticSummary();}
  try{
-  const data=await semanticRead(semanticView,{repository:semanticCaps.repository,page:{limit:20,cursor:append?semanticCursor:null}});
+  const view=semanticView;
+  const data=await semanticRead(view,{repository:semanticCaps.repository,page:{limit:20,cursor:append?semanticCursor:null}},
+    ()=>csrf===session&&epoch===semanticEpoch&&semanticView===view,()=>semanticList(append));
   if(csrf!==session||epoch!==semanticEpoch)return;
   const pin=semanticSnapshotPin(data);
   if(append&&(pin!==semanticPagePin||!data.instanceId||!Number.isSafeInteger(data.snapshotRevision)||!data.eventDigest))throw Error('Снимок Registry изменился; обновите список.');
@@ -1627,8 +2092,15 @@ async function semanticList(append=false){
   semanticRows.push(...data.data.items);semanticCursor=data.data.nextCursor;semanticCatalog=data.catalogSha256;semanticListed=true;
   $('semantic-registry-status').textContent='Ревизия '+data.snapshotRevision+' · '+(data.runtimeAdmissionAllowed?'':'локальная проекция, допуск не подтверждён');
   semanticRender();
- }catch(err){if(csrf===session&&epoch===semanticEpoch){invalidateSemanticPlan();semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPagePin=null;semanticListed=false;semanticSummary();
-  $('semantic-registry-rows').replaceChildren();$('semantic-registry-status').textContent=err.message+' · состояние неизвестно';}}
+ }catch(err){if(csrf===session&&epoch===semanticEpoch){
+  if(append&&err.httpStatus===403&&err.message==='READ_APPROVAL_REQUIRED'){
+   // Keep the exact loaded prefix/cursor for an explicitly authorized page.
+   $('semantic-registry-status').textContent='Следующая страница требует отдельного разрешения; показана загруженная часть.';
+  }else{
+   invalidateSemanticPlan();semanticRows=[];semanticSelected.clear();semanticChecks=[];semanticRowActions=[];semanticCursor=null;semanticPagePin=null;semanticListed=false;semanticSummary();
+   $('semantic-registry-rows').replaceChildren();$('semantic-registry-status').textContent=err.message+' · состояние неизвестно';
+  }
+ }}
  finally{semanticBusy=false;semanticControls();}
 }
 async function semanticHistory(row){
@@ -1636,7 +2108,7 @@ async function semanticHistory(row){
  const box=$('semantic-registry-result');box.replaceChildren();
  const epoch=++semanticHistoryEpoch,session=csrf;
  const current=()=>epoch===semanticHistoryEpoch&&csrf===session;
- const component=await semanticRead('get_component',{subject:row.subject});
+ const component=await semanticRead('get_component',{subject:row.subject},current,()=>semanticHistory(row));
  if(!current())return;
  semanticText(box,'h3',row.subject.targetId+' · '+row.subject.environment);
  const c=component.data;
@@ -1647,7 +2119,7 @@ async function semanticHistory(row){
  semanticText(box,'h4','История компонента');
  let historyDigest=null;
  async function page(cursor){
-  const data=await semanticRead('list_history',{subject:row.subject,page:{limit:20,cursor}});
+  const data=await semanticRead('list_history',{subject:row.subject,page:{limit:20,cursor}},current,()=>page(cursor));
   if(!current())return;
   if(historyDigest!==null&&historyDigest!==data.eventDigest)throw Error('История изменилась. Откройте компонент заново.');
   historyDigest=data.eventDigest;
@@ -1779,7 +2251,7 @@ async function semanticPlan(){
  semanticPlanVisible=true;$('semantic-registry-result').replaceChildren();
  const current=()=>epoch===semanticHistoryEpoch&&session===csrf&&snapshot===semanticPagePin&&
     selection===semanticPlanItemsPin(semanticItems().map(r=>({subject:r.subject,source:r.desired?.source})));
- let data;try{data=await semanticRead('plan_batch',{items},current);}catch(err){if(!current())return;throw err;}
+ let data;try{data=await semanticRead('plan_batch',{items},current,semanticPlan);}catch(err){if(!current())return;throw err;}
  if(!current())return;
  const plan=data.data,box=$('semantic-registry-result');
  if(!data.instanceId||!Number.isSafeInteger(data.snapshotRevision)||!data.eventDigest||
@@ -1841,6 +2313,11 @@ async function semanticSubmit(){
  // Failure of a subsequent refresh is not failure of an acknowledged submit.
  await refresh();await semanticList();
 }
+$('semantic-discover').onclick=action(discoverSemanticPRs);
+$('semantic-discovery-observe').onclick=action(observeDiscovery);
+$('semantic-read-consent-submit').onclick=action(explicitSemanticRead);
+$('semantic-discovery-readback').onclick=action(()=>reconcileDiscovery());
+$('semantic-discovery-cancel').onclick=action(()=>reconcileDiscovery(true));
 $('semantic-registry-tab').onclick=action(async()=>{switchWorkspaceTab('semantic-registry');await semanticList();});
 $('semantic-board').onclick=action(async()=>{if(semanticBusy)return;semanticView='list_components';await semanticList();});
 $('semantic-active').onclick=action(async()=>{if(semanticBusy)return;semanticView='list_active_releases';await semanticList();});
@@ -1852,11 +2329,12 @@ $('semantic-select-all').onclick=action(()=>{
 });
 $('semantic-clear-selection').onclick=()=>{invalidateSemanticPlan();semanticSelected.clear();for(const check of semanticChecks)check.checked=false;closeSemanticDraft();semanticControls();};
 $('semantic-next').onclick=action(()=>semanticList(true));
-$('semantic-maintenance').onclick=action(async()=>{
+async function semanticReadMaintenance(){
  if(!semanticCaps)return;semanticPlanVisible=false;
  const epoch=++semanticHistoryEpoch,session=csrf;
  const box=$('semantic-registry-result');box.replaceChildren();
- const response=await semanticRead('get_maintenance_status',{repository:semanticCaps.repository});
+ const response=await semanticRead('get_maintenance_status',{repository:semanticCaps.repository},
+  ()=>epoch===semanticHistoryEpoch&&session===csrf,semanticReadMaintenance);
  if(epoch!==semanticHistoryEpoch||session!==csrf)return;
  const status=response.data;
  box.append(line('Состояние',status.status),line('State Freeze',status.stateFreeze===null?'Неизвестно':status.stateFreeze?'Активен':'Нет'));
@@ -1868,7 +2346,8 @@ $('semantic-maintenance').onclick=action(async()=>{
   box.append(line('Окно',hold.attemptId),line('Источник',hold.source.sourceSha));
   semanticMaintenance(box,hold.maintenance,null);
  }
-});
+}
+$('semantic-maintenance').onclick=action(semanticReadMaintenance);
 $('semantic-plan').onclick=action(semanticPlan);
 $('semantic-begin').onclick=action(()=>semanticOpenDraft(false));
 $('semantic-report').onclick=action(()=>semanticOpenDraft(true));
@@ -1907,4 +2386,4 @@ $('palette-import').onclick=()=>{try{const next=readPalette(JSON.parse($('palett
 if(media.addEventListener)media.addEventListener('change',()=>{if(themeChoice==='auto'){applyPalette();drawPaletteFields()}});
 changeTheme(themeChoice);
 
-api('/v1/owner/session').then(async data=>{csrf=data.csrf;$('signin').hidden=true;$('workspace').hidden=false;await refresh();await loadRegistryFunctional();await loadSemanticRegistry();}).catch(()=>{});
+api('/v1/owner/session').then(async data=>{csrf=data.csrf;$('signin').hidden=true;$('workspace').hidden=false;switchWorkspaceTab('dashboard',true);await refresh();await loadRegistryFunctional();await loadSemanticRegistry();await restoreOriginalAddress();}).catch(()=>{});
