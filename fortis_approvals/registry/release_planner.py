@@ -5,9 +5,89 @@ retargeting. The current legacy-only source transition is always UNKNOWN.
 """
 from ..integrations.registry_contracts import semantic_contract as sc
 from .release_domain import key, _overlap, dependency_check
+from ..core import Denied
 
 
-def plan(view, items, *, visible):
+def ordinary_source_row(view, items, *, visible):
+    """Select only the exact original registered paired Desired.
+
+    A source-only advance does not change the owning row. Manual enrollment,
+    historical Installed, split Desired and external registration do not
+    manufacture an ordinary release or a missing proof.
+    """
+    from ..extensions.successor_impact import ordinary_image_specs
+    specs=ordinary_image_specs()
+    try:
+        by_target={item['subject']['targetId']:item for item in items}
+        sc.need(len(items)==len(by_target)==2 and set(by_target)=={s['targetId'] for s in specs},
+                'ORDINARY_BUILD_PAIR_REQUIRED')
+        rows=[]
+        for spec in specs:
+            item=by_target[spec['targetId']];k=key(item['subject'])
+            state=view['states'][k];profile=view['profiles'][k];desired=state['desired']
+            sc.need(visible(item['subject']) and item['subject']==state['subject']
+                and item['subject']['environment']==spec['environment']
+                and desired is not None and desired['evidenceVerified'] is True
+                and item['source']==desired['source']
+                and profile['build'] is not None
+                and profile['build']['buildUnitId']==spec['buildUnitId']
+                and all(other==k or row['build'] is None or
+                    row['build']['buildUnitId']!=spec['buildUnitId']
+                    for other,row in view['profiles'].items()),'ORDINARY_BUILD_PAIR_REQUIRED')
+            rows.append(desired)
+        first=rows[0]
+        sc.need(all(d['sourceRevision']==first['sourceRevision']
+                    and d['sourceEventDigest']==first['sourceEventDigest']
+                    and d['source']['sourceSha']==first['source']['sourceSha'] for d in rows),
+                'ORDINARY_BUILD_PAIR_REQUIRED')
+        matches=[r for r in view['sourceOperations'].values()
+                 if r[1]['sourceRevision']==first['sourceRevision']]
+        sc.need(len(matches)==1,'ORDINARY_BUILD_REGISTRATION_CHANGED')
+        request,receipt=matches[0][:2]
+        p=request['proposal']
+        sc.need(request['kind']=='MERGE' and p['profileDigest']==view['profileDigest']
+                and p['catalogSha256']==view['catalogSha256']
+                and receipt['sourceCursor']==first['source']['sourceSha']
+                and receipt['eventDigest']==first['sourceEventDigest']
+                and all(d['evidenceDigest']==request['evidenceDigest']
+                    and d['source']['catalogSha256']==p['catalogSha256']
+                    and d['source']['catalogCommitSha']==first['source']['catalogCommitSha'] for d in rows)
+                and p['targets']==[{'subject':by_target[s['targetId']]['subject'],
+                                    'actions':['image-rebuild']} for s in specs],
+                'ORDINARY_BUILD_REGISTRATION_CHANGED')
+        return request,receipt
+    except (Denied,KeyError,TypeError,ValueError):
+        return None
+
+
+def plan(view, items, *, visible, ordinary_resolver=None):
+    # The resolver is trusted composition, never a caller parameter.
+    # Static pins retain their historical meaning for all public READs.
+    # Only the private resource consumer requires the additional witness.
+    ordinary=None;effective={};ordinary_required=set()
+    if ordinary_resolver is not None:
+        from ..extensions.successor_impact import ordinary_image_specs,registered_ordinary_build_binding
+        ordinary_required={key(i['subject']) for i in items if
+            any(i['subject']['targetId']==s['targetId'] and
+                i['subject']['environment']==s['environment'] for s in ordinary_image_specs())}
+        row=ordinary_source_row(view,items,visible=visible)
+        if row is not None:
+            try:
+                inputs=ordinary_resolver(row[0])
+                if inputs is not None:
+                    witness=registered_ordinary_build_binding(*row,inputs)
+                    pins={}
+                    for role in witness['inputs']['roles']:
+                        k=key(role['subject']);base=view['profiles'][k]['build']
+                        projected={field:role[field] for field in ('buildUnitId','recipeDigest','configDigest')}
+                        sc.need(all(base[field] is None or base[field]==projected[field]
+                                    for field in projected),'ORDINARY_BUILD_STATIC_PIN_CHANGED')
+                        pins[k]=projected
+                    sc.need(set(pins)==ordinary_required,'ORDINARY_BUILD_PAIR_REQUIRED')
+                    ordinary,effective=witness,pins
+            except (Denied,KeyError,TypeError,ValueError):
+                pass
+
     selected = {key(i['subject']):i for i in items}
     states, profiles = view['states'], view['profiles']
     checks = []
@@ -82,16 +162,18 @@ def plan(view, items, *, visible):
                 if state['activeAttempt'] is not None and other != k and (
                         profiles[other]['maintenance'] is None or _overlap(p, profiles[other])):
                     check('RESOURCE_HELD','FAIL' if visible(state['subject']) else 'UNKNOWN',item['subject'])
-        if p['build'] is not None:
-            if p['build']['recipeDigest'] is None:
+        build=effective.get(k,p['build'])
+        if build is not None:
+            if build['recipeDigest'] is None:
                 check('BUILD_INPUT_BINDING','UNKNOWN',item['subject'])
             else:
-                ident = {'repository':item['subject']['repository'],**p['build'],**item['source']}
+                if k in effective:check('BUILD_INPUT_BINDING','PASS',item['subject'])
+                ident = {'repository':item['subject']['repository'],**build,**item['source']}
                 gid = sc.digest(ident)
                 groups.setdefault(gid,{'identity':ident,'subjects':[],
                     'artifactState':'BUILD_REQUIRED' if item['source']['artifactSha256'] is None else 'PINNED',
                     'affectedUnselected':[]})['subjects'].append(item['subject'])
-            if item['source']['artifactSha256'] is None and p['build']['recipeDigest'] is not None:
+            if item['source']['artifactSha256'] is None and build['recipeDigest'] is not None:
                 check('BUILD_REQUIRED','REQUIRED',item['subject'])
             else:
                 check('ARTIFACT_IDENTITY','UNKNOWN' if item['source']['artifactSha256'] is None
@@ -130,4 +212,5 @@ def plan(view, items, *, visible):
             'eventDigest':view['eventDigest'],'targets':targets,'checks':checks,
             'buildGroups':list(groups.values()),'windowConflicts':conflicts,'order':order,
             'deploymentAuthorized':False}
+    if ordinary is not None:result['ordinaryBuildBinding']=ordinary
     return {**result,'planFingerprint':sc.digest(result)}

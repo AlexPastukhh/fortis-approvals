@@ -55,7 +55,7 @@ class FakeProvider:
 
 
 class MergeRegisterTests(fixture.LineageFixture,unittest.TestCase):
-    def setUp(self, *, paired=False):
+    def setUp(self, *, paired=False, corrective=False):
         super().setUp()
         if paired:
             from fortis_approvals.integrations.registry_contracts import maintenance_contract as mc
@@ -65,10 +65,35 @@ class MergeRegisterTests(fixture.LineageFixture,unittest.TestCase):
                     row.update(subject=self.subjects[i],resources=['registry-read'],
                                dependencies=[self.subjects[1]] if i==0 else [])
                     if profile is self.successor:row['maintenance']=fixture.maintenance(True,True)
+            from fortis_approvals.extensions.successor_impact import ordinary_image_specs,ordinary_build_binding
+            specs=ordinary_image_specs()
+            for row,spec in zip(self.successor['subjects'],specs):
+                row['build']={'buildUnitId':spec['buildUnitId'],'recipeDigest':None,'configDigest':None}
+            # Synthetic Git input proof for the existing Core/wire fixture;
+            # real Git derivation is tested in test_registry_release_planner.
+            self.fixture_controller_sha='7'*64
+            def fixture_inputs(req):
+                p=req['proposal']
+                return ordinary_build_binding({'schemaVersion':1,'repository':p['repository'],
+                    'sourceSha':req['observation']['mergeSha'],'treeSha':p['treeSha'],
+                    'catalogSha256':p['catalogSha256'],'profileDigest':p['profileDigest'],
+                    'controllerSha256':self.fixture_controller_sha,'archiveDigest':'8'*64},
+                    {r['role']:str(i+1)*64 for i,r in enumerate(specs)})
+            if corrective:
+                third={'repository':self.scope['repository'],'targetId':'gateway-owner-controller',
+                       'environment':'windows-owner'}
+                self.subjects.append(third)
+                for profile in (self.profile,self.successor):
+                    profile['subjects'].append({**copy.deepcopy(profile['subjects'][0]),
+                        'subject':third,'componentId':'controller-source','resources':['controller-source'],
+                        'dependencies':[],'maintenance':None,'build':None})
             self.domain=self.reopen()
-            self.service=fixture.SemanticRegistry(self.domain,authorize=lambda a,op,s:True,clock=lambda:100)
+            self.service=fixture.SemanticRegistry(self.domain,authorize=lambda a,op,s:True,clock=lambda:100,
+                ordinary_resolver=fixture_inputs)
         self.domain.register_source(self.transition())
-        self.proposed=self.merge(targets=[{'subject':s,'actions':['image-rebuild']} for s in self.subjects] if paired else None)
+        self.proposed=self.merge(targets=sorted([{'subject':s,'actions':[
+            'windows-update' if s['targetId']=='gateway-owner-controller' else 'image-rebuild']}
+            for s in self.subjects],key=lambda t:sc.subject_key(t['subject'])) if paired else None)
         self.provider=FakeProvider()
         impact='schemaVersion: 1'
         body='<!-- fortis-release-impact:start -->\n```yaml\n'+impact+'\n```\n<!-- fortis-release-impact:end -->'

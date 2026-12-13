@@ -8,6 +8,17 @@ if(-not $metadataNode){throw 'METADATA_GUARD_MISSING'}
 Set-StrictMode -Version Latest
 $script:TypedPreparation=$false
 $path=Join-Path $PWD 'fortis_approvals/deploy/Manage-Integrations.ps1'
+$CorrectiveStock=$env:FORTIS_TEST_CORRECTIVE_STOCK
+$script:CorrectiveRegistration=$null
+if($CorrectiveStock){
+    $path=$CorrectiveStock
+    $script:CorrectiveRegistration=Get-Content -LiteralPath $env:FORTIS_TEST_CORRECTIVE_REGISTRATION -Raw|ConvertFrom-Json
+    $script:CorrectiveControllerHash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    if($script:CorrectiveControllerHash -cne '71113a43acebf66c5c142467e028d998af93bb3b6ee42cfd93c05e76f94ed54f'){
+        throw 'FIXTURE_WRONG_INCUMBENT'
+    }
+}
+
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile($path,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw ($errors|Out-String)}
@@ -44,9 +55,13 @@ function Image-RegistrySuccessor-Preflight {param($ImageId,$ReleaseNonce,$Interl
 function Receipt {param($Volume,[switch]$Exact,[switch]$ExactClaimed,[switch]$ExactApproved) @{digest='receipt'}}
 function Image-Registry-Source-Digest {param($ImageId) if($ImageId -ceq $script:Image){'9'*64}else{'0'*64}}
 function Read-OrdinarySuccessorCompatibility {
-    param($Source,$Publication,[string]$RegisteredReleaseId='',$PreparationAuthorization=$null)
+    param($Source,$Publication,[string]$RegisteredReleaseId='',$PreparationAuthorization=$null,$PreparationIntentVersion=1)
     if($SuccessorRegistryProfileSha256 -cne $script:RP -or $script:RegistryBoundReleaseNonce -cne $RegistryReleaseNonce -or $script:RegistryGatewaySourceDigest -cne ('9'*64)){throw 'CONSUMER_DTO_CHANGED'}
     $Result=@{intent=@{compatibility=@{gateway=@{profileDigest=$script:GP};registry=@{checkpoint=$script:CP};roots=$script:Roots}}}
+    if($script:CorrectiveRegistration -and ($RegisteredReleaseId -cne $script:CorrectiveRegistration.releaseId -or
+       $PreparationIntentVersion -ne 2 -or -not $PreparationAuthorization.attemptId)){
+        throw 'FIXTURE_PROTECTED_COMPATIBILITY_CHANGED'
+    }
     if($RegisteredReleaseId){
         $Result.checkMaterial=@{gateway=@{fixtureRelease=$RegisteredReleaseId};executor=@{fixtureRelease=$RegisteredReleaseId}}
     }
@@ -74,7 +89,14 @@ function Python-Code {
             ConvertTo-Json @{profile=@{pin='incumbent'};roots=$R} -Compress -Depth 30
         }else{
             $G=@{companionDigest=('a'*64);roots=@{preparedGateway=$script:Roots.preparedGateway;gateway=$script:Roots.gateway}}
-            if($D.PSObject.Properties['releaseId']){$G.registration=@{releaseId=$D.releaseId;fixture='original'}}
+            if($D.PSObject.Properties['releaseId']){
+                if($script:CorrectiveRegistration){
+                    if($D.releaseId -cne $script:CorrectiveRegistration.releaseId -or
+                       'type=volume,source=fortis-release-handoff,target=/run/fortis-release-handoff,readonly,volume-nocopy' -cnotin $Arguments -or
+                       -not $Code.Contains('completed_parent_readback')){throw 'FIXTURE_ORIGINAL_PARENT_NOT_REQUESTED'}
+                    $G.registration=$script:CorrectiveRegistration
+                }else{$G.registration=@{releaseId=$D.releaseId;fixture='original'}}
+            }
             # Synthetic producer receipt at the existing Docker seam; actual
             # Core prefix validation is exercised in the Python linked tests.
             if($D.PSObject.Properties['preparationReceipt']){
@@ -84,6 +106,13 @@ function Python-Code {
             ConvertTo-Json $G -Compress -Depth 30
         }
     }else{
+        if($script:CorrectiveRegistration){
+            if(-not $D.PSObject.Properties['registration'] -or
+               -not (Same-ExpandingJson $D.registration $script:CorrectiveRegistration) -or
+               ($role -ceq 'registry' -and -not $Code.Contains("registration=p.get('registration')"))){
+                throw 'FIXTURE_TRIPLE_REGISTRATION_NOT_FORWARDED'
+            }
+        }
         if($D.registryProfile.pin -cne 'incumbent' -or $D.companionDigest -cne ('a'*64) -or $D.nonce -cne $RegistryReleaseNonce -or $D.peer -cne $OrdinaryPeerKeySha256 -or $D.frame -cne $OrdinaryFrameKeySha256){throw 'PRODUCER_DTO_CHANGED'}
         if($role -ceq 'registry'){ConvertTo-Json @{profileDigest=$script:RP;checkpoint=$script:CP;deploymentAuthorized=$false} -Compress -Depth 30}
         else{ConvertTo-Json @{profileDigest=$script:GP;registryProfileDigest=$script:RP;deploymentAuthorized=$false} -Compress -Depth 30}
@@ -97,6 +126,91 @@ $ForwardParameters=@{Action='PrepareOrdinary';Image=$Image;SourceSha=$SourceSha
     ConfirmWorkerQuiescent=$true}
 $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Assert-OrdinaryPreparationAdmission'},$true)
 . ([scriptblock]::Create($node.Extent.Text))
+if($CorrectiveStock){
+    # Execute the exact incumbent top-level public PrepareOrdinary branch,
+    # including real protected/prebuilt preparation and publication
+    # orchestration. OS/ACL/lock/Docker/peer reads and writes are explicit
+    # fixture seams. No legacy fallback is used by this test.
+    foreach($Function in @('Test-Release-Json-Key','Get-Release-Json-ChildScope','ConvertTo-BoundedReleaseValue',
+            'Get-BoundedReleaseTree','Sort-ExpandingTree','Same-ExpandingJson','Compare-BoundedReleaseTree','Sha256-Utf8',
+            'Invoke-ProtectedOrdinaryPreparation','Publish-OrdinaryPreparedMaterial')){
+        $nodes=@($ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $Function})
+        if($nodes.Count -ne 1){throw ('FIXTURE_FUNCTION_MISSING '+$Function)}
+        . ([scriptblock]::Create($nodes[0].Extent.Text))
+    }
+    $branch=@($ast.EndBlock.Statements|Where-Object {$_ -is [Management.Automation.Language.IfStatementAst] -and $_.Extent.Text.StartsWith('if($Action -ceq ''PrepareOrdinary''){')})
+    if($branch.Count -ne 1){throw 'FIXTURE_PUBLIC_ENTRYPOINT_MISSING'}
+    $Action='PrepareOrdinary';$ConfirmWorkerQuiescent=$true
+    $OrdinaryReleaseId=$script:CorrectiveRegistration.releaseId
+    $SourceSha=$env:FORTIS_TEST_CORRECTIVE_SOURCE
+    $script:CP.sourceCursor=$SourceSha
+    $ForwardParameters.OrdinaryReleaseId=$OrdinaryReleaseId
+    $ForwardParameters.SourceSha=$SourceSha
+    $env:LOCALAPPDATA=Split-Path -Parent $path
+    $ReleaseBase=Join-Path $env:LOCALAPPDATA 'fixture-releases'
+    $script:HostPath=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+    $script:PreparationPath=Join-Path $ReleaseBase ('ordinary-preparation-'+$OrdinaryReleaseId+'.json')
+    $script:Files=@{}
+    $script:Files[(Join-Path $script:HostPath 'profile.json')]=@{controllerSha256=$script:CorrectiveControllerHash}
+    $script:Files[(Join-Path $script:HostPath 'materials.json')]=@{fixture='before'}
+    $script:Locked=$false;$script:Phases=[System.Collections.Generic.List[string]]::new()
+    function Assert-DirectoryAcl {param($Path) if($Path -cne $ReleaseBase){throw 'FIXTURE_ACL_SCOPE'}}
+    function Open-ReleaseControllerLock {
+        if($script:Locked){throw 'FIXTURE_DUPLICATE_LOCK'}
+        $script:Locked=$true
+        $Lease=[pscustomobject]@{}
+        $Lease|Add-Member -MemberType ScriptMethod -Name Dispose -Value {$script:Locked=$false}
+        return $Lease
+    }
+    function Release-Production-Baseline {if(-not $script:Locked){throw 'FIXTURE_LOCK_MISSING'};return 'fixture'}
+    function Get-SourceRecord {if(-not $script:Locked){throw 'FIXTURE_LOCK_MISSING'};return $Source}
+    function Write-ReleaseTiming {param($Phase) if($Phase -cne 'ACTION_END'){throw 'FIXTURE_TIMING_SCOPE'}}
+    function Test-Path {param($LiteralPath) return ($LiteralPath -ceq $script:HostPath -or $script:Files.ContainsKey($LiteralPath))}
+    function Read-Private {
+        param($Path)
+        if(-not $script:Locked -or -not $script:Files.ContainsKey($Path)){throw 'FIXTURE_PRIVATE_READ_SCOPE'}
+        return (ConvertTo-Json $script:Files[$Path] -Depth 40 -Compress|ConvertFrom-Json)
+    }
+    function Write-Private {
+        param($Path,$Value,[switch]$FlushToDisk)
+        if(-not $script:Locked -or -not $FlushToDisk -or
+           $Path -cnotin @($script:PreparationPath,(Join-Path $script:HostPath 'materials.json'))){throw 'FIXTURE_PRIVATE_WRITE_SCOPE'}
+        if($Path -ceq $script:PreparationPath){$script:Phases.Add($Value.phase)}
+        $script:Files[$Path]=ConvertTo-Json $Value -Depth 40 -Compress|ConvertFrom-Json
+    }
+    # ScriptBlock AST execution has no original script file path. Map
+    # only this fixture's controller identity observation to the exact
+    # extracted Git blob, independently hashed above.
+    function Get-FileHash {param($LiteralPath,$Algorithm)
+        if($Algorithm -cne 'SHA256' -or -not $script:Locked){throw 'FIXTURE_HASH_SCOPE'}
+        Microsoft.PowerShell.Utility\Get-FileHash -LiteralPath $CorrectiveStock -Algorithm SHA256
+    }
+    function Invoke-OrdinaryMaterialPublication {
+        param($Request)
+        if(-not $script:Locked){throw 'FIXTURE_PUBLICATION_UNLOCKED'}
+        if($Request.mode -ceq 'preflight'){
+            if($Request.releaseId -cne $OrdinaryReleaseId){throw 'FIXTURE_PUBLICATION_RELEASE_CHANGED'}
+            return @{baseDigest=('f'*64)}
+        }
+        if($Request.material.gateway.fixtureRelease -cne $OrdinaryReleaseId -or
+           $Request.material.executor.fixtureRelease -cne $OrdinaryReleaseId){throw 'FIXTURE_PUBLICATION_RELEASE_CHANGED'}
+        if($Request.mode -ceq 'plan'){return @{windowsDone=$false;windows=@{fixture='after'}}}
+        if($Request.mode -ceq 'publish' -and $Request.windows.fixture -ceq 'after'){return @{published=$true}}
+        throw 'FIXTURE_PUBLICATION_SCOPE'
+    }
+    $entry=[scriptblock]::Create($branch[0].Extent.Text)
+    $Out=(& $entry)|ConvertFrom-Json
+    if($script:Locked -or $Out.deploymentAuthorized -ne $false -or
+       $Out.checkMaterial.gateway.fixtureRelease -cne $OrdinaryReleaseId -or
+       $Out.checkMaterial.executor.fixtureRelease -cne $OrdinaryReleaseId -or
+       ($script:Calls -join ',') -cne 'registry:inspect,gateway:inspect,registry:write,gateway:write,registry:verify,gateway:verify' -or
+       ($script:Phases -join ',') -cne 'PREPARING,PREPARING,PREPARED,PUBLISHED' -or
+       $script:Files[$script:PreparationPath].pins.releaseId -cne $OrdinaryReleaseId){
+        throw 'FIXTURE_PROTECTED_PREBUILT_BRANCH_CHANGED'
+    }
+    'INCUMBENT_PUBLIC_PREBUILT_TRIPLE_PROJECTION_PASS'
+    return
+}
 $ConfirmWorkerQuiescent=$false
 try{Assert-OrdinaryPreparationAdmission;throw 'FIXTURE_QUIESCENCE_ACCEPTED'}
 catch{if($_.Exception.Message -cne 'RELEASE_ORDINARY_PREPARE_ARGUMENT_INVALID'){throw}}
@@ -450,7 +564,7 @@ foreach($Function in @('Confirm-OrdinaryResourcePrefix','Resolve-OrdinaryResourc
 }
 function Read-OrdinaryNamedResource {param($Record,$Role,$Name) $script:SeenResource}
 $Old=[pscustomobject]@{releaseId='22222222-2222-4222-8222-222222222222';sourceRevision=3;sourceSha=('a'*40);sourceCursor=('a'*40);
-    treeSha=('b'*40);catalogSha256=('c'*64);normalDigest=('d'*64);registrationDigest=('e'*64);proposalDigest=('f'*64);planDigest=('1'*64)}
+    treeSha=('b'*40);catalogSha256=('c'*64);normalDigest=('d'*64);registrationDigest=('e'*64);proposalDigest=('f'*64);planDigest=('1'*64);buildBinding=@{fixture='original'}}
 $Next=ConvertTo-Json $Old -Compress|ConvertFrom-Json
 $Next.sourceCursor='b'*40;$Next.sourceRevision=4;$Next.planDigest='2'*64
 $R=[pscustomobject]@{phase='RESOURCING';candidate=$Old;targetNonce='11111111-1111-4111-8111-111111111111';steps=@([pscustomobject]@{role='gateway-image';state='DISPATCHED';receipt=$null})}
@@ -460,6 +574,10 @@ catch{if($_.Exception.Message -cne 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_
 $script:SeenResource=@{image=('b'*64)}
 if((Resolve-OrdinaryResourceCandidateChange $R 'fixture' $Next @{}) -cne 'REFRESHED' -or
    $R.steps[0].state -cne 'CONFIRMED' -or $R.candidateHistory.Count -ne 1 -or $R.candidate.sourceCursor -cne $Next.sourceCursor){throw 'FIXTURE_PREFIX_REFRESH'}
+$ChangedBinding=ConvertTo-Json $Next -Compress|ConvertFrom-Json
+$ChangedBinding.buildBinding.fixture='changed'
+try{$null=Resolve-OrdinaryResourceCandidateChange $R 'fixture' $ChangedBinding @{};throw 'FIXTURE_CHANGED_BINDING_ACCEPTED'}
+catch{if($_.Exception.Message -cne 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'){throw}}
 $New=ConvertTo-Json $Next -Compress|ConvertFrom-Json
 $New.releaseId='33333333-3333-4333-8333-333333333333';$New.sourceRevision=5;$New.sourceSha='3'*40
 if((Resolve-OrdinaryResourceCandidateChange $R 'fixture' $New @{}) -cne 'SUPERSEDED' -or

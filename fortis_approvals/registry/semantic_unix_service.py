@@ -266,6 +266,7 @@ def owner_semantic_reader(config,root,*,corrective_preview_sha=None):
             'SEMANTIC_STARTUP_STATE_NOT_ACCEPTED')
     if source_writer is not None:
         source_writer.verify_startup(domain,current)
+        if expanded and not preview:source_writer.warm_build_binding(current)
     semantic=context=gate=None
     if expanded:
         from ..integrations.registry_contracts.semantic_wire import registry_enrollment
@@ -349,7 +350,8 @@ def owner_semantic_reader(config,root,*,corrective_preview_sha=None):
             return None
         return 'OWNER_DIRECT' if actor==config['sourceWrite']['ownerActor'] else 'OWNER_TRANSCRIBED'
     service=SemanticRegistry(domain,authorize=can_read,clock=time.time,
-        authorize_context=contextual if expanded else None)
+        authorize_context=contextual if expanded else None,
+        ordinary_resolver=source_writer.build_inputs if expanded and not preview else None)
     frames=SemanticFrameService(service,frame_key=frame_key,generation=pins['generation'],
         authorize=admit,provenance=provenance,internal_actor=internal,
         write_guard=guarded_write if expanded else None,

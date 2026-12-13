@@ -608,6 +608,120 @@ class SuccessorTests(unittest.TestCase):
         self.assertTrue(reopened.successor_ready)
         self.assertEqual(snapshot(reopened, lambda db: authority_witness(reopened, db)), before)
 
+    def test_discovery_ledger_empty_parent_restart_preserves_original_pin(self):
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from fortis_approvals.extensions.discovery_attempts import DiscoveryAttempts,_TABLE
+        core=self.candidate_core()
+        sealed=self.args(core,transition=True)
+        core.install_reviewed(**sealed)
+        before=snapshot(core,inspect_companion)
+        self.assertEqual(before['parents'],0)
+        def attempts(value):
+            access=SimpleNamespace(core=value,gate=value._gate(),
+                discovery_authorizer=lambda *_:lambda:True,
+                discover=lambda *args,**kwargs:[])
+            return DiscoveryAttempts(access,'Owner/fortis-approvals','scope',lambda *_:[])
+        original=str(uuid4())
+        attempt=attempts(core)
+        attempt.prepare(ACTOR,{'requestId':original,'previous':None})
+        self.assertEqual(attempt.execute(ACTOR,{'requestId':original}),[])
+        row=attempt.status(ACTOR,original)['attempt']
+        self.assertEqual(row['state'],'COMPLETE')
+        after=snapshot(core,inspect_companion)
+        self.assertNotEqual(after['schemaDigest'],before['schemaDigest'])
+        # Staged/unactivated inspection remains pinned to exact schema.
+        inactive=self.candidate_core()
+        with self.assertRaisesRegex(Denied,'COMPANION_PIN_CHANGED'):
+            inactive.install_reviewed(**sealed)
+        reopened=self.candidate_core()
+        reopened.install_reviewed(**sealed,release_active=True)
+        self.assertTrue(reopened.successor_ready)
+        self.assertEqual(attempts(reopened).status(ACTOR,original)['attempt'],row)
+        self.assertEqual(snapshot(reopened,inspect_companion),after)
+        # The staged witness keeps the full new schema; the exact whole
+        # state copy preserves the original attempt, not a projected row.
+        from fortis_approvals.extensions.composite_preservation import sealed_companion
+        from copy import copy
+        clone=core.path.with_name('discovery-sealed-copy.sqlite')
+        clone.write_bytes(core.path.read_bytes())
+        self.addCleanup(clone.unlink)
+        clone.chmod(0o600)
+        self.assertEqual(sealed_companion(clone,expected_schema_digest=after['schemaDigest'],
+            expected_companion_digest=digest(after)),after)
+        copied=copy(reopened);copied.path=clone
+        self.assertEqual(attempts(copied).status(ACTOR,original)['attempt'],row)
+        self.assertEqual(clone.read_bytes(),core.path.read_bytes())
+        # The legacy projection is not a wildcard for other schema changes.
+        with core._db() as db:
+            db.execute('CREATE TABLE unexpected_discovery_extra (id INTEGER)')
+        with self.assertRaisesRegex(Denied,'COMPANION_PIN_CHANGED'):
+            self.candidate_core().install_reviewed(**sealed,release_active=True)
+        with core._db() as db:
+            db.execute('DROP TABLE unexpected_discovery_extra')
+            db.execute('UPDATE '+_TABLE+' SET previous_id=? WHERE attempt_id=?',
+                       (str(uuid4()),original))
+        with self.assertRaises(Denied):
+            self.candidate_core().install_reviewed(**sealed,release_active=True)
+
+    def test_corrective_exact_stock_clone_preserves_unknown_discovery_original(self):
+        import os,shutil,sqlite3
+        from types import SimpleNamespace
+        from copy import copy
+        from fortis_approvals.core import Conflict
+        from fortis_approvals.extensions.discovery_attempts import DiscoveryAttempts
+        from fortis_approvals.extensions.composite_preservation import sealed_companion
+        from fortis_approvals.deploy import github_pilot_helpers as host
+        from fortis_approvals.tests.test_orphaned_worker_claim_release import OrphanedClaimStateTests
+        core=self.candidate_core()
+        original_seal=self.args(core,transition=True)
+        core.install_reviewed(**original_seal)
+        scan_id,child_id=str(uuid.uuid4()),str(uuid.uuid4())
+        def interrupted(*args,before_mutation,**kwargs):
+            before_mutation('SUBMIT',child_id)
+            raise RuntimeError('fixture lost submit outcome')
+        def attempts(value,reader):
+            access=SimpleNamespace(core=value,gate=value._gate(),
+                discovery_authorizer=lambda *_:lambda:True,discover=reader)
+            return DiscoveryAttempts(access,'Owner/fortis-approvals','scope',lambda *_:[])
+        scan=attempts(core,interrupted)
+        scan.prepare(ACTOR,{'requestId':scan_id,'previous':None})
+        with self.assertRaises(RuntimeError):scan.execute(ACTOR,{'requestId':scan_id})
+        original=scan.status(ACTOR,scan_id)['attempt']
+        self.assertEqual((original['state'],original['mutations']),
+                         ('UNKNOWN',[{'kind':'SUBMIT','requestId':child_id}]))
+        companion=snapshot(core,inspect_companion)
+        # Exact stock stopped-state Gateway clone, not just a SQLite API
+        # backup or reconstructed table. All fixture volume files hashed.
+        volumes=OrphanedClaimStateTests('test_explicit_claimed_id_preserves_all_bytes_and_unknown_state')
+        volumes.setUp();self.addCleanup(volumes.doCleanups)
+        source,target=volumes.source,volumes.target
+        shutil.copyfile(core.path,source/'private/approvals.sqlite')
+        with sqlite3.connect(source/'private/native-git/workflow.sqlite') as db:
+            db.execute('DELETE FROM jobs')
+        identity={'uid':os.geteuid(),'gid':os.getegid(),'github':True,'native':True}
+        receipt=host.clone_state(source,target,**identity)
+        self.assertEqual(host.inspect_state(target,**identity),receipt)
+        clone=target/'private/approvals.sqlite'
+        self.assertEqual(clone.read_bytes(),core.path.read_bytes())
+        self.assertEqual(sealed_companion(clone,expected_schema_digest=companion['schemaDigest'],
+                         expected_companion_digest=digest(companion)),companion)
+        # New compatible runtime reads the exact original bytes; do not
+        # normalize UNKNOWN or create a synthetic completed attempt.
+        copied=copy(core);copied.path=clone
+        def forbidden(*args,**kwargs):self.fail('a second discovery executed')
+        next_scan=attempts(copied,forbidden)
+        self.assertEqual(next_scan.status(ACTOR,scan_id)['attempt'],original)
+        for action,payload in (
+            (next_scan.prepare,{'requestId':str(uuid.uuid4()),'previous':scan_id}),
+            (next_scan.execute,{'requestId':scan_id}),
+            (next_scan.cancel,{'requestId':scan_id}),
+            (next_scan.acknowledge,{'requestId':scan_id,'digest':original['digest']})):
+            with self.assertRaises(Conflict):action(ACTOR,payload)
+        self.assertEqual(next_scan.status(ACTOR,scan_id)['attempt'],original)
+        self.assertEqual(host.inspect_state(source,**identity),receipt)
+        self.assertEqual(host.inspect_state(target,**identity),receipt)
+
     def test_activated_predecessor_refused_without_migration(self):
         core = self.candidate_core()
         sealed = self.args(core, transition=True)

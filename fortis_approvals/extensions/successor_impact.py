@@ -5,6 +5,10 @@ server-composed object stores and validator commit must already be reviewed.
 """
 from copy import copy
 import hashlib
+import io
+import re
+import stat
+import zipfile
 import os
 import signal
 import subprocess
@@ -13,8 +17,9 @@ import tempfile
 from pathlib import Path
 
 from ..core import Denied
-from ..workflow.common import Git
-from ..integrations.github.publisher_source import private_path, materialize
+from ..workflow.common import Git, file_path
+from ..integrations.github.publisher_source import (private_path, materialize, MAX_FILES,
+    MAX_FILE_BYTES, MAX_VIEW_BYTES)
 from ..integrations.github.gateway.retained_impact import _records, _SHIM
 from ..integrations.github.post_merge_proof_bindings import _impact_yaml, EvidenceEnvelopeError
 from ..integrations.registry_contracts import semantic_contract as sc
@@ -30,6 +35,228 @@ _SUCCESSOR_SHIM=_SHIM.replace('dependencyGraph=graph)))',
 
 def _sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+# A versioned description of the two stock ordinary image invocations.
+# Not part of the historical profile; not a provider grant or artifact proof.
+_ORDINARY_IMAGES = (
+    ('gateway-image', 'fortis-gateway', 'production', 'primary-gateway-image',
+     'fortis_approvals/deploy/Dockerfile-Gateway-Modularized-Candidate', ()),
+    ('registry-image', 'fortis-registry-pilot', 'non-production', 'registry-candidate-reader-image',
+     'fortis_approvals/deploy/Dockerfile-Registry-Read-Candidate',
+     ('--build-arg', 'REGISTRY_UID=20002', '--build-arg', 'REGISTRY_GID=20002')),
+)
+_ORDINARY_CONTEXT = ('schemaVersion', 'repository', 'sourceSha', 'treeSha',
+    'catalogSha256', 'profileDigest', 'controllerSha256', 'archiveDigest')
+
+
+def ordinary_image_specs():
+    # Fresh data: a consumer cannot change the finite supported role set.
+    return [{'role':role, 'targetId':target, 'environment':env,
+             'buildUnitId':unit, 'recipePath':recipe, 'buildArgs':list(args)}
+            for role,target,env,unit,recipe,args in _ORDINARY_IMAGES]
+
+
+def ordinary_build_binding(context, recipe_digests):
+    """Canonical source-input descriptor, not evidence of installed controller.
+
+    The owning caller must independently prove the registered source and the
+    actual controller must compare its own bytes and the extracted context.
+    A DTO/digest alone does not authorize a plan, a build or a deployment.
+    The exact release receipt and current checkpoint are bound separately.
+    """
+    from ..integrations.registry_contracts.transition_contract import REPOSITORY
+    sc.fields(context,_ORDINARY_CONTEXT)
+    sc.need(type(context['schemaVersion']) is int and context['schemaVersion']==1
+            and context['repository']==REPOSITORY,'ORDINARY_BUILD_BINDING_INVALID')
+    for k in ('sourceSha','treeSha'):
+        sc.hex_id(context[k],40)
+    for k in ('catalogSha256','profileDigest','controllerSha256','archiveDigest'):
+        sc.hex_id(context[k],64)
+    specs=ordinary_image_specs()
+    sc.fields(recipe_digests,[s['role'] for s in specs])
+    roles=[]
+    for spec in specs:
+        role=spec['role']
+        recipe=recipe_digests[role]
+        sc.hex_id(recipe,64)
+        subject={'repository':context['repository'],'targetId':spec['targetId'],
+                 'environment':spec['environment']}
+        # Semantic argv placeholders are values, not executable command text.
+        # Temporary paths, generated resource name and nonce are bound by the
+        # original resource record, not silently substituted into source identity.
+        argv=['build','--label','org.opencontainers.image.revision={sourceSha}',
+              '--label','io.fortis.ordinary.release={releaseId}',
+              '--label','io.fortis.ordinary.nonce={targetNonce}',
+              '--label','io.fortis.ordinary.role='+role,*spec['buildArgs'],
+              '-f','{context}/'+spec['recipePath'],'-t','{name}','{context}']
+        row={'role':role,'subject':subject,'buildUnitId':spec['buildUnitId'],
+             'recipePath':spec['recipePath'],'recipeDigest':recipe,'argvTemplate':argv}
+        roles.append({**row,'configDigest':sc.digest({
+            'context':context,'archiveFormat':'git-archive-zip-windows-v1','role':row})})
+    return {**context,'roles':roles}
+
+
+def validate_ordinary_build_binding(value):
+    """Check the closed DTO and recompute every role digest; not authority."""
+    sc.fields(value,_ORDINARY_CONTEXT+('roles',))
+    rows=value['roles']
+    sc.need(type(rows) is list and len(rows)==len(_ORDINARY_IMAGES)
+            and all(type(r) is dict for r in rows),'ORDINARY_BUILD_BINDING_INVALID')
+    for row in rows:
+        sc.fields(row,('role','subject','buildUnitId','recipePath','recipeDigest',
+                       'argvTemplate','configDigest'))
+    sc.need(value==ordinary_build_binding({k:value[k] for k in _ORDINARY_CONTEXT},
+             {r['role']:r['recipeDigest'] for r in rows}),'ORDINARY_BUILD_BINDING_INVALID')
+    return sc.loads_strict(sc.canonical(value))
+
+
+def registered_ordinary_build_binding(request, receipt, inputs):
+    """Bind derived inputs to the original accepted source journal row."""
+    p=lc.proposal(request['proposal'])
+    obs=lc.observation(request['observation'],p)
+    value=validate_ordinary_build_binding(inputs)
+    sc.need(request['kind']=='MERGE' and request['transition'] is None
+            and receipt['kind']=='MERGE' and receipt['deploymentAuthorized'] is False
+            and receipt['operationId']==request['operationId']
+            and receipt['requestDigest']==sc.digest(request)
+            and receipt['sourceRevision']==p['expectedSourceRevision']+1
+            and receipt['sourceCursor']==obs['mergeSha']==value['sourceSha']
+            and all(value[k]==p[k] for k in ('repository','treeSha','catalogSha256','profileDigest'))
+            and p['targets']==[{'subject':r['subject'],'actions':['image-rebuild']} for r in value['roles']],
+            'ORDINARY_BUILD_REGISTRATION_CHANGED')
+    expansion=lc.merge_expansion(request['parentRequestId'],p)
+    sc.need(request['operationId']==expansion['steps'][1]['stepId'],
+            'ORDINARY_BUILD_REGISTRATION_CHANGED')
+    return validate_registered_build_binding({
+        'schemaVersion':1,'instanceId':receipt['instanceId'],
+        'releaseId':request['parentRequestId'],'sourceRevision':receipt['sourceRevision'],
+        'sourceEventDigest':receipt['eventDigest'],'registrationDigest':sc.digest(receipt),
+        'proposalDigest':sc.digest(p),'inputs':value})
+
+
+def validate_registered_build_binding(value):
+    sc.fields(value,('schemaVersion','instanceId','releaseId','sourceRevision',
+                    'sourceEventDigest','registrationDigest','proposalDigest','inputs'))
+    sc.need(type(value['schemaVersion']) is int and value['schemaVersion']==1,
+            'ORDINARY_BUILD_REGISTRATION_CHANGED')
+    for k in ('instanceId','releaseId'):sc.uuid_id(value[k])
+    sc.revision(value['sourceRevision'])
+    sc.need(value['sourceRevision']>0,'ORDINARY_BUILD_REGISTRATION_CHANGED')
+    for k in ('sourceEventDigest','registrationDigest','proposalDigest'):sc.hex_id(value[k],64)
+    validate_ordinary_build_binding(value['inputs'])
+    return sc.loads_strict(sc.canonical(value))
+
+
+def ordinary_archive_inputs(raw):
+    """Hash normalized ZIP entry paths and uncompressed bytes, not ZIP metadata.
+
+    The verified Git archive and the Windows extracted context must agree.
+    Reject ambiguous Windows paths, duplicate/case-aliased entries, links
+    and unsupported sizes. No archive member is extracted or executed here.
+    """
+    sc.need(type(raw) is bytes and 0<len(raw)<=64*1024*1024,
+            'ORDINARY_BUILD_ARCHIVE_INVALID')
+    files={};directories=set();folded=set();total=0
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            rows=archive.infolist()
+            sc.need(0<len(rows)<=MAX_FILES*2,'ORDINARY_BUILD_ARCHIVE_INVALID')
+            for item in rows:
+                name=file_path(item.filename[:-1] if item.is_dir() else item.filename)
+                sc.need(item.orig_filename==item.filename
+                        and re.fullmatch(r'[A-Za-z0-9._/@+() -]+',name) is not None
+                        and name.casefold() not in folded and not item.flag_bits&1,
+                        'ORDINARY_BUILD_ARCHIVE_INVALID')
+                folded.add(name.casefold())
+                mode=item.external_attr>>16
+                if item.is_dir():
+                    sc.need(item.file_size==0 and (
+                            (item.create_system==0 and item.external_attr==0x10)
+                            or (item.create_system==3 and stat.S_IFMT(mode)==stat.S_IFDIR)),
+                            'ORDINARY_BUILD_ARCHIVE_INVALID')
+                    directories.add(name)
+                    continue
+                # Git ZIP encodes ordinary non-executable files as DOS
+                # attribute 0, and executable regular files as Unix 100755.
+                sc.need(((item.create_system==0 and item.external_attr==0)
+                         or (item.create_system==3 and mode in (0o100644,0o100755)))
+                         and 0<=item.file_size<=MAX_FILE_BYTES,'ORDINARY_BUILD_ARCHIVE_INVALID')
+                total+=item.file_size
+                sc.need(total<=MAX_VIEW_BYTES and len(files)<MAX_FILES,
+                        'ORDINARY_BUILD_ARCHIVE_INVALID')
+                data=archive.read(item)
+                sc.need(len(data)==item.file_size,'ORDINARY_BUILD_ARCHIVE_INVALID')
+                files[name]=_sha(data)
+    except (OSError,ValueError,RuntimeError,zipfile.BadZipFile,NotImplementedError) as exc:
+        if isinstance(exc,Denied):raise
+        raise Denied('ORDINARY_BUILD_ARCHIVE_INVALID') from None
+    sc.need(bool(files),'ORDINARY_BUILD_ARCHIVE_INVALID')
+    # Parent entries are required, rather than relying on platform-dependent
+    # directory creation from malformed ZIP members.
+    for name in set(files)|directories:
+        parts=name.split('/')
+        sc.need(all('/'.join(parts[:i]) in directories for i in range(1,len(parts))),
+                'ORDINARY_BUILD_ARCHIVE_INVALID')
+    manifest={**{name:'D '+name+'\n' for name in directories},
+              **{name:'F '+digest+' '+name+'\n' for name,digest in files.items()}}
+    return {'archiveDigest':_sha(''.join(manifest[k] for k in sorted(manifest)).encode('ascii')),
+            'files':files,'directories':sorted(directories)}
+
+
+def ordinary_build_inputs_from_git(git, repository, proposal, observed):
+    """Derive input bytes from the already independently verified merge.
+
+    This is a source-input check only. It deliberately does not grant source
+    registration, invent a receipt, verify live controller identity, or
+    run the planner. The owning caller must enforce all those prerequisites.
+    """
+    import yaml
+    from ..integrations.registry_contracts.transition_contract import REPOSITORY
+    p=lc.proposal(proposal);obs=lc.observation(observed,p)
+    specs=ordinary_image_specs()
+    expected=[{'subject':{'repository':REPOSITORY,'targetId':s['targetId'],
+                           'environment':s['environment']},'actions':['image-rebuild']}
+              for s in specs]
+    sc.need(p['repository']==REPOSITORY and p['classification']=='deployment'
+            and p['targets']==expected,'ORDINARY_BUILD_PAIR_REQUIRED')
+    merge=obs['mergeSha']
+    sc.need(git.text(['--no-replace-objects','rev-list','--parents','-n','1',merge],
+                     cwd=repository).split()==[merge,p['baseSha'],p['headSha']]
+            and git.text(['--no-replace-objects','rev-parse',merge+'^{tree}'],
+                         cwd=repository)==p['treeSha'],'ORDINARY_BUILD_SOURCE_CHANGED')
+    def blob(path):
+        value=git.run(['--no-replace-objects','cat-file','blob',merge+':'+path],
+                      cwd=repository)[1]
+        sc.need(0<len(value)<=MAX_FILE_BYTES,'ORDINARY_BUILD_SOURCE_CHANGED')
+        return value
+    catalog_raw=blob('release/targets.yaml')
+    sc.need(_sha(catalog_raw)==p['catalogSha256'],'ORDINARY_BUILD_SOURCE_CHANGED')
+    # The owning Impact validator already checks schema/duplicates/graph.
+    # Here check the finite mapping used by the actual stock image producer.
+    try:
+        catalog=yaml.safe_load(catalog_raw)
+        units={r['id']:r for r in catalog['buildUnits']}
+        targets={r['id']:r for r in catalog['targets']}
+        sc.need(len(units)==len(catalog['buildUnits']) and len(targets)==len(catalog['targets'])
+                and all(units[s['buildUnitId']]['recipe']==s['recipePath']
+                        and targets[s['targetId']]['buildUnit']==s['buildUnitId']
+                        for s in specs),'ORDINARY_BUILD_CATALOG_CHANGED')
+    except (KeyError,TypeError,ValueError,yaml.YAMLError):
+        raise Denied('ORDINARY_BUILD_CATALOG_CHANGED') from None
+    controller='fortis_approvals/deploy/Manage-Integrations.ps1'
+    paths=['release/targets.yaml','.dockerignore','.gitattributes',controller,
+           *(s['recipePath'] for s in specs)]
+    pins={path:_sha(blob(path)) for path in paths}
+    archive=ordinary_archive_inputs(git.run(['--no-replace-objects','archive',
+                            '--format=zip',merge],cwd=repository)[1])
+    sc.need(all(archive['files'].get(path)==digest for path,digest in pins.items()),
+            'ORDINARY_BUILD_ARCHIVE_SOURCE_CHANGED')
+    return ordinary_build_binding({'schemaVersion':1,'repository':REPOSITORY,
+        'sourceSha':merge,'treeSha':p['treeSha'],'catalogSha256':p['catalogSha256'],
+        'profileDigest':p['profileDigest'],'controllerSha256':pins[controller],
+        'archiveDigest':archive['archiveDigest']},
+        {s['role']:pins[s['recipePath']] for s in specs})
 
 
 class SuccessorImpact:
