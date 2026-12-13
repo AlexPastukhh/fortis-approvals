@@ -922,3 +922,40 @@ test('original approved owner read resumes only explicitly after reload',async()
  assert.match(JSON.stringify(h.elements.get('detail')),/не парная доставка/);
  assert.equal(h.requests.some(r=>r.url.includes('/release-handoff/')),false);
  });
+
+test('owner incident navigation keeps exact unresolved, pending and history rows distinct',async()=>{
+ const ids=['12345678-1234-4234-8234-123456789ab1','12345678-1234-4234-8234-123456789ab2','12345678-1234-4234-8234-123456789ab3'];
+ const p=row(ids[0]),u={...row(ids[1]),state:'UNCERTAIN'},h0={...row(ids[2]),state:'EXECUTED'};
+ const h=harness({pending:[p],unresolved:{items:[u],total:1,truncated:false},history:[h0],
+  originals:{[ids[0]]:p,[ids[1]]:u,[ids[2]]:h0}});
+ await h.flush();
+ const list=()=>h.elements.get('requests').children.map(e=>e.dataset.requestId);
+ await h.elements.get('requests-tab').onclick();assert.deepEqual(list(),[ids[0]]);
+ await h.elements.get('unresolved-tab').onclick();assert.deepEqual(list(),[ids[1]]);
+ assert.equal(h.elements.get('unresolved-tab')['aria-pressed'],'true');
+ h.elements.get('requests').children[0].onclick();
+ assert.equal(h.location.hash,'#request/'+ids[1]);
+ await h.timers[0].f();await h.flush();
+ assert.ok(h.requests.some(r=>r.url==='/v1/owner/requests/'+ids[1]));
+ assert.match(h.elements.get('detail-feedback').textContent,/Результат неизвестен/);
+ await h.elements.get('history-tab').onclick();assert.deepEqual(list(),[ids[2]]);
+ assert.equal(h.elements.get('unresolved-count').textContent,' · 1');
+ await h.elements.get('unresolved-tab').onclick();assert.deepEqual(list(),[ids[1]]);
+ h.state.unresolvedError=true;await h.timers[0].f();await h.flush();
+ assert.deepEqual(list(),[]);
+ assert.equal(h.elements.get('unresolved-count').textContent,' · ?');
+ assert.match(h.elements.get('status').textContent,/UNKNOWN/);
+ assert.equal(h.requests.filter(r=>r.opts.method==='POST').length,0);
+});
+test('ordinary decision controls precede long preview and do not send decisions on open',async()=>{
+ const p={...row('12345678-1234-4234-8234-123456789abc'),preview:{before:'x'.repeat(8000),after:'y'.repeat(8000)}};
+ const h=harness({pending:[p]});await h.flush();
+ await h.elements.get('requests-tab').onclick();h.elements.get('requests').children[0].onclick();
+ const children=h.elements.get('detail').children;
+ const actions=children.findIndex(e=>e.className==='detail-actions');
+ const preview=children.findIndex(e=>e.tag==='pre');
+ assert.ok(actions>=0&&preview>actions);
+ assert.deepEqual(children[actions].children.filter(e=>e.tag==='button').map(e=>e.textContent),['Подтвердить','Отклонить']);
+ assert.ok(children[preview].textContent.length>16000);
+ assert.equal(h.requests.filter(r=>r.opts.method==='POST').length,0);
+});
