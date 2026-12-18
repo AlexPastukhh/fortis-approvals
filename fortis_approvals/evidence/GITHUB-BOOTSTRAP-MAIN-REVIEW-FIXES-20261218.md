@@ -1,12 +1,14 @@
 # `github.bootstrap_main` — source review fixes evidence (2026-12-18)
 
 **Status:** local source-only candidate in task worktree
-`github-bootstrap-main-design-20261218` on top of local commits `405b5a2a5`
-(second review fixes), `ecf4404c6` (prior first-round review fixes) and
-`269f0ceca`. No PR, publication, merge, Gateway release, Windows runtime change,
-activation, real GitHub bootstrap, or `qwen-fortis` history rewrite was
-performed. The operation remains default-disabled and hard-ASK `{DENY, ASK}`
-with fresh owner WebAuthn.
+`github-bootstrap-main-design-20261218` on top of local commits `405b5a2a5`,
+`ecf4404c6` and `269f0ceca`, with follow-up commits for unlinked/reused-slug
+exact DENY and backlog checkpoint. No merge, Gateway release, Windows runtime
+change, activation, real GitHub bootstrap, or `qwen-fortis` history rewrite was
+performed. Source branch publication/PR uses the standard typed Gateway
+workflow for owner review; exact-head CI, owner merge, separate Gateway release
+and activation remain open gates. The operation remains default-disabled and
+hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
 
 ## Follow-up B1 review fix — unbound exact DENY after pre-observation rename
 

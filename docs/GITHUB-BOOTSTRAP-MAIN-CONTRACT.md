@@ -6,8 +6,10 @@ worktree `2026-12-18` после design review и re-review. Параметры 
 квоты `16 artifacts / 128 MiB` и TTL `24h` приняты владельцем для v1.
 Действующий Gateway, канонический `fortis-approvals/main`, Windows runtime и
 `qwen-fortis` не изменялись. Операция default-disabled и не активирована;
-публикация, PR, merge, Gateway release и реальные GitHub bootstrap-операции не
-выполнялись.
+merge, Gateway release, активация и реальные GitHub bootstrap-операции не
+выполнялись; source candidate публикуется отдельным PR через штатный Gateway
+workflow для owner review, после чего остаются отдельные CI, merge, release и
+activation gates.
 
 ### Что изменено после повторного независимого review (B1/B3/B4)
 

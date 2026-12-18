@@ -11,6 +11,33 @@ readback и принятого source. [Current state](guides/FORTIS-APPROVALS-S
 не означает допуск к нему действующего Gateway (UC-CONT-018).
 Это **единственный backlog этого репозитория**. Пункты здесь не разрешают менять Production. Общее Docker, Tunnel, Windows/Mirror и multi-agent направление принадлежат своим репозиториям; здесь только Gateway-specific задачи. Принятый результат и техническая история остаются в датированных evidence и source runbooks.
 
+## `github.bootstrap_main` — reviewed source candidate checkpoint (2026-12-18)
+
+Source candidate in registered task worktree `github-bootstrap-main-design-20261218`
+adds a default-disabled hard-ASK `{DENY,ASK}` operation for publishing an
+existing clean local `main` history into an owner-created empty private GitHub
+repository, with immutable `repositoryId` binding, strict bundle validation,
+single CAS `main` creation proof, two-channel readback, durable receipt and
+fail-closed `UNCERTAIN`/unresolved-attempt blocking. Review fixes cover B1
+identity-bound exact/legacy DENY (unmatched exact non-ASK always requires
+explicit owner review `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED`;
+alias binding to another repository ID is not sufficient, intentionally
+allowing temporary bootstrap blocking of other repositories as a documented v1
+availability limitation), B3 preservation of ordinary native Git artifact
+evidence without new storage, and B4 reviewed Registry successor migration
+requiring explicit `OWNER_BOOTSTRAP_MAIN_V1` with historical enrollment epochs,
+`latestPin` and `frozenHandoff` preserved. Source regressions: 37 native
+bootstrap tests, 195 related tests, and 16 previously PyYAML-blocked tests via
+the existing read-only Python 3.11 dependency path passed. Contract:
+[GITHUB-BOOTSTRAP-MAIN-CONTRACT.md](GITHUB-BOOTSTRAP-MAIN-CONTRACT.md); evidence:
+[GITHUB-BOOTSTRAP-MAIN-REVIEW-FIXES-20261218.md](../fortis_approvals/evidence/GITHUB-BOOTSTRAP-MAIN-REVIEW-FIXES-20261218.md);
+owner readback runbook: [GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md](GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md).
+Operation remains default-disabled and unactivated. This checkpoint does not
+authorize merge, Gateway release, activation, Windows runtime change or
+`qwen-fortis` bootstrap/publication; exact-head CI, owner review/UI merge,
+separate owner Gateway release, live capability/WebAuthn/bootstrap acceptance
+and the owner decision on historical `C:\Users\<redacted>` paths remain open.
+
 ## Registry Functional V1 — bounded final enrollment evidence (2026-12-10)
 
 PR #311 delivered the F1–F4 source correction with successful exact-head CI,
