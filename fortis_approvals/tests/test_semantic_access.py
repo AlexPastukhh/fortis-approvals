@@ -192,6 +192,101 @@ class SemanticAccessTests(fixture.LineageFixture,unittest.TestCase):
         self.assertIn('data',self.access.read('owner-actor',allowed,allow_only=True))
         self.assertEqual(self.core.owner_list(pending=False),before)
 
+    def test_owner_passive_route_denies_ask_without_core_or_provider_effect(self):
+        before={p.name:p.read_bytes() for p in self.root.glob('*.sqlite')}
+        q=self.query('get_component',{'subject':self.subjects[0]})
+        with patch.object(self.transport,'read',wraps=self.transport.read) as provider:
+            code,out=self.http(PREFIX+'/read-passive',q,owner=True)
+            self.assertEqual((code,out),(403,{'error':'READ_APPROVAL_REQUIRED'}))
+            self.assertEqual(provider.call_count,0)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.glob('*.sqlite')})
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        # The same exact query can be explicitly requested through the
+        # existing ASK path; passive refresh never consumes the approval.
+        code,out=self.http(PREFIX+'/read',q,owner=True)
+        self.assertEqual((code,out['state']),(200,'PENDING'))
+        row=self.core._read(q['requestId'])
+        self.core.owner_decide(q['requestId'],'approve',self.owner.proof(q['requestId'],row['fingerprint'],'approve'))
+        approved={p.name:p.read_bytes() for p in self.root.glob('*.sqlite')}
+        self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True)[0],403)
+        self.assertEqual(self.core._read(q['requestId'])['state'],'EXECUTED')
+        self.assertEqual(approved,{p.name:p.read_bytes() for p in self.root.glob('*.sqlite')})
+        code,out=self.http(PREFIX+'/read',q,owner=True)
+        self.assertEqual(code,200,out)
+        self.assertEqual(out['data']['data']['subject'],self.subjects[0])
+
+    def test_owner_original_read_after_session_restart_uses_exact_one_shot(self):
+        # The synthetic verifier signs 'test-owner', while the generic
+        # fixture session normally names 'owner'. Model a consistent
+        # authenticated owner for this exact owner/receipt check.
+        session=self.owner.session
+        scoped=patch.object(self.owner,'session',side_effect=lambda *a,**kw:{**session(*a,**kw),'owner':'test-owner'})
+        scoped.start();self.addCleanup(scoped.stop)
+        self.access.owner_actor=lambda name:'owner-actor' if name=='test-owner' else None
+        q=self.query('get_component',{'subject':self.subjects[0]})
+        ident=q['requestId']
+        code,out=self.http(PREFIX+'/read',q,owner=True)
+        self.assertEqual((code,out['state']),(200,'PENDING'))
+        with patch.object(self.transport,'read',wraps=self.transport.read) as reader:
+            self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True)[0],403)
+            row=self.core._read(ident)
+            self.core.owner_decide(ident,'approve',self.owner.proof(ident,row['fingerprint'],'approve'))
+            # No browser-side saved query or continuation object. Recreate
+            # the Portal over the same durable Core, like a new session.
+            self.ownerportal=SemanticOwnerPortal(self.portal,self.access,
+                repository=self.scope['repository'],target='scope',discovery=lambda *_:[self.pr])
+            self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True)[0],403)
+            with patch.object(self.core,'_policy',return_value='ALLOW'):
+                self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True)[0],403)
+            with patch.object(self.access,'owner',return_value='agent-1'):
+                self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True)[0],403)
+            with patch.object(self.owner,'session',return_value={'owner':'other-owner','csrf':'csrf'}),patch.object(
+                    self.access,'owner',return_value='owner-actor'):
+                self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True)[0],403)
+            self.assertEqual(self.http(PREFIX+'/read-original',
+                {'requestId':ident,'query':q},owner=True)[0],403)
+            self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True,
+                extra={'HTTP_X_FORTIS_CSRF':'invalid'})[0],403)
+            self.assertEqual(reader.call_count,0)
+            code,out=self.http(PREFIX+'/read-original',{'requestId':ident},owner=True)
+            self.assertEqual(code,200,out)
+            self.assertEqual(out['requestId'],ident)
+            self.assertEqual(out['data']['data']['subject'],self.subjects[0])
+            self.assertEqual(self.http(PREFIX+'/read-original',{'requestId':ident},owner=True),
+                             (403,{'error':'OWNER_READ_APPROVAL_ALREADY_USED'}))
+            self.assertEqual(reader.call_count,1)
+        self.assertEqual(len(self.core.owner_list(pending=False)),1)
+        self.assertEqual(self.core.owner_list(),[])
+
+    def test_owner_passive_route_scope_csrf_and_policy_change(self):
+        q=self.query()
+        before={p.name:p.read_bytes() for p in self.root.glob('*.sqlite')}
+        self.assertEqual(self.http(PREFIX+'/capabilities',{},owner=True,
+            extra={'REQUEST_METHOD':'GET','CONTENT_LENGTH':'0'})[0],200)
+        # Capability is not authorization for a later request.
+        original=self.core._policy
+        with patch.object(self.core,'_policy',return_value='ASK'):
+            self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True),
+                             (403,{'error':'READ_APPROVAL_REQUIRED'}))
+        with patch.object(self.core,'_policy',return_value='DENY'):
+            self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True)[0],403)
+        self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True,
+            extra={'HTTP_X_FORTIS_CSRF':'bad'})[0],403)
+        self.assertEqual(self.http(PREFIX+'/read-passive',{**q,'target':'other'},owner=True)[0],403)
+        self.assertEqual(self.http(PREFIX+'/read-passive',{**q,'allow_only':False},owner=True)[0],403)
+        # A policy change during transport must not release stale data.
+        transport=self.transport.read;changed=[False]
+        def observe(*args):
+            result=transport(*args);changed[0]=True;return result
+        with patch.object(self.transport,'read',side_effect=observe),patch.object(
+                self.core,'_policy',side_effect=lambda a,b:'ASK' if changed[0] else original(a,b)):
+            self.assertEqual(self.http(PREFIX+'/read-passive',q,owner=True)[0],403)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.glob('*.sqlite')})
+        code,out=self.http(PREFIX+'/read-passive',q,owner=True)
+        self.assertEqual(code,200,out)
+        self.assertEqual(before,{p.name:p.read_bytes() for p in self.root.glob('*.sqlite')})
+
     def test_owner_and_machine_write_provenance(self):
         q=self.query('report_release_result',self.report())
         status,result=self.http(PREFIX+'/submit',q,owner=True)
@@ -289,25 +384,302 @@ class SemanticAccessTests(fixture.LineageFixture,unittest.TestCase):
         self.assertNotIn('preEffect',out)
         self.assertEqual(self.core._read(q['requestId'])['state'],'PENDING')
 
+    def scan_status(self, ident=None):
+        path=PREFIX+'/discover-status'+('/'+ident if ident else '')
+        status,out=self.http(path,{},owner=True,
+            extra={'REQUEST_METHOD':'GET','CONTENT_LENGTH':'0'})
+        self.assertEqual(status,200,out)
+        return out['attempt']
+
+    def scan_prepare(self, ident=None, previous=None):
+        ident=ident or uid()
+        code,out=self.http(PREFIX+'/discover-prepare',
+            {'requestId':ident,'previous':previous},owner=True)
+        self.assertEqual(code,200,out)
+        self.assertEqual((out['attempt']['requestId'],out['attempt']['state']),(ident,'RESERVED'))
+        return ident
+
+    def scan_ack(self, row):
+        code,out=self.http(PREFIX+'/discover-ack',
+            {'requestId':row['requestId'],'digest':row['digest']},owner=True)
+        self.assertEqual(code,200,out)
+        self.assertTrue(out['attempt']['acknowledged'])
+
+    def scan(self, *, acknowledge=True):
+        current=self.scan_status()
+        ident=self.scan_prepare(previous=current['requestId'] if current else None)
+        code,out=self.http(PREFIX+'/discover',{'requestId':ident},owner=True)
+        row=self.scan_status(ident)
+        if acknowledge:
+            self.scan_ack(row)
+        return code,out
+
+    def test_discovery_read_failure_is_bounded_and_does_not_submit(self):
+        from fortis_approvals.extensions.native_merge_discovery import NativeMergeDiscovery
+        from fortis_approvals.integrations.github.gateway.transport import GitHubTransportError
+        from fortis_approvals.integrations.github.gateway.adapter import GitHubAdapter
+        from types import SimpleNamespace
+        # Real scan/observe logic; provider reads isolated. No live credentials.
+        reader=object.__new__(NativeMergeDiscovery)
+        reader.repository=self.scope['repository']
+        reader.adapter=SimpleNamespace(_project_branch=GitHubAdapter._project_branch)
+        row={'number':42,'draft':False,'state':'open','merged':False,
+             'head':{'sha':'a'*40},'base':{'ref':'main','sha':'b'*40}}
+        self.ownerportal.discovery=reader
+        before=self.domain.snapshot()
+        with patch.object(reader,'_list',return_value=[row]),patch.object(
+                reader,'_get',side_effect=GitHubTransportError(
+                    'GITHUB_HTTP_403',signal='private-provider-detail')):
+            status,out=self.scan()
+        self.assertEqual((status,out),(500,{'error':'OUTCOME_UNCONFIRMED',
+            'diagnostic':{'stage':'main','code':'GITHUB_HTTP_403','number':42}}))
+        attempt=self.scan_status()
+        self.assertEqual((attempt['state'],attempt['result'],attempt['mutations']),
+                         ('NO_EFFECT',out['diagnostic'],[]))
+        self.assertTrue(attempt['acknowledged'])
+        with patch.object(reader,'_list',side_effect=RuntimeError('secret-text')):
+            status,out=self.scan()
+        self.assertEqual((status,out),(500,{'error':'OUTCOME_UNCONFIRMED',
+            'diagnostic':{'stage':'inventory-initial','code':'RUNTIME_ERROR'}}))
+        with patch.object(reader,'_list',side_effect=[[row],RuntimeError('secret-text')]),patch.object(
+                reader,'_get',return_value={'name':'main','commit':{'sha':'c'*40}}):
+            status,out=self.scan()
+        self.assertEqual((status,out),(500,{'error':'OUTCOME_UNCONFIRMED',
+            'diagnostic':{'stage':'inventory-final','code':'RUNTIME_ERROR'}}))
+        with patch.object(reader,'_list',return_value=[row]),patch.object(
+                reader,'_get',return_value={'name':'main','commit':{'sha':'c'*40}}):
+            status,out=self.scan()
+        self.assertEqual((status,out),(200,[{'number':42,'state':'BLOCKED','reason':'BASE_CHANGED'}]))
+        self.assertEqual(self.core.owner_list(pending=True),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        self.assertEqual(self.provider.calls,0)
+        self.assertEqual(self.domain.snapshot(),before)
+
+    def test_discovery_lost_submit_ack_remains_unknown_not_read_failure(self):
+        submit=self.access.submit
+        def lost_ack(*args,**kwargs):
+            submit(*args,**kwargs)
+            raise RuntimeError('private error after durable submit')
+        with patch.object(self.access,'submit',side_effect=lost_ack):
+            status,out=self.scan(acknowledge=False)
+        self.assertEqual((status,out),(500,{'error':'OUTCOME_UNCONFIRMED'}))
+        attempt=self.scan_status()
+        self.assertEqual(attempt['state'],'UNKNOWN')
+        self.assertFalse(attempt['acknowledged'])
+        self.assertEqual(self.http(PREFIX+'/discover-ack',
+            {'requestId':attempt['requestId'],'digest':attempt['digest']},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover-cancel',
+            {'requestId':attempt['requestId']},owner=True)[0],409)
+        self.pr={**self.pr,'headSha':'d'*40}
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':attempt['requestId']},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover',
+            {'requestId':attempt['requestId']},owner=True)[0],409)
+        rows=self.core.owner_list(pending=True)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]['state'],'PENDING')
+        self.assertEqual(attempt['mutations'],[{'kind':'SUBMIT','requestId':rows[0]['requestId']}])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        self.assertEqual(self.provider.calls,0)
+
+    def test_discovery_reservation_ack_loss_fences_late_dispatch(self):
+        # An old client cannot bypass durable admission with the former DTO.
+        self.assertEqual(self.http(PREFIX+'/discover',{},owner=True)[0],403)
+        self.assertIsNone(self.scan_status())
+        self.assertEqual(self.core.owner_list(),[])
+        # Before reserve insert, only status can say no current attempt;
+        # no execute is possible without an admitted ticket.
+        missing=uid()
+        self.assertEqual(self.http(PREFIX+'/discover',{'requestId':missing},owner=True)[0],409)
+        # Lost prepare ACK: discard reply and reconstruct a new Portal.
+        ident=uid()
+        self.http(PREFIX+'/discover-prepare',{'requestId':ident,'previous':None},owner=True)
+        self.ownerportal=SemanticOwnerPortal(self.portal,self.access,
+            repository=self.scope['repository'],target='scope',discovery=lambda *_:[self.pr])
+        row=self.scan_status(ident)
+        self.assertEqual((row['state'],row['mutations']),('RESERVED',[]))
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':None},owner=True)[0],409)
+        code,out=self.http(PREFIX+'/discover-cancel',{'requestId':ident},owner=True)
+        self.assertEqual((code,out['attempt']['state']),(200,'CANCELLED'))
+        self.assertEqual(self.http(PREFIX+'/discover',{'requestId':ident},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':ident},owner=True)[0],409)
+        self.scan_ack(out['attempt'])
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':missing,'previous':None},owner=True)[0],409)
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+        self.scan_prepare(previous=ident)
+
+    def test_discovery_complete_ack_loss_reads_original_and_requires_exact_ack(self):
+        ident=self.scan_prepare()
+        # The HTTP response is lost after the owning result was committed.
+        code,rows=self.http(PREFIX+'/discover',{'requestId':ident},owner=True)
+        self.assertEqual(code,200,rows)
+        self.ownerportal=SemanticOwnerPortal(self.portal,self.access,
+            repository=self.scope['repository'],target='scope',discovery=lambda *_:[self.pr])
+        attempt=self.scan_status(ident)
+        self.assertEqual((attempt['state'],attempt['result']),('COMPLETE',rows))
+        self.assertFalse(attempt['acknowledged'])
+        self.assertEqual(attempt['mutations'],[{'kind':'SUBMIT','requestId':rows[0]['requestId']}])
+        self.assertEqual(self.http(PREFIX+'/discover',{'requestId':ident},owner=True)[0],409)
+        self.pr={**self.pr,'headSha':'d'*40}
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':ident},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover-ack',
+            {'requestId':ident,'digest':'0'*64},owner=True)[0],409)
+        self.assertEqual(self.core._read(rows[0]['requestId'])['state'],'PENDING')
+        self.scan_ack(attempt)
+        self.assertTrue(self.scan_status(ident)['acknowledged'])
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':None},owner=True)[0],409)
+        newer=self.scan_prepare(previous=ident)
+        code,changed=self.http(PREFIX+'/discover',{'requestId':newer},owner=True)
+        self.assertEqual(code,200,changed)
+        self.assertEqual(self.core._read(rows[0]['requestId'])['state'],'STALE')
+        self.assertEqual(self.scan_status(ident)['result'],rows)
+        self.assertEqual(self.provider.calls,0)
+
+    def test_discovery_concurrent_tabs_and_original_running_fence(self):
+        from threading import Event,Thread
+        entered,release=Event(),Event()
+        calls=[];results=[]
+        def reader(*_):
+            calls.append(1)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError('fixture timed out')
+            return [self.pr]
+        self.ownerportal.discovery=reader
+        first=self.scan_prepare()
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':None},owner=True)[0],409)
+        thread=Thread(target=lambda:results.append(self.http(PREFIX+'/discover',
+            {'requestId':first},owner=True)))
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            running=self.scan_status(first)
+            self.assertEqual(running['state'],'RUNNING')
+            self.assertEqual(self.http(PREFIX+'/discover',{'requestId':first},owner=True)[0],409)
+            self.assertEqual(self.http(PREFIX+'/discover-prepare',
+                {'requestId':uid(),'previous':first},owner=True)[0],409)
+            self.assertEqual(self.http(PREFIX+'/discover-cancel',{'requestId':first},owner=True)[0],409)
+            self.assertEqual(self.http(PREFIX+'/discover-ack',
+                {'requestId':first,'digest':running['digest']},owner=True)[0],409)
+            self.assertEqual(self.core.owner_list(),[])
+        finally:
+            release.set();thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls,[1])
+        self.assertEqual(results[0][0],200)
+        self.assertEqual(len(self.core.owner_list()),1)
+        self.assertEqual(self.scan_status(first)['state'],'COMPLETE')
+
+    def test_discovery_parallel_reservations_have_one_winner(self):
+        from threading import Barrier,Thread
+        barrier=Barrier(2)
+        results=[]
+        ids=[uid(),uid()]
+        def prepare(ident):
+            barrier.wait(timeout=5)
+            results.append((ident,self.http(PREFIX+'/discover-prepare',
+                {'requestId':ident,'previous':None},owner=True)))
+        threads=[Thread(target=prepare,args=(ident,)) for ident in ids]
+        for thread in threads:thread.start()
+        for thread in threads:thread.join(5)
+        self.assertTrue(all(not t.is_alive() for t in threads))
+        self.assertEqual(sorted(result[0] for _,result in results),[200,409])
+        winner=next(ident for ident,result in results if result[0]==200)
+        self.assertEqual(self.scan_status()['requestId'],winner)
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+
+    def test_discovery_error_before_core_insert_preserves_original_unknown(self):
+        ident=self.scan_prepare()
+        with patch.object(self.access,'submit',side_effect=RuntimeError('lost before insert')):
+            code,out=self.http(PREFIX+'/discover',{'requestId':ident},owner=True)
+        self.assertEqual((code,out),(500,{'error':'OUTCOME_UNCONFIRMED'}))
+        row=self.scan_status(ident)
+        self.assertEqual(row['state'],'UNKNOWN')
+        self.assertEqual(len(row['mutations']),1)
+        original=row['mutations'][0]
+        self.assertEqual(original['kind'],'SUBMIT')
+        with self.core._db() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM requests WHERE id=?',
+                (original['requestId'],)).fetchone())
+        # Absence of a child UUID alone cannot acknowledge a possibly
+        # interrupted scan. A separate owning recovery remains necessary.
+        self.assertEqual(self.http(PREFIX+'/discover-ack',
+            {'requestId':ident,'digest':row['digest']},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':ident},owner=True)[0],409)
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+
+    def test_discovery_interrupted_process_keeps_running_after_reopen(self):
+        ident=self.scan_prepare()
+        def interrupted(*_):
+            raise SystemExit('fixture interrupted')
+        self.ownerportal.discovery=interrupted
+        with self.assertRaises(SystemExit):
+            self.http(PREFIX+'/discover',{'requestId':ident},owner=True)
+        self.ownerportal=SemanticOwnerPortal(self.portal,self.access,
+            repository=self.scope['repository'],target='scope',discovery=lambda *_:[self.pr])
+        row=self.scan_status(ident)
+        self.assertEqual((row['state'],row['mutations']),('RUNNING',[]))
+        self.assertEqual(self.http(PREFIX+'/discover-cancel',{'requestId':ident},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover',{'requestId':ident},owner=True)[0],409)
+        self.assertEqual(self.http(PREFIX+'/discover-prepare',
+            {'requestId':uid(),'previous':ident},owner=True)[0],409)
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+
+    def test_discovery_status_readonly_policy_and_maintenance(self):
+        from fortis_approvals.extensions.discovery_attempts import _TABLE
+        with self.core._db() as db:
+            before=db.execute("SELECT name FROM sqlite_master WHERE name=?",(_TABLE,)).fetchall()
+        self.assertIsNone(self.scan_status())
+        with self.core._db() as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master WHERE name=?",(_TABLE,)).fetchall(),before)
+        ident=self.scan_prepare()
+        self.assertEqual(self.http(PREFIX+'/discover-status/'+ident,{},owner=True)[0],403)
+        self.assertEqual(self.http(PREFIX+'/discover-cancel',{'requestId':ident},owner=True,
+            extra={'HTTP_X_FORTIS_CSRF':'invalid'})[0],403)
+        self.ctrl.available=False
+        # Status is a local scoped read, not a GitHub read or a write.
+        self.assertEqual(self.scan_status(ident)['state'],'RESERVED')
+        self.assertEqual(self.http(PREFIX+'/discover',{'requestId':ident},owner=True)[0],403)
+        self.assertEqual(self.http(PREFIX+'/discover-cancel',{'requestId':ident},owner=True)[0],403)
+        self.assertEqual(self.scan_status(ident)['state'],'RESERVED')
+        self.ctrl.available=True
+        with patch.object(self.access,'discovery_authorizer',return_value=lambda:False):
+            self.assertEqual(self.http(PREFIX+'/discover-status',{},owner=True,
+                extra={'REQUEST_METHOD':'GET','CONTENT_LENGTH':'0'})[0],403)
+            self.assertEqual(self.http(PREFIX+'/discover',{'requestId':ident},owner=True)[0],403)
+        self.assertEqual(self.core.owner_list(),[])
+        self.assertEqual(self.core.owner_list(pending=False),[])
+
     def test_discovery_dedup_terminal_rejection_no_auto_reproposal(self):
-        status,first=self.http(PREFIX+'/discover',{},owner=True)
+        status,first=self.scan()
         self.assertEqual(status,200)
         self.assertEqual(first[0]['state'],'PENDING')
-        status,second=self.http(PREFIX+'/discover',{},owner=True)
+        status,second=self.scan()
         self.assertEqual(first,second)
         row=self.core._read(first[0]['requestId'])
         self.core.owner_decide(row['requestId'],'reject',self.owner.proof(row['requestId'],row['fingerprint'],'reject'))
-        status,third=self.http(PREFIX+'/discover',{},owner=True)
+        status,third=self.scan()
         self.assertEqual(third[0]['state'],'REJECTED')
         self.assertEqual(self.provider.calls,0)
         self.assertEqual(len(self.core.owner_list(pending=False)),1)
 
     def test_refresh_settles_changed_head_pending_without_touching_approval(self):
-        status,first=self.http(PREFIX+'/discover',{},owner=True)
+        status,first=self.scan()
         self.assertEqual((status,first[0]['state']),(200,'PENDING'))
         original=first[0]['requestId']
         self.pr={**self.pr,'headSha':'d'*40}
-        status,second=self.http(PREFIX+'/discover',{},owner=True)
+        status,second=self.scan()
         self.assertEqual((status,second[0]['state']),(200,'PENDING'))
         self.assertNotEqual(second[0]['requestId'],original)
         self.assertEqual(self.core._read(original)['state'],'STALE')

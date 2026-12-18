@@ -87,6 +87,10 @@ class AuthorityPeer:
                 return result
             candidate=self.resource_candidate(self.owner,self.actor)
             sc.need(self.credentials() is True and self.core.auth.owner_actor(self.owner)==self.actor and allowed()==before,ERROR)
+            if candidate is not None:
+                from .maintenance_interlock_reader import ordinary_resource_candidate
+                ordinary_resource_candidate(candidate)
+                sc.need(candidate['buildBinding']['inputs']['controllerSha256']==value['controllerSha256'],ERROR)
             if value['operation']=='ordinary_candidate':return candidate
             sc.need(candidate is not None and candidate==value['candidate'],ERROR)
             return sc.digest({'policyVersion':before,'request':value})

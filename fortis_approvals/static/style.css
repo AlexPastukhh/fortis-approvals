@@ -153,3 +153,16 @@ pre{background:var(--soft);color:var(--text)}
 #semantic-registry-summary strong,#semantic-registry-summary span{display:block}
 #semantic-registry-summary strong{font-size:1.4rem}
 #semantic-registry-summary>p{flex-basis:100%;margin:0}
+
+/* Owner workplaces: keep the V2 palette and bounded lists. */
+#management-menu{position:relative;align-self:center}
+#management-menu summary{cursor:pointer;padding:.4rem .6rem;border:1px solid var(--border);border-radius:6px}
+#management-menu[data-active=true] summary{background:var(--selection)}
+.management-actions{display:grid;gap:.35rem;position:absolute;z-index:5;min-width:15rem;padding:.5rem;background:var(--surface);border:1px solid var(--border);border-radius:6px;right:0}
+.dashboard-panel{padding:.8rem 1rem;margin:.75rem 0;border:1px solid var(--border);border-radius:8px;background:var(--surface)}
+.dashboard-panel h3{margin:0 0 .4rem}
+.dashboard-row{display:block;width:100%;text-align:left;overflow-wrap:anywhere;margin:.35rem 0}
+#workspace-scope,#workspace-freshness{margin:.25rem 0;overflow-wrap:anywhere}
+#request-navigation{margin-top:1rem}
+[hidden]{display:none!important}
+@media(max-width:600px){.management-actions{position:static;min-width:0}#management-menu{max-width:100%}.dashboard-panel{padding:.65rem}}

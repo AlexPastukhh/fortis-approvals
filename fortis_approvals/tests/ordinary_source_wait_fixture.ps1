@@ -87,6 +87,9 @@ function Invoke-OrdinaryMaterialPublication {param($Request)
     return @{baseDigest=('f'*64)}
 }
 function Assert-Release-Production {}
+function Assert-OrdinaryBuildBinding {param($Candidate,$ControllerSha) if($ControllerSha -cne (Get-FileHash -LiteralPath $script:ControllerPath -Algorithm SHA256).Hash.ToLowerInvariant()){throw 'FIXTURE_CONTROLLER_CHANGED'}}
+function New-OrdinaryBuildContext {param($Record) # Explicit Docker/context fixture seam.
+}
 function Assert-OrdinaryResourceCapacity {param($Source,$Candidate,$BuildPeak) return $true}
 function Read-OrdinaryNamedResource {param($Record,$Role,$Name) return $script:Seen[$Role]}
 function New-OrdinaryNamedResource {param($Record,$Role,$Name)

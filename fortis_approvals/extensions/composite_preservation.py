@@ -82,7 +82,7 @@ def install_checked(db, *, expected):
             'coreRowsDigest': expected['coreRowsDigest']}
 
 
-def inspect_companion(db):
+def inspect_companion(db, *, _legacy_discovery_schema=False):
     """Full bounded journal replay and parent coverage on a read-only snapshot.
 
     Local structural/evidence accounting only. No provider lookup, no
@@ -91,6 +91,15 @@ def inspect_companion(db):
     """
     _read_transaction(db)
     journal.check_schema(db)
+    from .discovery_attempts import inspect_history, _TABLE as discovery_table
+    has_discovery=inspect_history(db)
+    schema=_schema(db)
+    if _legacy_discovery_schema:
+        # Only the exact validated table + its autoindex may be projected
+        # away for the original active empty-parent pin. Full staged/frozen
+        # witnesses and all other schemas remain exact.
+        need(has_discovery,'COMPOSITE_COMPANION_PIN_CHANGED')
+        schema=[r for r in schema if r[2]!=discovery_table]
     expected = [r[0] for r in db.execute(
         "SELECT id FROM requests WHERE "+_PARENT_SQL+" ORDER BY id LIMIT ?",
         (*_GROUPS, _MAX_PARENTS + 1))]
@@ -119,7 +128,7 @@ def inspect_companion(db):
     merge_capture.inspect(db)
     return {
         'schemaVersion': journal.SCHEMA_VERSION,
-        'schemaDigest': digest(_schema(db)),
+        'schemaDigest': digest(schema),
         'parents': len(actual), 'parentStates': counts,
         'mergeCaptures': _rows_digest(db.execute('SELECT * FROM composite_merge_captures ORDER BY parent_id')),
         'instances': _rows_digest(db.execute(

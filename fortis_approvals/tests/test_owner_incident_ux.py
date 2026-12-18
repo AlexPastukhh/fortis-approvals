@@ -12,17 +12,21 @@ class OwnerIncidentUXSourceTests(unittest.TestCase):
     def test_visible_unresolved_tab_distinct_from_pending_and_history(self):
         self.assertIn('id="unresolved-tab"',HTML)
         self.assertIn("api('/v1/owner/unresolved')",APP)
-        self.assertIn("tab==='unresolved'?unresolved.items:null",APP)
+        refresh=APP.split('async function refresh(){',1)[1].split('function line(',1)[0]
+        self.assertIn('ownerReadback.unresolved=unresolved',refresh)
+        self.assertIn("['pending','unresolved','history'].includes(tab)",refresh)
+        self.assertIn('const value=ownerReadback[tab]',refresh)
+        self.assertIn('render(value?.items??[])',refresh)
+        self.assertIn("switchWorkspaceTab('unresolved')",APP)
         self.assertIn("api('/v1/owner/requests/'+id)",APP)
         self.assertIn('unresolved-count',APP)
 
     def test_approve_reject_controls_first_and_sticky(self):
-        show=APP.split('function show(row){',1)[1].split('function decisionMessage',1)[0]
+        show=APP.split('function show(row,',1)[1].split('function decisionMessage',1)[0]
         self.assertLess(show.index('area.append(controls,feedback)'),show.index('area.append(preview)'))
         self.assertIn("btn.onclick=action(()=>decide(row,decision))",show)
-        self.assertIn('position:sticky',CSS)
-        self.assertIn('.detail-actions',CSS)
-        self.assertIn('max-height:55vh',CSS)
+        self.assertRegex(CSS,r'\.detail-actions\s*\{[^}]*position:sticky')
+        self.assertRegex(CSS,r'#detail pre\s*\{[^}]*max-height:55vh')
 
     def test_owner_feedback_and_no_automatic_repeated_decisions(self):
         self.assertIn('decisionBusy=true;lockDetailActions(true)',APP)

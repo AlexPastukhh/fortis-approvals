@@ -13,11 +13,13 @@ _MAX_RESPONSE = 262144
 
 
 class SemanticRegistry:
-    def __init__(self, domain, *, authorize, clock, authorize_context=None):
+    def __init__(self, domain, *, authorize, clock, authorize_context=None, ordinary_resolver=None):
         sc.need(type(domain) is ReleaseDomain and callable(authorize) and callable(clock))
         sc.need(authorize_context is None or callable(authorize_context))
         self.domain,self.authorize,self.clock=domain,authorize,clock
         self.authorize_context=authorize_context
+        sc.need(ordinary_resolver is None or callable(ordinary_resolver))
+        self.ordinary_resolver=ordinary_resolver
 
     def _allowed(self, actor, operation, subject):
         return self.authorize(actor,operation,subject) is True
@@ -64,11 +66,16 @@ class SemanticRegistry:
         if operation=='plan_batch':
             for item in p['items']:
                 self._require(actor,operation,item['subject'])
-            result=plan(view,p['items'],visible=lambda subject:self._allowed(actor,operation,subject))
+            result=plan(view,p['items'],visible=lambda subject:self._allowed(actor,operation,subject),
+                        ordinary_resolver=self.ordinary_resolver)
             for target in result['targets']:
                 profile=profiles[key(target['subject'])]
                 target['restrictionDigest']=(restriction_digest(profile_digest,profile)
                                              if profile['maintenance'] is not None else None)
+            # Bind the final published plan including restrictions and the
+            # original registered build evidence, not an intermediate DTO.
+            result.pop('planFingerprint')
+            result['planFingerprint']=sc.digest(result)
         elif 'subject' in p:
             subject=p['subject']
             self._require(actor,operation,subject)

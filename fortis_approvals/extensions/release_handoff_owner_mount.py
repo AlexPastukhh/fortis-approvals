@@ -601,11 +601,43 @@ class ProtectedReleaseMount:
                     and all(c['status'] in ('PASS','NOT_APPLICABLE') or
                             c['status']=='REQUIRED' and c['code'] in ('BUILD_REQUIRED','DEPENDENCY_RELEASE_FIRST')
                             and c['subject'] in subjects for c in plan['checks']),ERROR)
+            from .successor_impact import validate_registered_build_binding
+            from .maintenance_interlock_reader import ordinary_resource_candidate
+            sc.need('ordinaryBuildBinding' in plan
+                    and plan['planFingerprint']==sc.digest({k:v for k,v in plan.items() if k!='planFingerprint'})
+                    and plan['snapshotRevision']==cp['snapshotRevision'] and plan['eventDigest']==cp['eventDigest'],ERROR)
+            build=validate_registered_build_binding(plan['ordinaryBuildBinding'])
+            inputs=build['inputs']
+            sc.need(build['instanceId']==gate.instance_id and build['releaseId']==release
+                    and build['sourceRevision']==receipt['sourceRevision']
+                    and build['sourceEventDigest']==receipt['eventDigest']
+                    and build['registrationDigest']==sc.digest(receipt)
+                    and build['proposalDigest']==sc.digest(proposal)
+                    and inputs['sourceSha']==receipt['sourceCursor']
+                    and all(inputs[k]==proposal[k] for k in ('repository','treeSha','catalogSha256','profileDigest'))
+                    and [r['subject'] for r in inputs['roles']]==subjects
+                    and proposal['targets']==[{'subject':s,'actions':['image-rebuild']} for s in subjects],ERROR)
+            # The build groups must actually consume these pins, not carry
+            # an unused decorative descriptor next to a different plan.
+            by_subject={sc.subject_key(r['subject']):r['source'] for r in items}
+            expected_groups=[]
+            for role in inputs['roles']:
+                subject=role['subject'];source=by_subject[sc.subject_key(subject)]
+                expected_groups.append({'identity':{'repository':successor.repository,
+                    **{k:role[k] for k in ('buildUnitId','recipeDigest','configDigest')},**source},
+                    'subjects':[subject],'artifactState':'BUILD_REQUIRED' if source['artifactSha256'] is None else 'PINNED',
+                    'affectedUnselected':[]})
+                sc.need(sum(c['code']=='BUILD_INPUT_BINDING' and c['status']=='PASS' and c['subject']==subject
+                            for c in plan['checks'])==1,ERROR)
+            sc.need(sorted(plan['buildGroups'],key=sc.canonical)==sorted(expected_groups,key=sc.canonical)
+                    and sorted([{'subject':r['subject'],'source':r['source']} for r in plan['targets']],key=sc.canonical)
+                        ==sorted(items,key=sc.canonical),ERROR)
             sc.need(gate._snapshot()==(record,holds) and not gate._context_fenced()
                     and not gate._local_uncertain and transport.profile(source_checkpoint=True)==view and scope(owner,actor),ERROR)
-            return {'releaseId':release,'sourceSha':receipt['sourceCursor'],'sourceRevision':revision,'sourceCursor':cp['sourceCursor'],
+            return ordinary_resource_candidate({'releaseId':release,'sourceSha':receipt['sourceCursor'],'sourceRevision':revision,'sourceCursor':cp['sourceCursor'],
                 'treeSha':proposal['treeSha'],'catalogSha256':proposal['catalogSha256'],'normalDigest':sc.digest(record),
-                'registrationDigest':sc.digest(receipt),'proposalDigest':sc.digest(proposal),'planDigest':plan['planFingerprint']}
+                'registrationDigest':sc.digest(receipt),'proposalDigest':sc.digest(proposal),'planDigest':plan['planFingerprint'],
+                'buildBinding':build})
         def historical_terminal(db,entry,proof):
             from .release_check_approval import sealed_check_history
             job=entry['job'];status=proof['status']

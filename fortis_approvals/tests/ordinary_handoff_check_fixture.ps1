@@ -7,10 +7,14 @@ $ast=[Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $PSScriptRoot '../deploy/Manage-Integrations.ps1'),[ref]$null,[ref]$null)
 foreach($Name in @('Open-ReleaseControllerLock','Invoke-OrdinaryCheck','Read-OrdinaryUnusedHandoff','Assert-OrdinaryHandoffReplacement','Prepare-SuccessorMaintenanceContext',
     'Read-OrdinaryNativePreflight','Start-SuccessorMaintenanceCheck','Read-OrdinarySuccessorFreeze',
-    'Complete-OrdinarySuccessorCheck','Complete-SuccessorMaintenanceCheck','Settle-TypedContext','Read-TypedContextAnchor')){
-    $node=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $Name},$true)
-    if(-not $node){throw "FIXTURE_FUNCTION_MISSING $Name"}
-    . ([scriptblock]::Create($node.Extent.Text))
+    'Complete-OrdinarySuccessorCheck','Complete-SuccessorMaintenanceCheck','Settle-TypedContext','Read-TypedContextAnchor',
+    'Read-ReleaseHandoffFlag')){
+    # Do not select nested self-test stubs which precede the production
+    # definition (notably Read-OrdinaryNativePreflight).
+    $Nodes=@($ast.EndBlock.Statements|Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $Name})
+    if($Nodes.Count -ne 1){throw "FIXTURE_FUNCTION_MISSING_OR_AMBIGUOUS $Name"}
+    . ([scriptblock]::Create($Nodes[0].Extent.Text))
 }
 function Rpc {
     param([string]$Op,$Value=$null)
@@ -90,9 +94,10 @@ function New-SuccessorApplyVerifyPayload {param($Payload,$Seal,$Transitions,$Dig
     @{action='fixture-check-verify';interlockDigest=$Digest;attemptId=$Payload.attemptId}
 }
 if($Data.actualFreeze){
-    $node=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
-        $n.Name -ceq 'New-SuccessorApplyVerifyPayload' -and $n.Extent.Text.Contains('$Verify.action=')},$true)
-    . ([scriptblock]::Create($node.Extent.Text))
+    $Nodes=@($ast.EndBlock.Statements|Where-Object {
+        $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq 'New-SuccessorApplyVerifyPayload'})
+    if($Nodes.Count -ne 1){throw 'FIXTURE_FUNCTION_MISSING_OR_AMBIGUOUS New-SuccessorApplyVerifyPayload'}
+    . ([scriptblock]::Create($Nodes[0].Extent.Text))
 }
 $ControllerLock=Open-ReleaseControllerLock
 try {

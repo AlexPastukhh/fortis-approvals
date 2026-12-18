@@ -442,8 +442,14 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
             # journal can legitimately grow; retain full schema, replay,
             # coverage and receipt validation, not equality to old data.
             if not release_active or not companion['parents']:
-                need(digest(companion) == expected_companion_digest,
-                     'COMPOSITE_COMPANION_PIN_CHANGED')
+                exact=digest(companion)==expected_companion_digest
+                # First explicit discovery may add its known durable ledger
+                # after activation without adding a composite parent. Keep
+                # the original empty-parent schema pin exact except for that
+                # independently validated table. Never project a staged copy.
+                if not exact and release_active and not companion['parents']:
+                    exact=digest(inspect_companion(db,_legacy_discovery_schema=True))==expected_companion_digest
+                need(exact,'COMPOSITE_COMPANION_PIN_CHANGED')
             if first_transition:
                 if history._delivery_sync is not None:
                     from .bootstrap_delivery_history import verify_enrollment_delivery
@@ -764,13 +770,15 @@ class ReviewedRegistrySuccessor:
             from .maintenance_gate import Coordinate
             path,method=env.get('PATH_INFO'),env.get('REQUEST_METHOD')
             # OwnerPortal performs the exact typed suffix validation.
-            if owner_passive_route(env) or (path==PREFIX+'/read' and method=='POST') or (
-                    method=='GET' and (path in (PREFIX+'/capabilities','/v1/owner/pending',
+            if owner_passive_route(env) or (path in (PREFIX+'/read',PREFIX+'/read-passive',PREFIX+'/read-original') and method=='POST') or (
+                    method=='GET' and (path in (PREFIX+'/capabilities',PREFIX+'/discover-status','/v1/owner/pending',
                                                 '/v1/owner/history','/v1/owner/unresolved',
                                                 '/v1/owner/session')
-                    or (type(path) is str and path.startswith('/v1/owner/requests/')))):
+                    or (type(path) is str and (path.startswith('/v1/owner/requests/') or
+                        path.startswith(PREFIX+'/discover-status/'))))):
                 return RouteAdmission(True)
-            if path in (PREFIX+'/discover',PREFIX+'/repropose') and method=='POST':
+            if path in (PREFIX+'/discover',PREFIX+'/discover-prepare',PREFIX+'/discover-cancel',
+                        PREFIX+'/discover-ack',PREFIX+'/repropose') and method=='POST':
                 return RouteAdmission(False,Coordinate('release','merge_and_register'))
             if path in (PREFIX+'/register-confirmed/begin',PREFIX+'/register-confirmed/finish',
                         PREFIX+'/register-external/begin',PREFIX+'/register-external/finish') and method=='POST':

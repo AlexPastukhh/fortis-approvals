@@ -479,7 +479,8 @@ def run_stale(case,phase,*,fresh=False):
             'image':'sha256:'+'1'*64,'registryReleaseNonce':nonce,'registryDelivery':{}}}
     candidate={k:pins[k] for k in ('releaseId','sourceSha','normalDigest')}
     candidate.update(sourceRevision=manifest['checkpoint']['sourceRevision'],sourceCursor=manifest['checkpoint']['sourceCursor'],
-        treeSha='a'*40,catalogSha256='b'*64,registrationDigest='c'*64,proposalDigest='d'*64)
+        treeSha='a'*40,catalogSha256='b'*64,registrationDigest='c'*64,proposalDigest='d'*64,
+        buildBinding={'fixture':'original resource input binding','inputs':{'controllerSha256':job['controllerSha256']}})
     checkpoint={**manifest['checkpoint'],'registryDigest':sc.digest(c['registry']['holdSnapshot'])}
     current={**candidate,'sourceRevision':candidate['sourceRevision']+1,'sourceCursor':'e'*40}
     live={**checkpoint,'sourceRevision':current['sourceRevision'],'sourceCursor':current['sourceCursor']}
@@ -724,8 +725,11 @@ def run_accepted_drift(case,h,loader,base,root,mount,source,publication,expiry,a
     data={'releaseBase':str(base),'hostRoot':str(root),'source':source,
           'localAppData':str(case.root),'releaseId':original_job['releaseId'],'actionId':original_job['actionId']}
     effects={};fault=[];terminal=[]
+    lin._fixture_owner.fixture_controller_sha=hashlib.sha256(controller.read_bytes()).hexdigest()
     def request(operation,**kw):
-        return case.authority.check({'schemaVersion':1,'nonce':str(uuid.uuid4()),'operation':operation,**kw})
+        build=operation in ('ordinary_candidate','ordinary_resource')
+        if build:kw['controllerSha256']=lin._fixture_owner.fixture_controller_sha
+        return case.authority.check({'schemaVersion':2 if build else 1,'nonce':str(uuid.uuid4()),'operation':operation,**kw})
     def role_receipt(role,nonce):
         prefix=hashlib.sha256(nonce.encode()).hexdigest()
         if role=='gateway-image':return {'image':'sha256:'+sc.digest([nonce,'g'])}

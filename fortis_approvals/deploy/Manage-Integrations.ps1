@@ -13255,10 +13255,10 @@ import json,sys
 sys.path.insert(0,'/opt/fortis')
 from fortis_approvals.extensions.maintenance_interlock_reader import ordinary_candidate,authorize_ordinary_resource,ordinary_retirement
 p=json.load(sys.stdin)
-if not p:out={'candidate':ordinary_candidate()}
+if set(p)=={'controllerSha256'}:out={'candidate':ordinary_candidate(controller_sha256=p['controllerSha256'])}
 elif set(p)=={'retireJob'}:out={'retirement':ordinary_retirement(p['retireJob'])}
 elif set(p) in ({'retireJob','proof','readback'},{'retireJob','proof','readback','contextPredecessor'}):out={'retirement':ordinary_retirement(p['retireJob'],proof=p['proof'],readback=p['readback'],context_predecessor=p.get('contextPredecessor'))}
-else:out={'proof':authorize_ordinary_resource(p['candidate'],p['nonce'],p['effect'])}
+else:out={'proof':authorize_ordinary_resource(p['candidate'],p['nonce'],p['effect'],controller_sha256=p['controllerSha256'])}
 print(json.dumps(out))
 '@
     $Args=@('run','--rm','-i','--pull=never','--network','none','--read-only','--user','10001:10001',
@@ -13272,7 +13272,10 @@ print(json.dumps(out))
             $Body
         }
         else{@{retireJob=$RetireJob}}
-    }elseif($Record){@{candidate=$Record.candidate;nonce=$Record.targetNonce;effect=$Effect}}else{@{}}
+    }elseif($Record){
+        @{candidate=$Record.candidate;nonce=$Record.targetNonce;effect=$Effect
+          controllerSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()}
+    }else{@{controllerSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()}}
     $Result=(Python-Code $Args $Code (ConvertTo-BoundedReleaseJson $Payload))|ConvertFrom-Json
     if($RetireJob){return $Result.retirement}
     if($Record){if($Result.proof -cnotmatch '^[0-9a-f]{64}$'){throw 'RELEASE_ORDINARY_RESOURCE_AUTHORITY_DENIED'}}
@@ -13477,24 +13480,226 @@ function Read-OrdinaryNamedResource {
        $Labels.'io.fortis.ordinary.role' -cne $Role){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
     return $Receipt
 }
+# Exact archive/context proof for stock Windows Docker invocations. No
+# worktree checkout or caller-supplied executable arguments.
+function New-OrdinaryBuildManifest {
+    return @{
+        rows=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        aliases=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        files=0;bytes=[long]0
+    }
+}
+function Assert-OrdinaryBuildEntryPath {
+    param([string]$Name)
+    if($Name -cnotmatch '^[A-Za-z0-9._/@+() -]{1,240}$'){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+    foreach($Part in $Name.Split('/')){
+        if($Part -cin @('','.','..') -or $Part -ieq '.git' -or $Part.EndsWith('.') -or $Part.EndsWith(' ') -or
+           ($Part.Split('.')[0]) -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$'){
+            throw 'ORDINARY_BUILD_ARCHIVE_INVALID'
+        }
+    }
+}
+function Get-OrdinaryBuildStreamHash {
+    param([IO.Stream]$Stream,[long]$Length)
+    if($Length -lt 0 -or $Length -gt 16MB){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+    $Hasher=[Security.Cryptography.SHA256]::Create()
+    $Buffer=New-Object byte[] 65536
+    $Read=[long]0
+    try{
+        while(($Count=$Stream.Read($Buffer,0,$Buffer.Length)) -gt 0){
+            $Read+=$Count
+            if($Read -gt $Length){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+            $null=$Hasher.TransformBlock($Buffer,0,$Count,$Buffer,0)
+        }
+        if($Read -ne $Length){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+        $null=$Hasher.TransformFinalBlock([byte[]]@(),0,0)
+        return ([BitConverter]::ToString($Hasher.Hash)).Replace('-','').ToLowerInvariant()
+    }finally{$Hasher.Dispose()}
+}
+function Add-OrdinaryBuildManifestEntry {
+    param($Manifest,[string]$Name,[bool]$Directory,[long]$Length,[string]$Hash)
+    Assert-OrdinaryBuildEntryPath $Name
+    if($Manifest.rows.Count -ge 10000 -or -not $Manifest.aliases.Add($Name)){
+        throw 'ORDINARY_BUILD_ARCHIVE_INVALID'
+    }
+    if($Directory){
+        if($Length -ne 0){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+        $null=$Manifest.dirs.Add($Name)
+        $Manifest.rows.Add($Name,('D '+$Name+[char]10))
+    }else{
+        $Manifest.files++;$Manifest.bytes+=$Length
+        if($Manifest.files -gt 5000 -or $Length -lt 0 -or $Length -gt 16MB -or
+           $Manifest.bytes -gt 48MB -or $Hash -cnotmatch '^[0-9a-f]{64}$'){
+            throw 'ORDINARY_BUILD_ARCHIVE_INVALID'
+        }
+        $Manifest.rows.Add($Name,('F '+$Hash+' '+$Name+[char]10))
+    }
+}
+function Complete-OrdinaryBuildManifest {
+    param($Manifest)
+    if(-not $Manifest.files){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+    [string[]]$Names=@($Manifest.rows.Keys)
+    [Array]::Sort($Names,[StringComparer]::Ordinal)
+    $Text=[Text.StringBuilder]::new()
+    foreach($Name in $Names){
+        $Parts=$Name.Split('/')
+        for($I=1;$I -lt $Parts.Count;$I++){
+            if(-not $Manifest.dirs.Contains(($Parts[0..($I-1)] -join '/'))){
+                throw 'ORDINARY_BUILD_ARCHIVE_INVALID'
+            }
+        }
+        $null=$Text.Append($Manifest.rows[$Name])
+    }
+    return (Sha256-Utf8 $Text.ToString()).ToLowerInvariant()
+}
+function Get-OrdinaryBuildArchiveDigest {
+    param([string]$Path)
+    $File=Get-Item -LiteralPath $Path -Force
+    if($File.PSIsContainer -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $File.Length -le 0 -or $File.Length -gt 64MB){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $Zip=[IO.Compression.ZipFile]::OpenRead($File.FullName)
+    $Manifest=New-OrdinaryBuildManifest
+    try{
+        if($Zip.Entries.Count -lt 1 -or $Zip.Entries.Count -gt 10000){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+        foreach($Entry in $Zip.Entries){
+            $Name=$Entry.FullName;$Directory=$Name.EndsWith('/')
+            $Attr=([long]$Entry.ExternalAttributes -band 4294967295)
+            if($Directory){
+                if($Attr -notin @(16,1106051072)){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+                Add-OrdinaryBuildManifestEntry $Manifest ($Name.Substring(0,$Name.Length-1)) $true $Entry.Length ''
+            }else{
+                Assert-OrdinaryBuildEntryPath $Name
+                if($Attr -notin @(0,2175008768,2179792896)){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+                if($Entry.Length -gt 16MB -or $Manifest.bytes+$Entry.Length -gt 48MB){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+                $Stream=$Entry.Open()
+                try{$Hash=Get-OrdinaryBuildStreamHash $Stream $Entry.Length}finally{$Stream.Dispose()}
+                Add-OrdinaryBuildManifestEntry $Manifest $Name $false $Entry.Length $Hash
+            }
+        }
+    }finally{$Zip.Dispose()}
+    return (Complete-OrdinaryBuildManifest $Manifest)
+}
+function Get-OrdinaryBuildContextDigest {
+    param([string]$Path)
+    $Root=Get-Item -LiteralPath $Path -Force
+    if(-not $Root.PSIsContainer -or ($Root.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+        throw 'ORDINARY_BUILD_ARCHIVE_INVALID'
+    }
+    $Prefix=$Root.FullName.TrimEnd([char[]]@([char]92,[char]47))+[IO.Path]::DirectorySeparatorChar
+    $Manifest=New-OrdinaryBuildManifest
+    $Pending=[Collections.Generic.Stack[string]]::new();$Pending.Push($Root.FullName)
+    while($Pending.Count){
+        foreach($File in @(Get-ChildItem -LiteralPath $Pending.Pop() -Force)){
+            if($File.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+            if(-not $File.FullName.StartsWith($Prefix,[StringComparison]::Ordinal)){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+            $Name=$File.FullName.Substring($Prefix.Length).Replace([char]92,[char]47)
+            if($File.PSIsContainer){
+                Add-OrdinaryBuildManifestEntry $Manifest $Name $true 0 ''
+                $Pending.Push($File.FullName)
+            }else{
+                Assert-OrdinaryBuildEntryPath $Name
+                if($File.Length -gt 16MB -or $Manifest.bytes+$File.Length -gt 48MB){throw 'ORDINARY_BUILD_ARCHIVE_INVALID'}
+                $Stream=[IO.File]::Open($File.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+                try{$Hash=Get-OrdinaryBuildStreamHash $Stream $File.Length}finally{$Stream.Dispose()}
+                Add-OrdinaryBuildManifestEntry $Manifest $Name $false $File.Length $Hash
+            }
+        }
+    }
+    return (Complete-OrdinaryBuildManifest $Manifest)
+}
+function Get-OrdinaryBuildArguments {
+    param($Record,[string]$Role,[string]$Name,[string]$Context)
+    $Binding=$Record.candidate.buildBinding
+    $Inputs=$Binding.inputs
+    $Rows=@($Inputs.roles|Where-Object {$_.role -ceq $Role})
+    if($Rows.Count -ne 1 -or $Role -cnotin @('gateway-image','registry-image')){throw 'ORDINARY_BUILD_BINDING_INVALID'}
+    $Row=$Rows[0]
+    $File=if($Role -ceq 'gateway-image'){'Dockerfile-Gateway-Modularized-Candidate'}else{'Dockerfile-Registry-Read-Candidate'}
+    $Recipe='fortis_approvals/deploy/'+$File
+    [string[]]$BuildArgs=@()
+    if($Role -ceq 'registry-image'){$BuildArgs=@('--build-arg','REGISTRY_UID=20002','--build-arg','REGISTRY_GID=20002')}
+    $Template=@('build','--label','org.opencontainers.image.revision={sourceSha}',
+        '--label','io.fortis.ordinary.release={releaseId}','--label','io.fortis.ordinary.nonce={targetNonce}',
+        '--label',('io.fortis.ordinary.role='+$Role))+@($BuildArgs)+@('-f',('{context}/'+$Recipe),'-t','{name}','{context}')
+    if($Row.recipePath -cne $Recipe -or $Row.recipeDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       $Row.configDigest -cnotmatch '^[0-9a-f]{64}$' -or -not (Same-ExpandingJson @($Row.argvTemplate) $Template)){
+        throw 'ORDINARY_BUILD_BINDING_INVALID'
+    }
+    # Consume the verified template, not a separately evolving Docker call.
+    $Result=@(foreach($Token in $Row.argvTemplate){
+        if($Token -ceq ('{context}/'+$Recipe)){Join-Path $Context $Recipe}
+        elseif($Token -ceq '{context}'){$Context}
+        elseif($Token -ceq '{name}'){$Name}
+        else{$Token.Replace('{sourceSha}',$Record.candidate.sourceSha).Replace('{releaseId}',$Record.candidate.releaseId).Replace('{targetNonce}',$Record.targetNonce)}
+    })
+    return ,$Result
+}
+function Assert-OrdinaryBuildBinding {
+    param($Candidate,[string]$ControllerSha)
+    $B=$Candidate.buildBinding;$I=$B.inputs
+    if($B.schemaVersion -ne 1 -or $I.schemaVersion -ne 1 -or $B.releaseId -cne $Candidate.releaseId -or
+       $B.registrationDigest -cne $Candidate.registrationDigest -or $B.proposalDigest -cne $Candidate.proposalDigest -or
+       $B.sourceRevision -gt $Candidate.sourceRevision -or $I.sourceSha -cne $Candidate.sourceSha -or
+       $I.treeSha -cne $Candidate.treeSha -or $I.catalogSha256 -cne $Candidate.catalogSha256 -or
+       $I.controllerSha256 -cne $ControllerSha -or $I.archiveDigest -cnotmatch '^[0-9a-f]{64}$' -or
+       @($I.roles).Count -ne 2){throw 'ORDINARY_BUILD_BINDING_INVALID'}
+    $Probe=@{candidate=$Candidate;targetNonce='00000000-0000-4000-8000-000000000000'}
+    foreach($Role in @('gateway-image','registry-image')){
+        $null=Get-OrdinaryBuildArguments $Probe $Role 'probe' 'context'
+    }
+}
+function Assert-OrdinaryBuildContext {
+    param($Record,[string]$Context)
+    $I=$Record.candidate.buildBinding.inputs
+    Assert-OrdinaryBuildBinding $Record.candidate $Record.controllerSha256
+    if((Get-OrdinaryBuildContextDigest $Context) -cne $I.archiveDigest){throw 'ORDINARY_BUILD_ARCHIVE_SOURCE_CHANGED'}
+    foreach($Row in $I.roles){
+        $File=Join-Path $Context $Row.recipePath
+        if((Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Row.recipeDigest){
+            throw 'ORDINARY_BUILD_ARCHIVE_SOURCE_CHANGED'
+        }
+    }
+}
+function New-OrdinaryBuildContext {
+    param($Record)
+    Assert-OrdinaryResourceSource $Record.candidate
+    Assert-OrdinaryBuildBinding $Record.candidate $Record.controllerSha256
+    $Git=(Get-Command git.exe -CommandType Application).Source
+    $Directory=Join-Path $env:TEMP ('fortis-integration-build-'+[Guid]::NewGuid().ToString('N'))
+    Protect-Directory $Directory
+    $Zip=Join-Path $Directory 'source.zip';$Context=Join-Path $Directory 'context'
+    try{
+        $null=Private-Process @('--no-replace-objects','-C',$SourceRoot,'archive','--format=zip',('--output='+$Zip),$Record.candidate.sourceSha) '' $Git
+        # Reject mismatches, unsafe names and links before extraction.
+        if((Get-OrdinaryBuildArchiveDigest $Zip) -cne $Record.candidate.buildBinding.inputs.archiveDigest){
+            throw 'ORDINARY_BUILD_ARCHIVE_SOURCE_CHANGED'
+        }
+        Expand-Archive -LiteralPath $Zip -DestinationPath $Context
+        Assert-OrdinaryBuildContext $Record $Context
+        return @{directory=$Directory;context=$Context}
+    }catch{
+        # Scratch created by this invocation, before any Docker dispatch.
+        Remove-Item -LiteralPath $Directory -Recurse -Force -ErrorAction Stop
+        throw
+    }
+}
 function New-OrdinaryNamedResource {
-    param($Record,[string]$Role,[string]$Name)
+    param($Record,[string]$Role,[string]$Name,$Prepared=$null)
     $Labels=@('--label',('io.fortis.ordinary.release='+$Record.candidate.releaseId),
         '--label',('io.fortis.ordinary.nonce='+$Record.targetNonce),'--label',('io.fortis.ordinary.role='+$Role))
     if(-not $Role.EndsWith('-image')){
         $null=Docker-Text (@('volume','create','--driver','local')+$Labels+@($Name));return
     }
+    if(-not $Prepared){throw 'ORDINARY_BUILD_CONTEXT_REQUIRED'}
     Assert-OrdinaryResourceSource $Record.candidate
-    $Git=(Get-Command git.exe -CommandType Application).Source
-    $Directory=Join-Path $env:TEMP ('fortis-integration-build-'+[Guid]::NewGuid().ToString('N'))
-    Protect-Directory $Directory
-    $Zip=Join-Path $Directory 'source.zip';$Context=Join-Path $Directory 'context'
-    $null=Private-Process @('-C',$SourceRoot,'archive','--format=zip',('--output='+$Zip),$Record.candidate.sourceSha) '' $Git
-    Expand-Archive -LiteralPath $Zip -DestinationPath $Context
-    $File=if($Role -ceq 'gateway-image'){'Dockerfile-Gateway-Modularized-Candidate'}else{'Dockerfile-Registry-Read-Candidate'}
-    $BuildArgs=if($Role -ceq 'registry-image'){@('--build-arg','REGISTRY_UID=20002','--build-arg','REGISTRY_GID=20002')}else{@()}
-    $null=Private-Process (@('build','--label',('org.opencontainers.image.revision='+$Record.candidate.sourceSha))+
-        $Labels+$BuildArgs+@('-f',(Join-Path $Context ('fortis_approvals\deploy\'+$File)),'-t',$Name,$Context)) '' -WaitTimeoutMs 1800000
+    if((Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $Record.controllerSha256){
+        throw 'ORDINARY_BUILD_BINDING_INVALID'
+    }
+    Assert-OrdinaryBuildContext $Record $Prepared.context
+    $Arguments=Get-OrdinaryBuildArguments $Record $Role $Name $Prepared.context
+    $null=Private-Process $Arguments '' -WaitTimeoutMs 1800000
 }
 function Invoke-OrdinaryResourceRoots {
     param($Record,$Source,$Names,[string]$GatewayImage,[switch]$Initialize)
@@ -13579,6 +13784,11 @@ function Resolve-OrdinaryResourceCandidateChange {
     }
     foreach($Field in @('sourceSha','treeSha','catalogSha256','normalDigest','registrationDigest','proposalDigest')){
         if($Record.candidate.$Field -cne $Candidate.$Field){throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'}
+    }
+    if(-not $Record.candidate.PSObject.Properties['buildBinding'] -or
+       -not $Candidate.PSObject.Properties['buildBinding'] -or
+       -not (Same-ExpandingJson $Record.candidate.buildBinding $Candidate.buildBinding)){
+        throw 'RELEASE_ORDINARY_RESOURCE_ORIGINAL_READBACK_REQUIRED'
     }
     if($Candidate.sourceRevision -lt $Record.candidate.sourceRevision){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
     # Source-only merges may advance the cursor and invalidate a plan.
@@ -13802,6 +14012,11 @@ function Retire-StaleUnpublishedOrdinaryPreparation {
         if($Candidate.releaseId -ceq $Release){
             foreach($Field in @('sourceSha','treeSha','catalogSha256','normalDigest','registrationDigest','proposalDigest')){
                 if($Candidate.$Field -cne $R.candidate.$Field){throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'}
+            }
+            if(-not $R.candidate.PSObject.Properties['buildBinding'] -or
+               -not $Candidate.PSObject.Properties['buildBinding'] -or
+               -not (Same-ExpandingJson $R.candidate.buildBinding $Candidate.buildBinding)){
+                throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
             }
         }elseif($Candidate.sourceRevision -le $R.candidate.sourceRevision -or $Candidate.sourceSha -ceq $R.candidate.sourceSha){
             throw 'RELEASE_ORDINARY_PREPARATION_ORIGINAL_READBACK_REQUIRED'
@@ -14041,6 +14256,7 @@ function Invoke-RegisteredOrdinaryPreparation {
         return @{state='NONE';deploymentAuthorized=$false}
     }
     if($Candidate.releaseId -cnotmatch '^[0-9a-f-]{36}$'){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
+    Assert-OrdinaryBuildBinding $Candidate $Profile.controllerSha256
     $Normal=(Read-SuccessorPublication $Source).anchor
     if($Normal.state -cne 'Committed' -or $Normal.record.phase -cne 'NORMAL' -or $Candidate.normalDigest -cne $Normal.digest){throw 'RELEASE_ORDINARY_RESOURCE_CHANGED'}
     $null=Read-OrdinarySuccessorSource $Source
@@ -14085,12 +14301,25 @@ function Invoke-RegisteredOrdinaryPreparation {
     $null=Invoke-OrdinaryMaterialPublication @{mode='preflight';releaseId=$Candidate.releaseId;windows=(Read-Private (Join-Path $HostRoot 'materials.json'))}
     foreach($Role in $Names.Keys){
         $Name=$Names[$Role]
-        $Receipts[$Role]=Invoke-OrdinaryResourceStep $Record $Path $Role $Source {Read-OrdinaryNamedResource $Record $Role $Name} {New-OrdinaryNamedResource $Record $Role $Name} {
-            Assert-OrdinaryResourceSource $Record.candidate
-            if($Role.EndsWith('-image')){
-                $null=Assert-OrdinaryResourceCapacity $Source $Candidate 4GB
-            }elseif($Role -ceq 'registry-prepared'){
-                $null=Assert-OrdinaryResourceCapacity $Source $Candidate 0
+        $BuildContext=@{value=$null}
+        try{
+            $Receipts[$Role]=Invoke-OrdinaryResourceStep $Record $Path $Role $Source {Read-OrdinaryNamedResource $Record $Role $Name} {New-OrdinaryNamedResource $Record $Role $Name $BuildContext.value} {
+                Assert-OrdinaryResourceSource $Record.candidate
+                if($Role.EndsWith('-image')){
+                    $null=Assert-OrdinaryResourceCapacity $Source $Candidate 4GB
+                    # Both recipes/context verified before durable DISPATCHED.
+                    # A DISPATCHED/CONFIRMED original never calls this producer.
+                    $BuildContext.value=New-OrdinaryBuildContext $Record
+                }elseif($Role -ceq 'registry-prepared'){
+                    $null=Assert-OrdinaryResourceCapacity $Source $Candidate 0
+                }
+            }
+        }finally{
+            # Only our own scratch after a known pre-effect denial or
+            # positive original readback. Preserve an uncertain dispatch.
+            $Step=@($Record.steps|Where-Object {$_.role -ceq $Role})
+            if($BuildContext.value -and $Step.Count -eq 1 -and $Step[0].state -cin @('RESERVED','CONFIRMED')){
+                Remove-Item -LiteralPath $BuildContext.value.directory -Recurse -Force -ErrorAction Stop
             }
         }
     }

@@ -44,6 +44,10 @@ def admission_subjects(request):
     return [repo]+rows if repo not in rows else rows
 
 
+class PassiveReadApprovalRequired(Denied):
+    """Existing scope permits an explicit ASK, not a passive read."""
+
+
 class SemanticAccess:
     def __init__(self,core,transport,gate,*,grant,owner_actor,ready,read_approval=None,exact_repo=False):
         sc.need(all(callable(f) for f in (grant,owner_actor,ready)))
@@ -93,15 +97,37 @@ class SemanticAccess:
         sc.need(self.ready(actor,request) is True,'PROVIDER_UNAVAILABLE')
         return policy
 
-    def read(self,actor,query,*,credential=None,allow_only=False):
+    def resume_owner_read(self, actor, owner, ident, *, repository, target):
+        """Consume the exact original owner ASK, never create a new request.
+
+        The trusted Portal supplies authenticated actor and owner. No query,
+        actor, policy override or replacement UUID comes from the browser.
+        The existing one-use ledger remains the only consumption boundary.
+        """
+        sc.uuid_id(ident)
+        row=self.core._read(ident);request=row['request']
+        sc.need(row['actor']==actor and row['owner']==owner and row['state']=='EXECUTED'
+                and row['decision']=='approve' and request['service']=='read-authorization'
+                and request['operation']=='approve' and request['target']==target
+                and request['params']['actor']==actor,'OWNER_READ_ORIGINAL_NOT_AVAILABLE')
+        q=validate(request['params']['query'],read=True)
+        sc.need(q['requestId']==ident and q['service']=='registry' and q['target']==target
+                and all(s['repository']==repository for s in subjects(q))
+                and row['result']['readApproved'] is True,'OWNER_READ_ORIGINAL_NOT_AVAILABLE')
+        return self.read(actor,q,require_ask=True)
+
+    def read(self,actor,query,*,credential=None,allow_only=False,require_ask=False):
         q=validate(query,read=True)
-        sc.need(type(allow_only) is bool)
+        sc.need(type(allow_only) is bool and type(require_ask) is bool and not (allow_only and require_ask))
         policy=self.authorize(actor,q,read=True)
         version=self.core.policy_version
         # Internal passive recovery reads must never materialize an ASK,
         # even if a policy changed after an earlier readiness check.
         if allow_only:
+            if policy=='ASK':
+                raise PassiveReadApprovalRequired('POLICY_DENIED')
             sc.need(policy=='ALLOW','POLICY_DENIED')
+        if require_ask:sc.need(policy=='ASK','OWNER_READ_ORIGINAL_NOT_AVAILABLE')
         if policy=='ASK':
             sc.need(self.read_approval is not None,'READ_APPROVAL_UNAVAILABLE')
             with self.gate.reserve(Coordinate('registry',q['operation'])):
@@ -225,7 +251,7 @@ class SemanticAccess:
                     'MERGE_REPROPOSAL_NOT_AVAILABLE')
         return recent
 
-    def _settle_pending_merge(self,old,proposal,*,external_merge=None):
+    def _settle_pending_merge(self,old,proposal,*,external_merge=None,before_mutation=None):
         p=old['request']['params']
         if old['state']!='PENDING':
             return old
@@ -237,18 +263,26 @@ class SemanticAccess:
         state='EXPIRED' if expired and external_merge is None else 'STALE'
         failure=('MERGE_ALREADY_EXTERNAL' if external_merge is not None else
                  'MERGE_REVIEW_EXPIRED' if expired else 'MERGE_REVIEW_CHANGED')
-        with self.gate.reserve(Coordinate('release','merge_and_register')):
-            with self.core._db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                updated=db.execute("UPDATE requests SET state=?,failure=? WHERE id=? "
-                                   "AND state='PENDING' AND fingerprint=?",
-                                   (state,failure,old['requestId'],old['fingerprint'])).rowcount
-                if updated:
-                    detail={'reason':failure}
-                    if external_merge is not None:
-                        detail['mergeSha']=external_merge
-                    self.core._event(db,old['requestId'],state,detail)
-        return self.core._read(old['requestId'])
+        if before_mutation is not None:
+            before_mutation('SETTLE',old['requestId'])
+        try:
+            with self.gate.reserve(Coordinate('release','merge_and_register')):
+                with self.core._db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    updated=db.execute("UPDATE requests SET state=?,failure=? WHERE id=? "
+                                       "AND state='PENDING' AND fingerprint=?",
+                                       (state,failure,old['requestId'],old['fingerprint'])).rowcount
+                    if updated:
+                        detail={'reason':failure}
+                        if external_merge is not None:
+                            detail['mergeSha']=external_merge
+                        self.core._event(db,old['requestId'],state,detail)
+            return self.core._read(old['requestId'])
+        except Exception:
+            if before_mutation is not None:
+                raise RuntimeError('DISCOVERY_SETTLEMENT_UNCONFIRMED') from None
+            raise
+
 
     def repropose(self,actor,*,request_id,repository,target,reader):
         from .native_merge_discovery import NativeMergeDiscovery
@@ -267,14 +301,14 @@ class SemanticAccess:
             intent.update(requestId=str(uuid.uuid4()),params=current,reason='Owner requested a new PR review')
             return self.submit(actor,intent,reproposal=request_id)
 
-    def submit(self,actor,intent,*,discovered=False,reproposal=None):
+    def submit(self,actor,intent,*,discovered=False,reproposal=None,before_mutation=None):
         # The Core durably inserts a request before any effect. Only an
         # explicit rejection AND independently confirmed absence of that UUID
         # establish a pre-effect rejection. Do not infer this from HTTP status,
         # including errors raised after a committed dispatch.
         with self.lock:
             try:
-                return self._submit(actor,intent,discovered=discovered,reproposal=reproposal)
+                return self._submit(actor,intent,discovered=discovered,reproposal=reproposal,before_mutation=before_mutation)
             except (Denied, Conflict, Stale) as exc:
                 ident=intent.get('requestId') if type(intent) is dict else None
                 try:
@@ -289,7 +323,7 @@ class SemanticAccess:
                     pass
                 raise
 
-    def _submit(self,actor,intent,*,discovered=False,reproposal=None):
+    def _submit(self,actor,intent,*,discovered=False,reproposal=None,before_mutation=None):
         q=validate(intent,read=False)
         self.authorize(actor,q,read=False)
         with self.lock:
@@ -300,7 +334,7 @@ class SemanticAccess:
                             'MERGE_REPROPOSAL_NOT_AVAILABLE')
                 elif old:
                     if discovered:
-                        old=self._settle_pending_merge(old,q['params'])
+                        old=self._settle_pending_merge(old,q['params'],before_mutation=before_mutation)
                     if old['request']['params']!=q['params']:
                         if discovered and old['state'] in ('REJECTED','EXPIRED','STALE'):
                             return self.public(old)
@@ -314,7 +348,7 @@ class SemanticAccess:
                 if (discovered and q['service']==original['service']=='release'
                         and original['params']['number']==q['params']['number']
                         and original['params']['headSha']!=q['params']['headSha']):
-                    old=self._settle_pending_merge(old,q['params'])
+                    old=self._settle_pending_merge(old,q['params'],before_mutation=before_mutation)
                     if old['state'] in ('STALE','EXPIRED'):
                         continue
                 if old['actor']==actor and all(original[k]==q[k] for k in ('service','operation','target','params')):
@@ -342,22 +376,26 @@ class SemanticAccess:
         sc.need(type(actor) is str and self.core.auth.active(actor),'POLICY_DENIED')
         return actor
 
-    def discover(self,actor,*,repository,target,reader):
-        """Bounded automatic proposals, no merge; read is independently scoped.
-
-        No trusted PR author field is required. Reader supplies validated
-        complete same-repository proposal snapshots, not browser claims.
-        No background poll or retry. Terminal history prevents auto recreation.
-        """
+    def discovery_authorizer(self,actor,repository):
         from ..integrations.github.contract import validate_github_read
         github_target=repository.split('/')[1]
         query={'requestId':str(uuid.uuid4()),'service':'github','operation':'list_pull_requests',
-               'target':github_target,'params':{'page':1,'perPage':20,'state':'open'},'reason':'Owner refresh'}
+               'target':github_target,'params':{'page':1,'perPage':20,'state':'open'},'reason':'Owner discovery'}
         validate_github_read('list_pull_requests',github_target,query['params'])
         def allowed():
             return (self.core.auth.active(actor) and
                     self.grant(actor,'github','list_pull_requests',github_target,{'repository':repository}) is True
                     and self.core._policy(actor,query)=='ALLOW')
+        return allowed
+
+    def discover(self,actor,*,repository,target,reader,before_mutation):
+        """Bounded proposals; the owning attempt records possible mutation.
+
+        No trusted PR author or browser proposal input. Validate complete
+        inventory before writes, retain old dedup/CAS and no auto reproposal.
+        """
+        sc.need(callable(before_mutation),'DISCOVERY_ATTEMPT_REQUIRED')
+        allowed=self.discovery_authorizer(actor,repository)
         sc.need(allowed(),'POLICY_DENIED')
         with self.gate.reserve():
             rows=reader(actor,repository)
@@ -398,7 +436,8 @@ class SemanticAccess:
                 sc.need(allowed(),'POLICY_DENIED')
                 request=old['request']
                 self.authorize(actor,request,read=False)
-                row=self._settle_pending_merge(old,request['params'],external_merge=merge_sha)
+                row=self._settle_pending_merge(old,request['params'],external_merge=merge_sha,
+                                               before_mutation=before_mutation)
                 if row['state']=='STALE' and row['failure']=='MERGE_ALREADY_EXTERNAL':
                     result.append({'number':request['params']['number'],'state':'BLOCKED',
                                    'reason':'EXTERNAL_MERGE'})
@@ -407,13 +446,18 @@ class SemanticAccess:
                 if p.get('state')=='BLOCKED':
                     result.append(p);continue
                 intent={'requestId':str(uuid.uuid4()),'service':'release','operation':'merge_and_register',
-                        'target':target,'params':p,'reason':'Owner refresh: exact PR review'}
+                        'target':target,'params':p,'reason':'Owner discovery: exact PR review'}
+                before_mutation('SUBMIT',intent['requestId'])
                 try:
-                    result.append({'number':p['number'],**self.submit(actor,intent,discovered=True)})
-                except Stale:
-                    result.append({'number':p['number'],'state':'BLOCKED','reason':'REVIEW_CHANGED'})
-                except (Denied,Conflict):
-                    result.append({'number':p['number'],'state':'BLOCKED','reason':'PROPOSAL_UNAVAILABLE'})
+                    result.append({'number':p['number'],**self.submit(actor,intent,discovered=True,
+                                                                     before_mutation=before_mutation)})
+                except (Stale,Denied,Conflict) as exc:
+                    # A domain rejection is only a blocked proposal if its
+                    # original UUID has positively been read back absent.
+                    if getattr(exc,'semantic_pre_effect_id',None)!=intent['requestId']:
+                        raise
+                    reason='REVIEW_CHANGED' if isinstance(exc,Stale) else 'PROPOSAL_UNAVAILABLE'
+                    result.append({'number':p['number'],'state':'BLOCKED','reason':reason})
             sc.need(allowed(),'POLICY_DENIED')
             return result
 
