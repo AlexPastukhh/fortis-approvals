@@ -1,9 +1,9 @@
 # `github.bootstrap_main` — проект контракта, модель угроз, приёмка и минимальный план
 
-**Статус:** design draft / proposal only. Действующий Gateway, канонический
-`fortis-approvals/main`, Windows runtime и `qwen-fortis` не изменялись.
-Операция в исходниках не реализована и не активирована; публикация не
-выполнялась.
+**Статус:** design draft / proposal only, ревизия после независимого ревью
+(2026-12-18). Действующий Gateway, канонический `fortis-approvals/main`, Windows
+runtime и `qwen-fortis` не изменялись. Операция в исходниках не реализована и
+не активирована; публикация, PR и Gateway release не выполнялись.
 
 **Назначение:** отдельное инфраструктурное улучшение Fortis для первичного
 подключения существующего локального Git-репозитория к GitHub с сохранением
@@ -11,6 +11,18 @@
 `qwen-fortis`: приватный `AlexPastukhh/qwen-fortis`, публикация локального
 `main` до `314cea3c0614fee604ad5f1233f86c11ff7cd118` и последующая обычная
 публикация task branch `be21c7dcb972941d5296476032f87a0a25caa063`.
+
+### Что изменено после независимого ревью
+
+| Замечание | Внесённое изменение |
+| --- | --- |
+| 1. `git push --force-with-lease=refs/heads/main:` может дать exit 0 `[up to date]` при существующем main с exact SHA | §3.6/§3.7/§5.2: EXECUTED только при подтверждённом создании новой ветки (`--porcelain` creation proof), двух readback и durable receipt; `[up to date]` → UNCERTAIN; regression fixture конкурентного same-SHA создания |
+| 2. immutable repository ID | §3.3/§3.5/§3.6/§3.7/§5.2: `repositoryId` в staging binding, preview, повторных проверках и receipt; fixture удаления/пересоздания repo с тем же slug |
+| 3. hard-ASK и config gate | §3.1/§3.2/§3.6/§5.1: default-disabled `FORTIS_GITHUB_BOOTSTRAP_MAIN`; ALLOW запрещён во всех policy paths, включая owner policy editor; DENY сохраняется |
+| 4. branch/tag refs и границы атомарности | §3.3/§3.6/§4/§5.2: проверка отсутствия branch и tag refs; атомарна только защита создания `main`; остальные проверки неатомарны; никаких заявлений о полной защите от внешних owner-операций |
+| 5. конечная квота staging artifacts | §3.8/§4/§5.2: квота в существующем Store, включая orphan/unsubmitted; lazy reclaim без удаления активных ASK/UNCERTAIN; без отдельного storage subsystem |
+| 6. точные Core state transitions и повторный WRITE | §3.6/§3.7/§5.2: drift до `PUSH_STARTED` → STALE, после `PUSH_STARTED` любой неопределённый результат → UNCERTAIN; блокировка нового request при незакрытой попытке того же repo |
+| 7. history hygiene scan как дополнительное свидетельство | §1/§2/§4/§5.3: скан не является доверенным enforcement Gateway; остаточный риск явно описан; история `qwen-fortis` не переписывается |
 
 ## 1. Предварительная проверка истории `qwen-fortis`
 
@@ -49,6 +61,12 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
 принять как есть либо выполнить отдельное reviewed history-rewrite действие;
 текущая история не изменялась.
 
+**Граница evidence:** локальный history scan — **дополнительное свидетельство
+и pre-submission проверка, а не доверенный enforcement Gateway**. Gateway v1 не
+сканирует содержимое истории и не гарантирует отсутствие credentials/иных
+нежелательных данных; окончательная граница — owner WebAuthn approval точной
+истории плюс локальный scan. Остаточный риск явно указан в §4.
+
 ## 2. Границы и не-цели v1
 
 Входит:
@@ -58,7 +76,8 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
 - точное сохранение commit/tree/blob объектов и SHA, включая merge-коммиты;
 - создание только отсутствующего `refs/heads/main` с exact expected SHA;
 - обязательное owner WebAuthn-одобрение exact request/preview;
-- durable receipt и fail-closed `UNCERTAIN` без автоматического replay.
+- durable receipt, fail-closed `UNCERTAIN` без автоматического replay;
+- конечная квота bootstrap staging artifacts в существующем artifact store.
 
 Не входит (v1):
 
@@ -70,26 +89,50 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
   force-push, history rewrite, создание task worktree или PR;
 - управление Windows-клонами, Docker/Guard или credentials вне существующего
   owner-controlled token storage Gateway;
+- возврат legacy credentials, расширение GitHub token scopes или альтернативный
+  direct-push workflow;
 - встроенный полнотекстовый secret scanner в Gateway v1 (history hygiene audit —
-  обязательная локальная pre-submission проверка; Gateway не печатает и не
-  сохраняет содержимое файлов в preview/логах; см. §4 и §6).
+  дополнительное локальное свидетельство, не доверенный enforcement; Gateway
+  не печатает и не сохраняет содержимое файлов в preview/логах; см. §4 и §6);
+- отдельный storage subsystem/БД/volume для bootstrap artifacts (используется
+  существующий Store).
 
 ## 3. Проект контракта
 
-### 3.1 Идентичность и policy
+### 3.1 Идентичность, config gate и policy
 
 - Service: `github`; operation: `bootstrap_main`; target: точный repository slug
   `qwen-fortis` (owner задаётся конфигурацией Gateway `owner`, full name
   проверяется как `owner/repo`).
-- Доступность: native dynamic-repository profile (`dynamicRepositories=true`)
-  после отдельного owner-managed Gateway release; старый Gateway операцию не
-  знает и отвечает DENY. Операция не является ALLOW ни для одного actor/target;
-  единственная допустимая policy — **ASK** для admitted Repo actor и exact
-  owner repository.
-- **Hard-ASK:** `bootstrap_main` входит в `portal.strong_operations` и не может
-  быть переведён в ALLOW owner policy editor/общим method-policy механизмом.
-  Каждое исполнение требует свежего Owner Portal WebAuthn (strong proof);
-  machine/AI не может approve/reject/вызвать owner routes.
+- **Default-disabled explicit config gate:** `GitHubPilotConfig` получает
+  `bootstrap_main: bool = False`; env/config key
+  `FORTIS_GITHUB_BOOTSTRAP_MAIN` ('0' default, '1' explicit opt-in) входит в
+  `CONFIG_KEYS` и `config_from_environment`; требуется `native_worktree=true` и
+  `dynamic_repositories=true`; частичная/некорректная конфигурация и unknown
+  value → `GITHUB_BOOTSTRAP_MAIN_CONFIG_INVALID`. Значение задаётся только
+  существующей owner-controlled конфигурацией/контроллером (`Manage-Integrations.ps1`
+  source support при отдельном owner release); ручное изменение env
+  действующего контейнера запрещено.
+- **Gate disabled (default):** операция не регистрируется в broker grant, не
+  объявляется в capabilities, staging route отвечает
+  `GITHUB_BOOTSTRAP_MAIN_DISABLED`, policy эффективно DENY; artifact не
+  записывается.
+- **Gate enabled:** только admitted Repo actor в dynamic repository profile;
+  target — owner repo, прошедший live GitHub access/repo checks. Остальные
+  actors/targets и publisher actor получают DENY.
+- **Hard-ASK:** допустимые policy choices для `bootstrap_main` — только
+  `{DENY, ASK}`; `ALLOW` запрещён во всех policy paths:
+  - baseline policy после release/config gate = `ASK`;
+  - `PolicyAdmission` / owner policy editor `choices` для
+    `('github','bootstrap_main')` (actor-level и exact coordinates) не
+    содержит `ALLOW`; owner может изменить только на `DENY` (или оставить
+    `ASK`); попытка `desiredPolicy=ALLOW` отклоняется
+    `GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED` в preview/apply;
+  - legacy exact DENY сохраняется; conditional/inner policy (`NativeGitHubAdapter.inner_policy`)
+    не может превратить ASK в ALLOW — эффективная policy остаётся ASK/DENY;
+  - `bootstrap_main` входит в `portal.strong_operations`: каждое исполнение
+    требует свежего Owner Portal WebAuthn (strong proof); machine/AI не может
+    approve/reject/вызвать owner routes.
 - Repo client: отдельный `GitHubClient.bootstrap_main(...)` / helper
   пакетирования вызывает `_action_once` (single-attempt typed Gateway path) и
   **не** добавляется в автоматический `IntentClient` retry список. PENDING
@@ -98,30 +141,36 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
 
 ### 3.2 Capability marker
 
-После отдельного release Gateway в `/v1/workspace/capabilities` добавляется:
+После отдельного owner-managed release Gateway и только при включённом config
+gate в `/v1/workspace/capabilities` добавляется:
 
 ```json
 "githubBootstrapMain": {
   "version": 1,
   "policy": "ASK",
   "approval": "WebAuthn",
+  "configGate": "FORTIS_GITHUB_BOOTSTRAP_MAIN",
   "branch": "main",
   "privateRepositoryRequired": true,
-  "remoteBranchHeadsRequired": 0,
+  "remoteRefsRequired": "no-branches-or-tags",
+  "atomicProtection": "main-create-only",
   "existingRefOverwrite": "FORBIDDEN",
   "bundleFormat": "git-bundle-v1",
   "automaticRetry": false
 }
 ```
 
-`githubMethodPolicies.bootstrap_main = "ASK"` и `askGitHub` включает
-`bootstrap_main`. Новый Repo client fail-closed, если marker отсутствует или
-не совпадает; fallback на старый `push_commits`/прямой Git запрещён.
+`githubMethodPolicies.bootstrap_main` отражает эффективную policy (`ASK` или
+`DENY`, никогда `ALLOW`); `askGitHub` включает операцию только когда policy
+ASK. Новый Repo client fail-closed, если marker отсутствует, gate выключен или
+marker не совпадает; fallback на старый `push_commits`/прямой Git запрещён.
+Старый Gateway операцию не знает и отвечает DENY.
 
 ### 3.3 Staging artifact: `POST /v1/git/bootstrap-artifact`
 
 Новый закрытый native route (тот же TLS/machine auth, `upload_limiter`,
-`git_slot`, body limit как у `/v1/git/artifact`):
+`git_slot`, body limit как у `/v1/git/artifact`). При выключенном gate → DENY
+`GITHUB_BOOTSTRAP_MAIN_DISABLED` до чтения/storing bundle.
 
 ```json
 {
@@ -134,14 +183,22 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
 Exact fields; unknown/extra fields DENY. Gateway:
 
 1. Аутентифицирует admitted Repo actor; проверяет repository access:
-   `GET /repos/{owner}/{repo}` → `full_name`, `private=true`, `archived=false`,
-   `disabled=false`, `default_branch="main"`.
-2. Проверяет, что remote `refs/heads` пуст (`ls-remote --heads` и REST
-   `git/ref/heads/main` → 404); любой существующий head — DENY
-   `GITHUB_BOOTSTRAP_REMOTE_NOT_EMPTY`. Никакой remote write не выполняется.
+   `GET /repos/{owner}/{repo}` → immutable `id` (positive int < 2^63),
+   `full_name`, `private=true`, `archived=false`, `disabled=false`,
+   `default_branch="main"`. `repositoryId` включается в artifact metadata и
+   staging binding; смена ID (удаление и повторное создание repo с тем же
+   slug) делает artifact недействительным.
+2. Проверяет отсутствие **branch и tag refs**: Git
+   `ls-remote --heads --tags` должен вернуть пустой вывод, и REST
+   `GET git/ref/heads/main` → 404. Любой branch или tag ref — DENY
+   `GITHUB_BOOTSTRAP_REMOTE_NOT_EMPTY` / `GITHUB_BOOTSTRAP_REMOTE_TAG_PRESENT`.
+   Никакой remote write не выполняется.
 3. Проверяет exact `expectedMainSha` (40 lowercase hex) и bundle (см. §3.4).
-4. Записывает bundle bytes в защищённый Gateway artifact store (`0600`,
-   `O_NOFOLLOW`, `O_EXCL`) и metadata, связанный с actor/repository/sha/digest.
+4. Проверяет квоту bootstrap staging (§3.8) и при необходимости выполняет
+   bounded lazy reclaim только допустимых orphan/terminal artifacts.
+5. Записывает bundle bytes в существующий Gateway artifact store (`0600`,
+   `O_NOFOLLOW`, `O_EXCL`) и metadata, связанный с actor/repository/
+   repositoryId/expectedMainSha/artifact digest.
 
 Ответ (200):
 
@@ -150,6 +207,7 @@ Exact fields; unknown/extra fields DENY. Gateway:
   "artifactSha256": "<sha256 точного bundle>",
   "bundleBytes": 12345,
   "repository": "qwen-fortis",
+  "repositoryId": 123456789,
   "branch": "main",
   "expectedMainSha": "314cea3...",
   "historyCommitCount": 3,
@@ -163,9 +221,10 @@ Exact fields; unknown/extra fields DENY. Gateway:
 
 `artifactSha256` — SHA-256 точных байтов Git bundle; это единственный digest
 bundle в контракте и в approval binding. Повторная загрузка того же digest
-идемпотентна только при точно совпадающих metadata; конфликт/повтор под другим
-repo/sha/operation запрещён. Bootstrap artifact и task-push artifact взаимно
-не используются (`kind` discriminator).
+идемпотентна только при точно совпадающих metadata (включая `repositoryId`,
+`expectedMainSha`); конфликт/повтор под другим repo/ID/sha/operation запрещён.
+Bootstrap artifact и task-push artifact взаимно не используются (`kind`
+discriminator).
 
 ### 3.4 Bundle и history invariants
 
@@ -180,10 +239,10 @@ repo/sha/operation запрещён. Bootstrap artifact и task-push artifact в
   изолированном runner без hooks/filters/helpers/submodule recursion;
 - размер bundle ≤ `24 MiB` (existing `MAX_BUNDLE`); objects ≤ `100 000`,
   total object bytes ≤ `256 MiB` (existing limits); полная история коммитов ≤
-  `1 000` (`MAX_BOOTSTRAP_COMMITS` — предлагаемый начальный предел v1);
-- по **каждому** коммиту и его merge-родителям собираются paths; каждый путь
-  проходит существующий `file_path`; уникальных путей ≤ `1 000`
+  `1 000` (`MAX_BOOTSTRAP_COMMITS`); уникальных путей истории ≤ `1 000`
   (`MAX_BOOTSTRAP_PATHS`); canonical preview metadata ≤ `200 000` bytes;
+- по **каждому** коммиту и его merge-родителям собираются paths; каждый путь
+  проходит существующий `file_path`;
 - вычисляются `historyCommits` (все SHA, newest → oldest), `historyRootSha`,
   `paths` (sorted), `sensitivePaths` (`.github/workflows/*`) и
   `historyRiskPaths` (credential-like path/extension names, только имена, без
@@ -200,15 +259,19 @@ repo/sha/operation запрещён. Bootstrap artifact и task-push artifact в
   "target": "qwen-fortis",
   "params": {
     "expectedMainSha": "314cea3c0614fee604ad5f1233f86c11ff7cd118",
-    "artifactSha256": "<sha256 точного bundle>"
+    "artifactSha256": "<sha256 точного bundle>",
+    "repositoryId": 123456789
   },
   "expectedVersion": 0,
   "reason": "Bootstrap existing local main history into new private GitHub repo"
 }
 ```
 
-Exact params `{expectedMainSha, artifactSha256}`. Owner approval binding
-использует существующий Core fingerprint:
+Exact params `{expectedMainSha, artifactSha256, repositoryId}`. `repositoryId`
+должен совпадать с artifact metadata и текущим `GET /repos/{owner}/{repo}`;
+удаление и повторное создание repo с тем же slug даёт новый ID и никогда не
+принимается как прежний repo. Owner approval binding использует существующий
+Core fingerprint:
 
 ```text
 fingerprint = sha256(canonical({
@@ -223,13 +286,15 @@ fingerprint = sha256(canonical({
 {
   "operation": "bootstrap_main",
   "repository": "qwen-fortis",
+  "repositoryId": 123456789,
   "repositoryFullName": "AlexPastukhh/qwen-fortis",
   "repositoryPrivate": true,
   "defaultBranch": "main",
   "branch": "main",
   "expectedMainSha": "314cea3...",
   "remoteHeadSha": null,
-  "remoteHeads": [],
+  "remoteBranches": [],
+  "remoteTags": [],
   "artifactSha256": "<bundle sha256>",
   "bundleBytes": 12345,
   "historyCommitCount": 3,
@@ -241,28 +306,49 @@ fingerprint = sha256(canonical({
 }
 ```
 
-Owner WebAuthn подтверждает fingerprint, то есть exact repo, `expectedMainSha`,
-exact bundle digest, полный commit list и paths/metadata. Изменение repo
-(visibility/default branch/archived), появление remote heads/main, исчезновение
-или замена artifact, изменение bundle metadata до dispatch делают
-`prepare()` другим → Core переводит APPROVED в `STALE` до `DISPATCHED`.
-Preview не содержит содержимого файлов и секретов.
+Owner WebAuthn подтверждает fingerprint, то есть exact repo (включая immutable
+ID), `expectedMainSha`, exact bundle digest, полный commit list и
+paths/metadata. Изменение repo (удаление/пересоздание с новым ID, visibility,
+default branch, archived), появление branch/tag refs/main, исчезновение или
+замена artifact, изменение bundle metadata до dispatch делают `prepare()`
+другим → Core переводит APPROVED в `STALE` до `DISPATCHED`. Preview не содержит
+содержимого файлов и секретов; history hygiene scan не входит в Gateway
+enforcement.
 
-### 3.6 Исполнение, CAS и readback
+### 3.6 Исполнение, состояния Core, CAS и readback
+
+Точное соответствие state transitions действующему Core:
+
+| Этап | Условие drift/ошибки | Состояние Core | Внешний push / receipt |
+| --- | --- | --- | --- |
+| submit / PENDING | repo/ID/branch/tag/bundle/artifact проверка fail | DENY/ошибка до ASK; PENDING не создаётся | нет / нет |
+| owner approved → `Core.execute` pre-dispatch re-prepare | `prepare()` вернул другой snapshot или Denied/Stale | `STALE` до `DISPATCHED` | нет / нет |
+| после Core `DISPATCHED`, `adapter.apply` pre-effect revalidate (до `PUSH_STARTED`) | artifact/bundle/repoId/private/refs drift → `Stale` | `STALE` (Core ловит `Stale`) | нет / нет |
+| `PUSH_STARTED` durable marker → внешний push начат | timeout, transport loss, exit non-0, `[up to date]`, отсутствие creation proof, lease/receive-pack reject, readback mismatch/ошибка, crash | `UNCERTAIN` (`REMOTE_OUTCOME_UNCONFIRMED`); при обрыве процесса до завершения — `DISPATCHED` | максимум 1 попытка / receipt только при подтверждении |
+| confirmed new-branch creation + two readbacks + durable receipt | все проверки точны | `EXECUTED` только через exact receipt | 1 / сохранён |
 
 `Core.execute` для approved ASK:
 
-1. Повторно проверяет fingerprint, policy, expiry, active actor, hard-ASK.
-2. Вызывает `adapter.prepare(request)`; любое отличие snapshot → `STALE`,
-   remote effect не начинается.
+1. Повторно проверяет fingerprint, hard-ASK policy, expiry, active actor.
+2. Вызывает `adapter.prepare(request)`; любое отличие snapshot → `STALE` до
+   `DISPATCHED`, remote effect не начинается.
 3. Атомарно ставит Core state `DISPATCHED` (durable before effect).
 4. `adapter.apply` для `bootstrap_main`:
    - проверяет prior receipt (idempotent same requestId; повторно не исполняет);
-   - читает immutable artifact bytes из Gateway store, проверяет SHA-256;
-   - заново проверяет repo info/private/default branch и пустоту
-     `refs/heads` (fresh pre-push check);
-   - пишет durable attempt journal (`bootstrap_attempts`: `PUSH_STARTED`,
-     repo/sha/artifact digest, без bytes/секретов);
+   - читает immutable artifact bytes из Gateway store, проверяет SHA-256 и
+     binding `repositoryId`/`expectedMainSha`/artifact digest;
+   - заново проверяет repo info: immutable `repositoryId`, `full_name`,
+     `private=true`, `archived=false`, `disabled=false`, `default_branch=main`;
+   - заново проверяет отсутствие branch **и tag** refs (`ls-remote --heads
+     --tags` пуст и REST `git/ref/heads/main` = 404);
+   - **до `PUSH_STARTED`:** любое расхождение/ошибка этих pre-effect проверок
+     должны быть классифицированы как `Stale` (не `Denied`/произвольная
+     ошибка), чтобы Core перевёл состояние в `STALE`, а не `UNCERTAIN`;
+   - непосредственно перед внешним push одной SQLite-транзакцией пишет durable
+     `bootstrap_attempts` row `PUSH_STARTED` с `requestId`, repository,
+     repositoryId, expectedMainSha, artifactSha256, timestamp (без bytes и
+     секретов). Это граница необратимости: после неё никакой исход не может
+     быть `STALE`/`EXECUTED` без подтверждённого создания и receipt;
    - выполняет bundle validation в quarantine и push **только**
      `expectedMainSha:refs/heads/main` на фиксированный HTTPS origin
      `https://github.com/<owner>/<repo>.git` с `--no-follow-tags`,
@@ -270,23 +356,72 @@ Preview не содержит содержимого файлов и секре�
      `--force-with-lease=refs/heads/main:` (ожидается отсутствие ref).
      Обычный `--force`, update/delete других refs, tags, URL/refspec из
      запроса запрещены;
-   - после push читает remote refs двумя независимыми каналами: Git
-     `ls-remote --heads` и GitHub REST `GET git/ref/heads/main`; оба должны
-     дать exact `expectedMainSha`, а `ls-remote --heads` — ровно `{main:
-     expectedMainSha}`. Mismatch/ошибка/неполнота → `UNCERTAIN`;
-   - только после обеих успешных readback-проверок одной SQLite-транзакцией
-     сохраняет durable receipt в защищённом receipt store и обновляет attempt
+   - **не считает exit 0 доказательством создания:** `git push --porcelain`
+     должен явно подтвердить создание новой ветки для exact destination
+     `refs/heads/main:refs/heads/main` структурированным porcelain-статусом
+     создания (`*` / new-branch; не полагаться только на локализованный
+     summary). Если remote main с exact `expectedMainSha` уже существовал в
+     момент discovery, Git может вернуть exit 0 с `[up to date]`; такой
+     результат **не** даёт право на receipt/EXECUTED. `[up to date]` (флаг
+     up-to-date/`=`), отсутствие status, `[rejected]`, несколько обновлений или
+     любой иной результат после `PUSH_STARTED` → `UNCERTAIN`, receipt не
+     сохраняется, ref не перезаписывается;
+   - после подтверждённого создания читает remote двумя независимыми
+     каналами: Git `ls-remote --heads --tags` и GitHub REST:
+     `GET repo` (тот же immutable repositoryId/full_name/private/default
+     branch) + `GET git/ref/heads/main` exact SHA. Для receipt
+     `ls-remote --heads --tags` должен содержать ровно
+     `refs/heads/main = expectedMainSha` и **не содержать tags**; оба канала
+     должны дать exact expected SHA. Mismatch/ошибка/неполнота/лишний
+     branch/tag/изменение repositoryId → `UNCERTAIN`;
+   - только после подтверждённого new-branch creation + двух успешных readback
+     одной SQLite-транзакцией сохраняет durable receipt и обновляет attempt
      journal `CONFIRMED`; возвращает result с `requestId`, `operation`,
-     `repository`, `branch="main"`, `sha=expectedMainSha`, `artifactSha256`,
-     `remoteHeadSha=expectedMainSha`, `historyCommitCount`, `historyRootSha`.
+     `repository`, `repositoryId`, `branch="main"`, `sha=expectedMainSha`,
+     `artifactSha256`, `remoteHeadSha=expectedMainSha`,
+     `historyCommitCount`, `historyRootSha`.
 
-Коллизия `refs/heads/main`:
-- существующий main/head до submit или до approval → DENY/STALE, owner ASK не
-  создаётся либо approval становится STALE; push не выполняется;
+**Границы атомарности:** атомарная защита относится только к созданию
+`refs/heads/main` (precheck + Git receive-pack/create semantics + creation
+status + post-readback). Проверки отсутствия других branch/tag refs,
+repository visibility/private, repository ID и default branch, выполняемые до
+и после push, **неатомарны** по отношению к push. Конкурентные внешние
+owner-операции (создание других branch/tag, смена visibility/archived/default
+branch, удаление и пересоздание repo) могут произойти в любом окне между
+проверками; post-readback может обнаружить расхождение и дать `UNCERTAIN`, но
+не может предотвратить уже созданный `main`. Полная защита от конкурентных
+внешних owner-операций **не заявляется**; при обнаружении расхождения owner
+разбирает состояние read-only.
+
+Коллизия/гонка `refs/heads/main`:
+
+- существующий main или любой branch/tag до submit/в precheck → DENY/STALE,
+  owner ASK не создаётся либо approval становится STALE; push не выполняется;
 - main создан между одобрением и fresh pre-push check → `STALE`, push не
   выполняется;
-- main создан конкурентно во время push → CAS lease отклоняет push; никакая
-  существующая ref не перезаписывается; результат — `UNCERTAIN`, не EXECUTED.
+- main с exact `expectedMainSha` создан конкурентно после pre-push check, но до
+  Git discovery → возможен exit 0 `[up to date]` без создания; creation proof
+  отсутствует → receipt не сохраняется, state `UNCERTAIN`, no overwrite, no
+  automatic retry;
+- main создан конкурентно во время push → receive-pack/CAS отклоняет создание;
+  существующий ref не перезаписывается; state `UNCERTAIN`, no receipt;
+- concurrent внешняя операция меняет repositoryId/visibility/другой ref/tag во
+  время/после push → post-readback mismatch/extra refs → `UNCERTAIN`, receipt
+  не сохраняется.
+
+**Исключение повторного WRITE при незакрытой предыдущей попытке:** при
+submit нового `bootstrap_main` для того же target repository Gateway проверяет
+Core requests и adapter attempt journal: если существует другой request с тем
+же service/operation/target в состоянии `PENDING`, `APPROVED`, `DISPATCHED` или
+`UNCERTAIN` (или unresolved `bootstrap_attempts` без терминального состояния)
+— новый submit отклоняется `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED` до создания
+новой ASK/артефакта. Завершённые/отклонённые `STALE`/`REJECTED`/`EXPIRED` не
+блокируют новый request после свежего readback (refs пусты) и новой WebAuthn
+ASK. `CLOSED_UNCONFIRMED` не является доказательством неисполнения и не даёт
+права на автоматический replay: новый WRITE возможен только после явного
+owner review/fresh readback и нового requestId; старый UUID и receipt не
+переписываются. После `EXECUTED` remote main уже существует — новый bootstrap
+отклоняется preflight-ом.
 
 ### 3.7 Durable receipt и `UNCERTAIN`
 
@@ -297,47 +432,94 @@ Receipt schema (защищённый Gateway-side SQLite, UID 10001, `0600`):
   "requestId": "<UUID>",
   "operation": "bootstrap_main",
   "repository": "qwen-fortis",
+  "repositoryId": 123456789,
   "branch": "main",
   "sha": "314cea3c0614fee604ad5f1233f86c11ff7cd118",
   "artifactSha256": "<bundle sha256>",
   "remoteHeadSha": "314cea3c0614fee604ad5f1233f86c11ff7cd118",
+  "creationConfirmed": true,
   "historyCommitCount": 3,
   "historyRootSha": "3a64c1f..."
 }
 ```
 
 - `confirm(requestId, result)` требует точного совпадения requestId-bound
-  receipt; `result(requestId)`/`reconcile(requestId)` может вернуть EXECUTED
-  только из сохранённого receipt (lost ACK после записи receipt безопасно
+  receipt, включая repositoryId/expectedMainSha/artifactSha/creationConfirmed;
+  `result(requestId)`/`reconcile(requestId)` может вернуть EXECUTED только из
+  сохранённого receipt (lost ACK после записи receipt безопасно
   восстанавливается readback-ом Gateway, без повторного push).
-- Durable `bootstrap_attempts` хранит фазу (`PUSH_STARTED`/`CONFIRMED`) и
-  digests. Она является diagnostic evidence, но **не** заменяет receipt и не
-  доказывает атрибуцию эффекта.
-- Если процесс/соединение потеряно после `DISPATCHED`/push и receipt не
-  сохранён: Core state остаётся `DISPATCHED` или становится `UNCERTAIN` с
-  `REMOTE_OUTCOME_UNCONFIRMED`; `reconcile` без точного receipt остаётся
-  неопределённым/не EXECUTED. Автоматический повтор, replay claim, повтор push
-  или новая ASK не создаются. Owner/инспектор может read-only проверить
-  `get_branch('qwen-fortis','main')` и remote heads; если main отсутствует или
-  указывает на другой SHA — STOP/разбор; если main точно равен expected SHA,
-  это подтверждает goal-state, но не подменяет receipt исходного requestId.
-  Новый WRITE допускается только после явного owner review и свежих
-  предусловий (main всё ещё отсутствует) с новым requestId; при существующем
-  main новый bootstrap запрещён.
-- Ошибки на этапе до push (artifact/repo/bundle/precheck) — DENY/STALE без
-  `PUSH_STARTED`; ошибки после начала push, timeout, lease conflict, transport
-  loss, неполный readback или несогласованные два readback — `UNCERTAIN`.
-  Raw Git stderr/секреты не логируются; только bounded phase/code diagnostics.
+- Durable `bootstrap_attempts` хранит фазу (`PUSH_STARTED`/`CONFIRMED`),
+  repositoryId, expectedMainSha, artifactSha, timestamp в существующем
+  GitHub receipt SQLite (новая таблица, без нового файла/БД/volume). Она
+  является diagnostic evidence, но **не** заменяет receipt и не доказывает
+  атрибуцию эффекта.
+- После `PUSH_STARTED` любой неопределённый/неуспешный/неподтверждённый
+  результат (timeout, transport loss, exit non-0, `[up to date]`, отсутствие
+  creation proof, lease/receive-pack conflict, readback mismatch/ошибка,
+  лишний tag/branch, смена repoId/visibility) → `UNCERTAIN` с
+  `REMOTE_OUTCOME_UNCONFIRMED`; если процесс оборвался до завершения — Core
+  остаётся `DISPATCHED`. Автоматический повтор, replay claim, повтор push или
+  новая ASK не создаются. `reconcile` без точного receipt не становится
+  EXECUTED.
+- Owner/инспектор может read-only проверить `get_branch('qwen-fortis','main')`,
+  remote branches/tags и repositoryId. Если main отсутствует или указывает на
+  другой SHA — STOP/разбор; если main точной равен expected SHA, это
+  подтверждает goal-state, но не подменяет receipt исходного requestId и не
+  доказывает, что ветка создана этим запросом. Новый WRITE — только после
+  явного owner review, свежих предусловий (refs пусты) и нового requestId;
+  при существующем main новый bootstrap запрещён.
+- Ошибки до `PUSH_STARTED` (artifact/repoId/bundle/branch-tag refs/precheck) →
+  `STALE` без push; ошибки/неопределённость после `PUSH_STARTED` → только
+  `UNCERTAIN`. Raw Git stderr/секреты не логируются; только bounded
+  phase/code diagnostics.
 
-### 3.8 Предлагаемые error/diagnostic codes
+### 3.8 Квота bootstrap staging artifacts (существующий Store)
 
-`GITHUB_BOOTSTRAP_REMOTE_NOT_EMPTY`, `GITHUB_BOOTSTRAP_REPO_NOT_PRIVATE`,
-`GITHUB_BOOTSTRAP_DEFAULT_BRANCH_INVALID`, `GITHUB_BOOTSTRAP_ARTIFACT_REQUIRED`,
-`GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH`, `GITHUB_BOOTSTRAP_ARTIFACT_CHANGED`,
+Отдельный storage subsystem/БД/volume не создаётся. Используется существующий
+`Store.artifacts` (SQLite metadata + protected files) с `kind=bootstrap_main` и
+bounded metadata `repositoryId`/`expectedMainSha`/`stagedAtUtc`.
+
+- Квота учитывает **все** bootstrap artifacts, включая orphan/unsubmitted
+  (staged, но ни разу не использованные в request): максимум `16` artifacts и
+  `128 MiB` суммарных bytes (предлагаемые начальные константы v1; лимиты
+  bundle/objects/commits/paths/preview из §3.4 остаются без изменения).
+- Повторная idempotent загрузка того же digest/metadata не увеличивает счётчик;
+  конфликт metadata/key — DENY.
+- При превышении квоты staging возвращает
+  `GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED` до записи нового файла/metadata,
+  если bounded lazy reclaim не освободил место.
+- **Lazy reclaim** выполняется в существующей Store SQLite-транзакции на пути
+  staging/quota check, без нового daemon/volume/БД. Автоматически допустимо
+  удалять только артефакты, не связанные ни с одним request в состояниях
+  `PENDING`/`APPROVED`/`DISPATCHED`/`UNCERTAIN` и ни с одним unresolved
+  `bootstrap_attempts` (`PUSH_STARTED` без terminal receipt), и только после
+  TTL (предлагаемо `24h`) для orphan/unsubmitted или request в
+  `REJECTED`/`EXPIRED`/`STALE`/`EXECUTED` (receipt сохраняет digest/result,
+  byte bundle после terminal TTL может быть reclaimable). Артефакты активных
+  ASK/UNCERTAIN и всех unresolved attempts **никогда** не удаляются
+  автоматически; receipt/attempt journal/история запросов сохраняются.
+- Проверка ссылок на digest выполняется через существующую Core request DB
+  (read-only query) и attempt journal; owner/manual cleanup не обязателен, но
+  возможен отдельно. Тесты покрывают count/bytes quota, orphan/unsubmitted,
+  idempotency, protection active ASK/UNCERTAIN, lazy reclaim.
+
+### 3.9 Предлагаемые error/diagnostic codes
+
+`GITHUB_BOOTSTRAP_MAIN_DISABLED`, `GITHUB_BOOTSTRAP_MAIN_CONFIG_INVALID`,
+`GITHUB_BOOTSTRAP_REMOTE_NOT_EMPTY`, `GITHUB_BOOTSTRAP_REMOTE_TAG_PRESENT`,
+`GITHUB_BOOTSTRAP_REPO_NOT_PRIVATE`, `GITHUB_BOOTSTRAP_DEFAULT_BRANCH_INVALID`,
+`GITHUB_BOOTSTRAP_REPOSITORY_ID_MISMATCH`,
+`GITHUB_BOOTSTRAP_ARTIFACT_REQUIRED`,
+`GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH`,
+`GITHUB_BOOTSTRAP_ARTIFACT_CHANGED`,
+`GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED`,
+`GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`,
+`GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`,
 `GITHUB_BOOTSTRAP_BUNDLE_INVALID`, `GITHUB_BOOTSTRAP_BUNDLE_REF_INVALID`,
 `GITHUB_BOOTSTRAP_SHA_MISMATCH`, `GITHUB_BOOTSTRAP_HISTORY_LIMIT`,
+`GITHUB_BOOTSTRAP_BRANCH_NOT_CREATED_UNCONFIRMED`,
 `GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED`,
-`GITHUB_BOOTSTRAP_READBACK_UNCONFIRMED`. Diagnostics phases: `prepare`,
+`GITHUB_BOOTSTRAP_READBACK_UNCONFIRMED`. Diagnostics phases: `config`, `prepare`,
 `revalidate`, `precheck`, `push`, `readback`, `receipt`; только фиксированные
 строки, без raw exception/stderr/bundle content.
 
@@ -345,92 +527,139 @@ Receipt schema (защищённый Gateway-side SQLite, UID 10001, `0600`):
 
 | Угроза | Механизм защиты | Остаточный риск / STOP |
 | --- | --- | --- |
-| AI/другой actor публикует не тот repo или публичный repo | Admitted actor only; dynamic token scope; exact full_name/private/archived/disabled/default_branch check; hard ASK/WebAuthn; preview includes repo identity | Нет token scope → DENY; owner всё равно создаёт repo UI |
-| Подмена commit/bundle после approval | Core fingerprint над request+preview; preview binds artifactSha256/expectedMainSha/full commit list; artifact immutable & 0600; fresh artifact digest check; fresh bundle validation | Любой drift → STALE до dispatch |
-| Перезапись существующего main/ref или force-push | Preflight требует пустые heads; only explicit `refs/heads/main`; `--force-with-lease=refs/heads/main:` (absent); no force/tags/delete; recheck before push; post readback exact | Конкурент между precheck и push → CAS reject, UNCERTAIN, no overwrite |
-| Конкурентное создание main другим writer | Fresh pre-push check + CAS lease + post readback both channels | Race во время push → UNCERTAIN; no automatic retry; manual readback |
+| AI/другой actor публикует не тот repo или публичный repo | Admitted actor only; default-disabled config gate; dynamic token scope; exact full_name/immutable repositoryId/private/archived/disabled/default_branch checks; hard ASK/WebAuthn | Нет token scope → DENY; owner всё равно создаёт repo UI |
+| Удаление/пересоздание repo с тем же slug | `repositoryId` в staging binding, action params, preview fingerprint, всех rechecks, двух readback и receipt; новый ID → STALE до push или UNCERTAIN после push | Внешняя реконфигурация после receipt — owner territory; воспроизведение старого ID невозможно |
+| ALLOW-обход hard-ASK / включение операции по умолчанию | `FORTIS_GITHUB_BOOTSTRAP_MAIN` default disabled; при enabled policy choices `{DENY, ASK}`, owner policy editor и PolicyAdmission отвергают ALLOW; legacy/inner/conditional paths не дают ALLOW; DENY сохраняется; `strong_operations` требует WebAuthn | Owner на скомпрометированном устройстве — вне scope; DENY никогда не обходится новым credential |
+| Подмена commit/bundle после approval | Core fingerprint над request+preview; preview binds repositoryId/artifactSha256/expectedMainSha/full commit list; artifact immutable & 0600; fresh digest/bundle validation | Любой drift до dispatch → STALE; после PUSH_STARTED → UNCERTAIN |
+| Перезапись существующего main/ref или force-push | Preflight требует пустые branch и tag refs; only explicit `refs/heads/main`; CAS lease expecting absent; no plain force/tags/delete; recheck before push; creation proof + post readback | Конкурент между precheck и push → reject/UNCERTAIN, no overwrite |
+| `[up to date]` при существующем main с exact expected SHA | Push exit 0 не считается успехом; требуется strict `--porcelain` new-branch creation proof; иначе после PUSH_STARTED → UNCERTAIN, receipt не сохраняется; regression fixture | Конкурент same-SHA создания → UNCERTAIN, no auto retry; owner readback |
+| Конкурентное создание main/других refs | Fresh pre-push check; атомарная защита только создания `main`; Git lease/create semantics; post readback branches+tags | Проверки остальных branch/tag, visibility и repo identity неатомарны; внешние owner-операции во время/после push могут изменить состояние; полная защита не заявляется, mismatch → UNCERTAIN/owner review |
 | Malicious/extra bundle objects или refs | Self-contained bundle, single list-head `expectedMainSha refs/heads/main`, commit type/fsck, complete ancestry, no replace/grafts, bounds, path validation | Большая/необычная история → fail closed выше лимитов |
-| Утечка secrets из полной истории | Обязательный локальный full-history audit до submit; preview только digests/path names (никаких contents); logs only fixed codes; artifact protected 0600; owner видит `historyRiskPaths` и решает | Gateway v1 не сканирует содержимое; owner WebAuthn approving exact history — последняя граница; найденные secrets требуют отдельного history rewrite решения |
-| Утечка token/credential helper | Gateway-held token only; private temp Git config; no token in Repo/args/logs; fixed HTTPS origin; no legacy helper/connector | Компрометация Gateway host/volume — вне scope, существующая модель |
-| Approval подменён/повторён/owner session без WebAuthn | Hard ASK + `strong_operations`; WebAuthn binds exact requestId+fingerprint; policy/auth/expiry recheck; no AI owner route; PENDING cannot execute | Owner approving on compromised device — вне scope |
-| Дубликат/повтор одного UUID | Core requestId uniqueness/payload fingerprint; adapter prior receipt; attempt journal; DISPATCHED before effect; no auto retry | Process crash после push до receipt → UNKNOWN/DISPATCHED; no replay |
-| Partial/lost response после push | Durable receipt written only after two-channel readback; core reconcile reads receipt only; no receipt → no EXECUTED claim | Нельзя доказать авторство эффекта без receipt; owner read-only readback/разбор |
-| Смена repo visibility/default branch/archived после approval | Preview includes repo state; Core re-prepare equality; fresh pre-push repo check; drift → STALE | Изменение после push не отменяет уже созданный ref; owner отдельно управляет repo settings |
-| Неограниченный artifact/DoS | Body limit 24 MiB bundle, upload limiter, git slot, object/commit/path bounds, quarantine timeouts/limits | Превышение → DENY; no partial push |
-| Sensitive workflow files в истории | Python path projection flags `.github/workflows/*` in `sensitivePaths`; owner ASK sees paths; bundle still exact | Owner должен вручную review workflow history до approve |
+| Утечка secrets/нежелательных данных из полной истории | Локальный full-history audit как **дополнительное** свидетельство; preview только digests/path names (никаких contents); logs only fixed codes; artifact protected 0600; owner видит `historyRiskPaths` и решает | Gateway v1 не сканирует содержимое и не является доверенным enforcement; scanner может пропустить; owner WebAuthn approving exact history — последняя граница; secrets требуют отдельного history rewrite решения; история `qwen-fortis` не переписывается |
+| Утечка token/credential helper | Gateway-held token only; private temp Git config; no token in Repo/args/logs; fixed HTTPS origin; no legacy helper/connector; token scopes не расширяются | Компрометация Gateway host/volume — вне scope, существующая модель |
+| Approval подменён/повторён/owner session без WebAuthn | Hard-ASK + `strong_operations`; WebAuthn binds exact requestId+fingerprint; policy/auth/expiry recheck; no AI owner route; PENDING cannot execute | Owner approving on compromised device — вне scope |
+| Дубликат/повтор одного UUID или повторный WRITE при незакрытой попытке | Core requestId uniqueness/payload fingerprint; adapter prior receipt; attempt journal; DISPATCHED before effect; блокировка нового submit при PENDING/APPROVED/DISPATCHED/UNCERTAIN того же repo | Crash до receipt → DISPATCHED/UNCERTAIN; no replay; owner readback |
+| Partial/lost response после push | Durable receipt written only after creation proof + two-channel readback; core reconcile reads receipt only; no receipt → no EXECUTED claim | Нельзя доказать авторство эффекта без receipt; owner read-only readback/разбор |
+| Смена repo visibility/default branch/archived/ID после approval | Preview includes immutable repo state; Core re-prepare equality; fresh pre-push repo check; post-push repo check; drift → STALE/UNCERTAIN | Изменение после receipt не отменяет созданный ref; неатомарность внешних owner-операций признаётся |
+| Orphan/unsubmitted artifacts / DoS | Квота 16 artifacts / 128 MiB в существующем Store; idempotent same digest; bounded lazy reclaim только orphan/terminal после TTL; защита active ASK/UNCERTAIN/unresolved attempts | Quota full при только защищённых артефактах → DENY до owner/manual review |
+| Sensitive workflow files в истории | Python path projection flags `.github/workflows/*` in `sensitivePaths`; owner ASK sees paths; bundle still exact | Owner должен вручную review workflow history до approve; локальный scan дополнительный |
 
 ## 5. Критерии приёмки
 
 ### 5.1 Contract/security (offline + CI)
 
-- [ ] `bootstrap_main` отсутствует в старом Gateway capabilities; новый Gateway
-  после отдельного release отдаёт marker v1 и `githubMethodPolicies.bootstrap_main=ASK`.
-- [ ] Policy всегда ASK/hard-ASK: попытка owner policy перевести в ALLOW
-  отклоняется/невозможна; machine actor не может approve; `portal.strong_operations`
-  содержит операцию; требуется свежий WebAuthn.
-- [ ] Exact schema: params только `{expectedMainSha, artifactSha256}`; target
-  exact repo; лишние поля/wildcard/URL/refspec/ref/branch/force параметры DENY.
+- [ ] Default gate disabled: при отсутствии `FORTIS_GITHUB_BOOTSTRAP_MAIN=1`
+  операция DENY, staging route DENY `GITHUB_BOOTSTRAP_MAIN_DISABLED`, artifact не
+  создаётся, broker grant отсутствует, capability marker отсутствует; старый
+  Gateway также DENY/no marker.
+- [ ] Gate enabled only через owner-controlled config (`GitHubPilotConfig` +
+  `CONFIG_KEYS` + `config_from_environment` + controller-generated env); partial/
+  invalid values fail closed; требует `native_worktree` + `dynamicRepositories`.
+- [ ] Gate enabled → hard-ASK: admissible choices только `{DENY, ASK}` для
+  actor/exact coordinates; ALLOW отклоняется/невозможен во всех policy paths,
+  включая owner policy editor (preview/apply error
+  `GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`), legacy exact DENY сохраняется,
+  conditional/inner policy не превращает ASK в ALLOW; machine actor не может
+  approve; `portal.strong_operations` содержит операцию; требуется свежий
+  WebAuthn.
+- [ ] Exact schema: params только `{expectedMainSha, artifactSha256,
+  repositoryId}`; `repositoryId` positive int <2^63; target exact repo; лишние
+  поля/wildcard/URL/refspec/ref/branch/force параметры DENY.
 - [ ] Non-dynamic/single-repo/foreign actor/foreign repo/non-private/archived/
   disabled/default branch ≠ main/access 403 → DENY до PENDING.
-- [ ] Preview fingerprint связывает exact repo, expectedMainSha, artifactSha256,
-  commits, rootSha, paths; изменение любого поля до execute → STALE no push.
+- [ ] Preview fingerprint связывает exact repo, immutable `repositoryId`,
+  expectedMainSha, artifactSha256, commits, rootSha, paths, remote branch/tag
+  absence; изменение любого поля до execute → STALE no push.
 - [ ] Staging route: malformed/extra refs/wrong ref/wrong SHA/non-commit tip/
   missing object/corrupt bundle/limits/base64 → DENY; artifact metadata/key
-  binding prevents reuse for another repo/SHA/operation.
+  binding prevents reuse for another repo/repositoryId/SHA/operation.
 - [ ] Push URL фиксированный; token отсутствует в Repo/аргументах/логах;
   hooks/filters/credential helpers/submodules отключены; raw stderr не
-  возвращается.
+  возвращается; token scopes не расширяются.
 
-### 5.2 Functional and race/recovery tests
+### 5.2 Functional, race, repository identity, quota и recovery tests
 
 - [ ] Fixture с существующей историей (root + несколько commits + merge +
   binary/executable/deletion): успешный bootstrap в пустой private repo;
   remote `main` SHA exact expected; все commits/родители сохранены; затем
   обычные `workspace.fetch`/task/PR работают.
-- [ ] Existing `refs/heads/main` или любой другой head → DENY/STALE, remote
-  не изменён.
-- [ ] Main создан между authorization/approval и revalidation → STALE, нет push.
-- [ ] Конкурентное создание main во время push → CAS reject, remote ref не
-  перезаписан, state UNCERTAIN, no automatic retry/replay.
+- [ ] Existing `refs/heads/main` или **любой другой branch/tag ref** → DENY/
+  STALE, remote не изменён.
+- [ ] **Regression fixture same-SHA race:** main с exact expected SHA создан
+  конкурентно после pre-push check, так что `git push --porcelain
+  --force-with-lease=refs/heads/main:` завершается exit 0 `[up to date]`;
+  receipt/EXECUTED отсутствуют, state UNCERTAIN, existing ref не перезаписан,
+  второго push/retry нет.
+- [ ] Concurrent создание main во время push → receive-pack/CAS reject, remote
+  ref не перезаписан, state UNCERTAIN, no automatic retry/replay.
+- [ ] **Repository delete/recreate same slug:** новый immutable `repositoryId`
+  на этапе action prepare/apply после approval → STALE до push, no write;
+  изменение ID во время/после push или в readback → UNCERTAIN, receipt не
+  сохраняется, старый artifact/receipt/preview не принимаются для нового ID.
 - [ ] Lost response после сохранённого receipt → `result/reconcile` возвращает
-  EXECUTED из exact receipt без второго push.
-- [ ] Timeout/crash после push до receipt → durable `PUSH_STARTED` evidence,
-  Core remains DISPATCHED/UNCERTAIN; reconcile без receipt не становится
-  EXECUTED; ни одного автоматического повторного push (счётчик push=1).
+  EXECUTED из exact receipt (repositoryId/creationConfirmed) без второго push.
+- [ ] Timeout/crash после `PUSH_STARTED` до receipt → durable `PUSH_STARTED`
+  evidence, Core remains DISPATCHED/UNCERTAIN; reconcile без receipt не
+  становится EXECUTED; ни одного автоматического повторного push (push=1).
+- [ ] Drift до `PUSH_STARTED` (artifact/repoId/refs/bundle) → Core STALE, push
+  не вызывался; после `PUSH_STARTED` любой неуспех/неопределённость → Core
+  UNCERTAIN, никогда STALE/EXECUTED без подтверждения.
 - [ ] Повтор того же requestId не исполняет второй push; новый requestId при
-  уже существующем main запрещён; readback mismatch/один канал недоступен →
-  UNCERTAIN, no receipt.
+  уже существующем main запрещён; новый `bootstrap_main` для того же repo при
+  PENDING/APPROVED/DISPATCHED/UNCERTAIN → `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`;
+  после STALE/REJECTED/EXPIRED + fresh empty refs — новый request возможен;
+  `CLOSED_UNCONFIRMED` не даёт автоматического replay.
+- [ ] **Quota fixture:** orphan/unsubmitted artifacts учитываются в count/bytes
+  quota; idempotent same digest не расходует квоту; превышение → DENY
+  `GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED`; lazy reclaim удаляет только
+  orphan/terminal после TTL; artifacts, связанные с PENDING/APPROVED/
+  DISPATCHED/UNCERTAIN или unresolved `PUSH_STARTED`, не удаляются; отдельный
+  storage subsystem/volume/БД не создаётся.
+- [ ] Readback mismatch/один канал недоступен/лишний tag/смена repoId → UNCERTAIN,
+  no receipt.
 - [ ] Negative tests для bundle limits, object/path/history limits, missing
-  artifact, digest mismatch, remote drift, concurrent ref race, stale approval.
+  artifact, digest mismatch, remote drift, stale approval, non-atomic external
+  owner operations (создание другого branch/tag/visibility после проверки)
+  → отсутствие ложного EXECUTED, explicit UNCERTAIN/STALE.
 
 ### 5.3 History hygiene / qwen-fortis acceptance
 
-- [ ] Перед практическим bootstrap `qwen-fortis` повторяется full-history scan
-  exact публикуемых refs; отчёт содержит только counts/paths/categories, без
-  значений секретов; новые findings → STOP/owner review.
+- [ ] Локальный full-history scan exact публикуемых refs — дополнительное
+  свидетельство, не Gateway enforcement; отчёт содержит только
+  counts/paths/categories, без значений секретов; новые findings → STOP/owner
+  review. Gateway v1 не сканирует содержимое.
 - [ ] Текущий скан: 7 commits, 0 high-confidence credential findings, 0
   forbidden paths/extensions, 0 unreachable objects; 3 expected wheels; три
   места с literal `C:\Users\<redacted>` требуют отдельного owner decision до
   публикации (принять или отдельный history rewrite; история не меняется
-  автоматически).
-- [ ] Owner создаёт пустой private `AlexPastukhh/qwen-fortis`, выдаёт Gateway
-  token minimum permissions; owner проверяет, что local primary
-  `/workspace/repo/Repos/qwen-fortis` clean на `main=314cea3...` и origin
-  canonical (origin добавляется после проверки repo через Gateway).
+  автоматически; операция историю не переписывает).
+- [ ] Owner создаёт пустой private `AlexPastukhh/qwen-fortis`; фиксирует
+  immutable repositoryId; выдаёт Gateway существующий/minimum necessary token
+  access без расширения scopes и без legacy credentials; owner проверяет, что
+  local primary `/workspace/repo/Repos/qwen-fortis` clean на
+  `main=314cea3...` и origin canonical (origin добавляется после проверки repo
+  через Gateway).
 - [ ] AI packages bundle, uploads artifact, submits ASK; owner approves exact
-  preview через WebAuthn; Gateway pushes exact `314cea3...` only; two-channel
-  readback; durable receipt; owner/CI readback. Task branch `be21c7d...`
-  публикуется потом обычным `push_commits`/PR, не этой операцией.
+  preview (repositoryId/expectedMainSha/artifactSha256/history metadata) через
+  WebAuthn; Gateway создаёт `refs/heads/main` только при подтверждённом new
+  branch creation и two-channel readback; durable receipt включает
+  repositoryId/creationConfirmed. Task branch `be21c7d...` публикуется потом
+  обычным `push_commits`/PR, не этой операцией.
 - [ ] No merge/Windows runtime changes by operation; Windows installation и
   merge остаются отдельными owner actions.
 
 ### 5.4 Release/CI gate
 
-- [ ] Source PR по UC-GW-003 с contract, policy, tests, docs/UC,
-  source-manifest pins; exact-head Source CI success; owner UI merge.
+- [ ] Source PR по UC-GW-003 с contract, config gate, policy hard-ASK,
+  tests, docs/UC, source-manifest pins; exact-head Source CI success; owner UI
+  merge.
+- [ ] Owner-controlled config/release support для `FORTIS_GITHUB_BOOTSTRAP_MAIN`
+  добавлен в source без изменения действующего Windows runtime до отдельного
+  release/apply; default '0'; частичная конфигурация fail closed.
 - [ ] Отдельный owner Gateway release по UC-GW-005 (Checked image, Apply,
   Backup, Promote, live capabilities/capability marker); source merge сам не
-  активирует операцию.
+  активирует операцию; owner policy editor live readback подтверждает запрет
+  ALLOW и сохранение DENY.
 - [ ] Live acceptance только после release; old Gateway remains DENY/no marker.
 
 ## 6. Минимальный план реализации
@@ -438,83 +667,119 @@ Receipt schema (защищённый Gateway-side SQLite, UID 10001, `0600`):
 Оценка объёма: одна ограниченная source-задача в `fortis-approvals`; новые
 внешние сервисы/credentials/UI не требуются.
 
-1. **Contract and policy**
-   - `fortis_approvals/integrations/github/contract.py`: добавить
-     `("github","bootstrap_main")` в closed action catalog; strict validator
-     `{expectedMainSha, artifactSha256}` и result/error shape.
-   - `workflow/runtime.py`: добавить операцию в native dynamic writes/policy
-     **hard ASK**, `portal.strong_operations`; запретить policy ALLOW
-     relaxation для неё; capabilities marker.
-   - `workflow/ingress.py`: добавить `POST /v1/git/bootstrap-artifact` в
-     `NATIVE_PATHS`, `_body` limit, upload limiter/git slot; capabilities
-     marker and method policy.
+1. **Contract, config gate and policy**
+   - `fortis_approvals/integrations/github/contract.py`: closed operation
+     `("github","bootstrap_main")`; strict validator
+     `{expectedMainSha, artifactSha256, repositoryId}` и result/error shape.
+   - `fortis_approvals/integrations/github/pilot.py`: `CONFIG_KEYS` +
+     `GitHubPilotConfig.bootstrap_main: bool=False` + `config_from_environment`
+     `FORTIS_GITHUB_BOOTSTRAP_MAIN` ('0' default/'1' explicit); validation
+     требует native_worktree + dynamic_repositories; partial config fail closed.
+   - `deploy/Manage-Integrations.ps1` (source-only future): existing public-env
+     generation/protected release plumbing для explicit bootstrap gate; не
+     менять действующий Windows runtime в рамках design/инициализирующих PR.
+   - `workflow/runtime.py`: при gate disabled — DENY/no grant/no marker; при
+     enabled — hard ASK (`choices` `{DENY,ASK}`), `portal.strong_operations`,
+     capability marker, broker operation; не давать ALLOW через inner_policy.
+   - Owner policy engine/editor (`extensions/owner_policy_engine_v2.py` /
+     editor): при регистрации `bootstrap_main` choices не содержат ALLOW;
+     preview/apply отклоняют ALLOW; legacy DENY сохраняется; tests across
+     actor-level, exact target, legacy and conditional paths.
+   - `workflow/ingress.py`: `/v1/git/bootstrap-artifact` в `NATIVE_PATHS`,
+     body limit/upload limiter/git slot; gate check; capabilities marker and
+     method policy.
    - `workflow/intents.py`: не добавлять `bootstrap_main` в auto-retry
-     `GITHUB_COMMANDS`; клиентский action — single-attempt; PENDING/UNCERTAIN
-     обрабатываются только owner/manual readback.
-2. **Local packaging/upload**
+     `GITHUB_COMMANDS`; single-attempt action, PENDING/UNCERTAIN manual only.
+2. **Repository identity and staging/quota**
+   - `integrations/github/gateway/adapter.py`: repo info validation reads
+     immutable `id`; preview/staging/action/rechecks/receipt bind repositoryId.
+   - `workflow/store.py`: existing artifact store `kind=bootstrap_main` metadata
+     (`repositoryId`, `expectedMainSha`, staged time); finite quota 16/128 MiB;
+     bounded lazy reclaim in same SQLite transaction using Core request/attempt
+     references; preserve active ASK/UNCERTAIN/unresolved attempts; no new
+     storage subsystem/DB/volume.
+3. **Local packaging/upload**
    - `workflow/worker.py`: `bootstrap_package(repo, expected_main_sha, ident,
      reason)` — `_open` canonical primary/origin, clean `main`, exact HEAD,
      `git bundle create ... refs/heads/main`, immutable local package journal,
      24 MiB limit; no history edits.
-   - `workflow/store.py`: artifact `kind/bootstrap_main` metadata validation;
-     reject cross-operation reuse; protected artifact file storage.
-3. **Backend validation/push**
-   - `workflow/git_backend.py`: `validate_bootstrap` + `push_bootstrap`
-     (quarantine `bundle list-heads`/verify/import/fsck/object/commit/path
-     bounds; remote heads empty; fixed URL; explicit refspec main only; CAS
-     lease expecting absent; two-channel readback; bounded diagnostic phases;
-     no token in Repo/logs).
-4. **Adapter/Core receipt and UNCERTAIN**
-   - `workflow/adapters.py` / `integrations/github/gateway/adapter.py`:
-     `prepare` exact preview/fingerprint fields; `apply` artifact digest check,
-     fresh precheck, durable `bootstrap_attempts` `PUSH_STARTED`, push/readback,
-     durable `receipts` + `CONFIRMED`; prior receipt idempotency; no retry on
-     `UNCERTAIN`.
-   - `GITHUB_ADAPTER` bounded error diagnostics phases/codes; details/reconcile
-     read-only receipt behavior; test no raw stderr/bundle content.
-5. **Repo client**
-   - `integrations/github/repo_client/client.py`: typed
-     `bootstrap_main(repository, expected_main_sha, artifact_sha256,
-     request_id, reason)` and `WorkflowClient`/helper packaging+upload flow;
-     `result/resume` after PENDING; refuse absent capability marker; no
-     automatic retry; explicit error if local HEAD/origin not exact.
-6. **Tests/evidence**
+   - `workflow/ingress.py`/client staging upload; artifact digest/id binding;
+     reject cross-operation reuse.
+4. **Backend validation/push**
+   - `workflow/git_backend.py`: `validate_bootstrap` (bundle integrity, bounds,
+     path projection) + `push_bootstrap` (remote branch **and tag** refs empty;
+     fixed URL; explicit refspec main only; CAS lease expecting absent;
+     strict `--porcelain` new-branch creation proof; post readback heads/tags;
+     bounded diagnostic phases; no token in Repo/logs). Do not treat exit 0 or
+     `[up to date]` as creation.
+5. **Adapter/Core receipt, state and repeat-write guard**
+   - `workflow/adapters.py` / GitHub adapter: `prepare` exact preview with
+     repositoryId/remote refs; `apply` pre-effect checks raise Stale before
+     `PUSH_STARTED`; durable `bootstrap_attempts` `PUSH_STARTED`; after
+     `PUSH_STARTED` map failures/ambiguity to UNCERTAIN; confirmed creation +
+     two readbacks + repoId/ref checks; durable `receipts` + `CONFIRMED`.
+   - Core admission guard (Core/trusted policy composition): reject new
+     `bootstrap_main` for same repo if prior same-coordinate request is
+     PENDING/APPROVED/DISPATCHED/UNCERTAIN or unresolved attempt; deterministic
+     error; no automatic replay on UNCERTAIN/CLOSED_UNCONFIRMED.
+   - Tests exact Core states: pre-effect drift STALE before push; after
+     PUSH_STARTED any uncertainty UNCERTAIN; lost receipt recover only with
+     exact receipt.
+   - `GITHUB_ADAPTER` bounded error diagnostics phases/codes; `details/reconcile`
+     read-only receipt behavior; no raw stderr/bundle content.
+6. **Repo client and tests**
+   - `integrations/github/repo_client/client.py`: typed `bootstrap_main` +
+     package/upload helper; require capability marker and config gate; pass
+     repositoryId/artifactSha; single attempt; no auto retry; explicit errors if
+     local HEAD/origin/config gate missing.
    - New `fortis_approvals/tests/test_native_bootstrap_main.py` with real Git
      fixture (empty private remote, multi-commit/merge/binary history) covering
-     all §5.1–§5.2 cases; extend `test_native_workflow.py`/`FakeAPI` for empty
-     repo/create_before_push/race/lost ACK/readback failure; contract tests for
-     policy hard Ask/WebAuthn/capabilities; static source checks for no legacy
-     helper/direct push/token leak; no changes to existing native task push
-     semantics; source manifests/CI.
+     §5.1–§5.2 incl. same-SHA `[up to date]` race, repo delete/recreate same
+     slug, quota/orphan/active artifact protections, branch+tag refs, non-atomic
+     external owner operations, config gate/owner policy editor ALLOW denial and
+     DENY preservation, Core state transitions and unresolved repeat-write guard,
+     lost ACK/receipt recovery, crash/UNCERTAIN.
+   - Extend `test_native_workflow.py`/`FakeAPI` for empty repo/private/id/race/
+     readback failure; contract tests for capability marker/default gate;
+     static tests for no legacy helper/direct push/token leak; no regression in
+     existing `push_commits`/task workflows; source manifests/CI.
 7. **Docs/UC**
-   - `docs/use-cases/integrations.md` (UC-GW-003 new operation / link),
-     `docs/use-cases/delivery.md` UC-CONT-002/027 pointer describing bootstrap
-     as existing-history exception, `docs/NATIVE-WORKTREE-GATEWAY-2026-11-06.md`
-     policy table/capability, `integrations/github/README.md` bundle/receipt
-     contract, `GATEWAY-AGENT-GUIDE.md` call sequence; `CREDENTIAL-ROTATION.md`
-     token minimum permissions; no new UI unless separate owner review.
+   - `docs/use-cases/integrations.md` (UC-GW-003 new operation/contract),
+     `docs/use-cases/delivery.md` UC-CONT-002/027 pointer for existing-history
+     bootstrap, `docs/NATIVE-WORKTREE-GATEWAY-2026-11-06.md` policy table/
+     capability/atomicity limits, `integrations/github/README.md` bundle/
+     receipt/quota/config gate, `GATEWAY-AGENT-GUIDE.md` call sequence,
+     `CREDENTIAL-ROTATION.md` existing minimum token permissions (no scope
+     expansion); no new UI unless separate owner review.
 8. **Release and future qwen-fortis acceptance**
-   - Source PR/CI → owner merge → separate Gateway Check/Apply/Backup/Promote
-     per UC-GW-005 + live capability check.
-   - Owner creates private repo/grants minimal token; local origin setup;
-     history scan repeat; AI package/upload/submit ASK; owner WebAuthn approve;
-     exact main `314cea3...` push/readback/receipt; then normal task push/PR.
+   - Source PR/CI → owner merge → separate owner Gateway Check/Apply/Backup/
+     Promote per UC-GW-005 + live capability/config gate/hard-ASK live readback.
+   - Owner creates empty private repo/fixes repositoryId/grants existing minimal
+     token; local origin setup; history scan repeat as supplemental evidence;
+     AI package/upload/submit ASK; owner WebAuthn approve; exact main
+     `314cea3...` push/creation proof/two-channel readback/receipt; then normal
+     task push/PR.
    - Windows runtime не меняется этой операцией; merge/Windows update остаются
-     отдельными owner actions.
+     отдельными owner actions. История `qwen-fortis` не переписывается.
 
-## 7. Вопросы владельцу для отдельного согласования
+## 7. Статус согласования и оставшиеся вопросы
 
-1. Подтвердить имя/семантику `github.bootstrap_main` и жёсткий hard-ASK
-   (WebAuthn обязателен, ALLOW не допускается даже owner policy).
-2. Подтвердить `private=true` и пустой set `refs/heads` как обязательное
-   предусловие v1 (публичный bootstrap — отдельное будущее расширение).
-3. Подтвердить начальные лимиты: 24 MiB bundle, 100k objects, 256 MiB object
-   bytes, 1000 commits, 1000 unique history paths, 200k preview metadata;
-   при необходимости изменить до реализации.
-4. Выбрать путь для литерального `C:\Users\<redacted>` в истории
-   `qwen-fortis`: принять в публикацию или отдельно одобрить history rewrite
-   (операция сама историю не переписывает).
-5. Подтвердить, что v1 активируется только отдельным owner Gateway release
-   (без нового UI и без изменения `qwen-fortis` истории); при необходимости
-   добавить explicit config gate `FORTIS_GITHUB_BOOTSTRAP_MAIN=1` — отдельное
-   решение.
+**Владельцем уже принято:** Gateway-only bootstrap существующей истории;
+обязательный WebAuthn при ASK; только пустой private repository; точное
+сохранение SHA; отдельный owner release; предложенные лимиты v1 (24 MiB bundle,
+100k objects, 256 MiB object bytes, 1000 commits, 1000 paths, 200k preview).
+
+Для короткого повторного review до реализации уточнить:
+
+1. Подтвердить env key/config field `FORTIS_GITHUB_BOOTSTRAP_MAIN` /
+   `GitHubPilotConfig.bootstrap_main=False` (default-disabled) и требование
+   `dynamicRepositories + native_worktree`.
+2. Подтвердить начальную квоту staging artifacts: `16` artifacts / `128 MiB`
+   и TTL lazy reclaim `24h` (без автоудаления active ASK/UNCERTAIN/unresolved).
+3. Решить судьбу литеральных `C:\Users\<redacted>` в истории `qwen-fortis`:
+   принять в публикацию или отдельно одобрить history rewrite (история не
+   переписывается и операцией не может быть изменена).
+4. Подтвердить, что hard-ASK реализуется через `PolicyAdmission` choices
+   `{DENY, ASK}` + запрет ALLOW в owner policy editor, а не только через
+   baseline policy. Реализация не начинается до получения этого короткого
+   review.
