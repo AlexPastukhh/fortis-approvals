@@ -100,6 +100,10 @@ class ReleaseOptInSourceTests(unittest.TestCase):
         self.assertIn('RELEASE_BOOTSTRAP_MAIN_FLAG_FORWARDING_SELFTEST_FAILED',self.script)
         self.assertIn('bootstrapMain=((Read-BootstrapMainFlag $Source.runtime) -or [bool]$EnableBootstrapMain)',self.script)
         self.assertIn('bootstrapMain=(Read-BootstrapMainFlag $P)',self.script)
+        # The stock Windows fixture extracts Admit/Public-Inspect from the
+        # controller and must load Read-BootstrapMainFlag with them.
+        self.assertIn("'Read-BootstrapMainFlag'",
+            (ROOT/'fortis_approvals/tests/docker_inspect_metadata_fixture.ps1').read_text())
         self.assertIn("-not $_.StartsWith('FORTIS_GITHUB_BOOTSTRAP_MAIN=')",self.script)
         self.assertIn("if($Runtime.bootstrapMain){$EnvLines+='FORTIS_GITHUB_BOOTSTRAP_MAIN=1'}",self.script)
         self.assertIn('RELEASE_BOOTSTRAP_MAIN_REQUIRES_NATIVE_DYNAMIC',self.script)
