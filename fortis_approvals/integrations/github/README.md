@@ -98,6 +98,83 @@ It rejects workflow-file paths. M2 further restricted it to one selected UUID
 text file (4096 bytes) and a selected pilot branch. It does not transport local
 Git commits, binary files or their original SHA.
 
+## Bootstrap existing main history (source candidate, default-disabled)
+
+`github.bootstrap_main` publishes an existing clean local `main` history into a
+new empty private GitHub repo with exact commit/tree/blob SHA preservation. It
+does not create a GitHub repository, publish PRs/tags/other branches, force
+update any ref, rewrite history, or expand token scopes; the owner creates the
+empty private repository through the GitHub UI.
+
+**Activation gate (v1):** `GitHubPilotConfig.bootstrap_main` defaults to
+`False`; env key `FORTIS_GITHUB_BOOTSTRAP_MAIN` accepts only `0` or `1`
+(default `0`) and requires `native_worktree=true` +
+`dynamic_repositories=true`. The source Windows controller supports the
+protected record field `bootstrapMain` / `-EnableBootstrapMain` and emits the
+exact env only from an owner-checked release; the running runtime was not
+changed by this source PR. Disabled gate: no broker grant, policy DENY, no
+`githubBootstrapMain` capability marker, staging route rejects
+`GITHUB_BOOTSTRAP_MAIN_DISABLED` before reading bundle bytes.
+
+**Policy:** hard-ASK only. `PolicyAdmission` choices for
+`('github','bootstrap_main')` are `{DENY, ASK}` (actor and exact coordinates,
+including all-methods editor mode); owner editor preview/apply rejects
+`desiredPolicy=ALLOW` with
+`GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`, legacy exact DENY remains fixed,
+and `NativeGitHubAdapter.inner_policy` never yields ALLOW. Every execution is
+in `portal.strong_operations` and requires fresh Owner Portal WebAuthn.
+
+**Staging and limits:** `POST /v1/git/bootstrap-artifact` requires exact
+`{repository, expectedMainSha, bundle}` and binds the artifact to actor,
+repository slug, immutable GitHub `repositoryId`, exact `expectedMainSha`, exact
+bundle SHA-256, full reachable history metadata and paths. Limits: 24 MiB
+bundle, 100k objects, 256 MiB total object bytes, 1000 commits, 1000 history
+paths, 200k canonical preview metadata. Bundle validation checks a single
+`refs/heads/main` head at the expected SHA, self-contained `bundle verify`,
+import, commit/fsck, object/commit/path limits and `file_path` projection;
+history scanning in Gateway is metadata/path names only, not content
+secret-scanning. Existing `Store.artifacts` is reused with
+`kind=bootstrap_main`, an `artifact_lock`, a finite quota of 16 artifacts /
+128 MiB and 24h lazy reclaim for unprotected orphans/terminal rows only.
+Metadata-less orphan files from an interrupted file-before-SQLite write are
+counted and reclaimed after TTL; active `PENDING`, `APPROVED`, `DISPATCHED`,
+`UNCERTAIN`, `CLOSED_UNCONFIRMED` and unresolved `PUSH_STARTED` artifacts are
+never auto-deleted. Token scope is unchanged (existing Contents read/write and
+Metadata read; no GitHub Administration/repository creation permission).
+
+**Execution and state:** `GitHubClient.bootstrap_main` / the Repo helper
+packages clean local `main` with the Worker, stages once and submits one
+single-attempt action (not added to `IntentClient` automatic retry). Action
+params are exact `{expectedMainSha, artifactSha256, repositoryId}`; preview
+binds immutable repository ID, private/default-branch state, empty branch/tag
+refs, full commit list/root/paths/risk paths and bundle digest. Before
+`PUSH_STARTED` all repo/ref/artifact/bundle validation failures produce Core
+`STALE` with no push. Only after complete bundle validation does the adapter
+write a durable `bootstrap_attempts` `PUSH_STARTED` row in the existing
+`github-receipts.sqlite`; after that marker any ambiguity (timeout, transport,
+non-zero push, `[up to date]`/porcelain flag `=`, lease conflict, readback
+mismatch/extra ref or repo ID change) becomes `UNCERTAIN` with no receipt and
+no automatic replay. The strict porcelain parser checks exact source SHA,
+exact destination `refs/heads/main` and structured new-branch flag `*`
+(accepting only `To ...`/`Done` service lines; localized summary is not
+proof). Receipt is written only after confirmed creation plus two readbacks
+(Git `ls-remote --heads --tags` exactly main at expected SHA and no tags; REST
+repo identity/private/default branch + main ref exact SHA) and updates
+`bootstrap_attempts` to `CONFIRMED` atomically. `confirm`/`reconcile` require
+that exact confirmed receipt.
+
+**Atomicity and repeat-write guard:** only creation of `refs/heads/main` is
+protected by precheck + Git receive-pack/create semantics + CAS lease expecting
+absence + creation flag + readback. Other branch/tag absence, visibility,
+archived/disabled, default branch and repo identity checks are non-atomic and
+full protection from concurrent external owner operations is not claimed; a
+mismatch yields `STALE`/`UNCERTAIN`. New submit for the same repository is
+rejected `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED` while an earlier request is
+`PENDING`/`APPROVED`/`DISPATCHED`/`UNCERTAIN`/`CLOSED_UNCONFIRMED` or any
+`PUSH_STARTED` attempt lacks `CONFIRMED`; there is no v1 attempt-journal reset,
+so closure of an unresolved attempt does not unblock a blind replay. Source
+tests: `fortis_approvals/tests/test_native_bootstrap_main.py`.
+
 Native `push_commits` transfers the existing worktree commit objects in a Git
 bundle, validates ancestry/expected remote SHA and publishes the same commit.
 Bounds are recorded in the native contract and enforced in `workflow/common.py`

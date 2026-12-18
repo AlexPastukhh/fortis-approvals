@@ -93,6 +93,11 @@ Sonar EU `/api/authentication/validate`, затем штатный readback. Д�
 Это подтверждает проверенные чтения; права внешних мутаций не доказываются readback.
 Новый токен должен иметь нужные права по [GitHub](../fortis_approvals/integrations/github/README.md#credential-and-permission-boundary)
 или [Sonar](../fortis_approvals/integrations/sonarcloud/README.md#credential-and-trust-boundary).
+Для source-кандидата `github.bootstrap_main` не требуется новая credential
+или расширение scopes: используется существующий Gateway-only GitHub token с
+Contents read/write (и Metadata read); GitHub Administration/repository
+creation scope не выдаётся — пустой private repo создаёт владелец в GitHub UI.
+Bootstrap не возвращает legacy credential helper и не переносит токен в Repo.
 
 ## Ошибка и повтор
 

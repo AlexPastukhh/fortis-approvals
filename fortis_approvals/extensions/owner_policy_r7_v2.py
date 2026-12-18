@@ -37,7 +37,7 @@ _GITHUB_FLEXIBLE = frozenset(("create_pull_request","publish_visual_review",
                              "append_visual_revision"))
 _GITHUB_ASK_ONLY = frozenset(("mark_pr_ready","merge_pull_request","update_pull_request",
     "update_workflow_file","create_release_label","add_pr_release_labels",
-    "remove_pr_release_label"))
+    "remove_pr_release_label","bootstrap_main"))
 
 
 def derive_admission(core, broker, *, native, extension_runtime,
@@ -160,7 +160,10 @@ def _derive_registered_method_admission(core,broker,*,native,extension_runtime):
                 and getattr(core.adapters[service],"target",None)==key[3]):
             enrolled=True
         if enrolled:
-            choices[key]=POLICIES
+            # Hard-ASK ceiling: bootstrap_main may only be ASK or DENY even
+            # when the owner enables the all-methods outer policy editor.
+            choices[key] = ({"DENY", "ASK"} if pair == ("github", "bootstrap_main")
+                            else POLICIES)
     return choices
 
 
@@ -175,6 +178,10 @@ def trusted_scope_binding(*,organizations,region,project_keys,github_pilot,
     if github is not None:
         # Bootstrap task is lifecycle metadata, not provider authority.
         github.pop("bootstrap_task",None)
+        # Preserve the exact legacy authority digest while the new gate is
+        # default-disabled; enabling it is an explicit scope change.
+        if github.get("bootstrap_main") is False:
+            github.pop("bootstrap_main",None)
     review = None if analysis_review is None else {
         "owner":analysis_review.owner,"bindings":analysis_review.bindings,
         "sonarMutations":analysis_review.sonar_mutations}

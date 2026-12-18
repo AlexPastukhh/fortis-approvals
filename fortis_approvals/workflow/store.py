@@ -1,19 +1,34 @@
 """Gateway-owned durable artifact, task and worker job records."""
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import stat
+import threading
 import time
 from .error_diagnostics import evidence
 import uuid
 from ..core import Conflict, Denied, canonical
-from .common import secure_dir, require
+from .common import MAX_BUNDLE, secure_dir, require
+
+BOOTSTRAP_ARTIFACT_COUNT_LIMIT = 16
+BOOTSTRAP_ARTIFACT_BYTES_LIMIT = 128 * 1024 * 1024
+BOOTSTRAP_ARTIFACT_TTL_SECONDS = 24 * 60 * 60
+_ARTIFACT_FILE = re.compile(r"^[0-9a-f]{64}\.bundle$")
+
+
+def _bootstrap_binding(metadata):
+    # stagedAtUtc is bookkeeping, not part of the immutable artifact binding.
+    return {key: value for key, value in metadata.items() if key != "stagedAtUtc"}
 
 
 class Store:
     def __init__(self, root):
         self.root=secure_dir(root);self.artifacts=secure_dir(self.root/'artifacts');self.visual_media=secure_dir(self.root/'visual-media')
+        self.artifact_lock=threading.RLock()
         self.path=self.root/'workflow.sqlite'
         if not self.path.exists():
             fd=os.open(self.path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600);os.close(fd)
@@ -107,10 +122,149 @@ class Store:
         return json.loads(row[0])
 
     def save_artifact(self,actor,ident,metadata):
-        with self.db() as db:
-            row=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',(actor,ident)).fetchone()
-            if row and row[0]!=canonical(metadata):raise Conflict('WORKFLOW_ARTIFACT_CONFLICT')
-            db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(actor,ident,canonical(metadata)))
+        with self.artifact_lock:
+            with self.db() as db:
+                row=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',(actor,ident)).fetchone()
+                if row and row[0]!=canonical(metadata):raise Conflict('WORKFLOW_ARTIFACT_CONFLICT')
+                # A content digest may not be reused across task-push and
+                # bootstrap_main artifact contracts even via another actor row.
+                for (raw,) in db.execute('SELECT metadata FROM artifacts WHERE digest=?',(ident,)):
+                    if json.loads(raw).get('kind')=='bootstrap_main':
+                        raise Conflict('WORKFLOW_ARTIFACT_CONFLICT')
+                db.execute('INSERT OR IGNORE INTO artifacts VALUES(?,?,?)',(actor,ident,canonical(metadata)))
+
+    def _artifact_files(self):
+        # Only content-addressed bundle names belong in this protected store.
+        result={}
+        for entry in os.scandir(self.artifacts):
+            info=entry.stat(follow_symlinks=False)
+            require(entry.name.endswith('.bundle') and
+                    _ARTIFACT_FILE.fullmatch(entry.name) is not None and
+                    stat.S_ISREG(info.st_mode),
+                    'WORKFLOW_ARTIFACT_INVALID')
+            result[entry.name[:-7]]=dict(size=info.st_size,mtime=int(info.st_mtime))
+        return result
+
+    def stage_bootstrap_artifact(self, actor, digest, data, metadata, *, protected,
+                                 now=None):
+        """Stage one immutable bootstrap bundle with finite quota and safe reclaim.
+
+        Serialized with artifact admission/reclaim by artifact_lock. The file is
+        written before its SQLite metadata row; a crash in between leaves an
+        orphan file that is counted by quota and reclaimable only after TTL.
+        """
+        now=int(time.time()) if now is None else now
+        require(type(now) is int and now>=0,'WORKFLOW_ARTIFACT_INVALID')
+        require(type(digest) is str and re.fullmatch('[0-9a-f]{64}',digest) and
+                type(data) is bytes and 0<len(data)<=MAX_BUNDLE and
+                hashlib.sha256(data).hexdigest()==digest and
+                type(metadata) is dict and metadata.get('kind')=='bootstrap_main' and
+                metadata.get('artifactSha256')==digest and
+                metadata.get('bundleBytes')==len(data) and
+                type(protected) in (set,frozenset,tuple,list) and
+                all(type(x) is str and re.fullmatch('[0-9a-f]{64}',x) for x in protected),
+                'GITHUB_BOOTSTRAP_ARTIFACT_INVALID')
+        protected=frozenset(protected)
+        stored={**metadata,'kind':'bootstrap_main','artifactSha256':digest,
+                'bundleBytes':len(data),'stagedAtUtc':now}
+        target=self.artifacts/(digest+'.bundle')
+        with self.artifact_lock:
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',
+                               (actor,digest)).fetchone()
+                if row is not None:
+                    old=json.loads(row[0])
+                    require(old.get('kind')=='bootstrap_main' and
+                            canonical(_bootstrap_binding(old))==canonical(_bootstrap_binding(stored)),
+                            'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
+                    require(not target.is_symlink() and target.is_file() and
+                            target.stat().st_size==len(data) and
+                            hashlib.sha256(target.read_bytes()).hexdigest()==digest,
+                            'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                    return old
+                other=[json.loads(raw) for (raw,) in db.execute(
+                    'SELECT metadata FROM artifacts WHERE digest=?',(digest,))]
+                require(not other and all(item.get('kind')=='bootstrap_main'
+                        for item in other), 'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
+                files=self._artifact_files()
+                if digest in files:
+                    info=files[digest]
+                    require(not target.is_symlink() and info['size']==len(data) and
+                            hashlib.sha256(target.read_bytes()).hexdigest()==digest,
+                            'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                rows=[(r['actor'],r['digest'],json.loads(r['metadata']))
+                      for r in db.execute('SELECT actor,digest,metadata FROM artifacts')]
+                known={d for _,d,_ in rows}
+                # Tasks/other kinds are not bootstrap quota entries. Bootstrap
+                # metadata plus metadata-less files (orphan/interrupted writes)
+                # are the complete bounded set.
+                bootstrap=[]
+                for a,d,m in rows:
+                    if type(m) is dict and m.get('kind')=='bootstrap_main':
+                        require(type(m.get('stagedAtUtc')) is int and m['stagedAtUtc']>=0 and
+                                type(m.get('bundleBytes')) is int and 0<m['bundleBytes']<=MAX_BUNDLE and
+                                type(m.get('artifactSha256')) is str and m['artifactSha256']==d,
+                                'WORKFLOW_ARTIFACT_INVALID')
+                        bootstrap.append((a,d,m))
+                orphans={d:info for d,info in files.items()
+                         if d not in known and d!=digest}
+                reclaim_rows=[]
+                reclaim_files=[]
+                kept=[]
+                for a,d,m in bootstrap:
+                    if d not in protected and m['stagedAtUtc']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
+                        reclaim_rows.append((a,d))
+                        if d in files:reclaim_files.append(d)
+                    else:
+                        kept.append((a,d,m))
+                for d,info in list(orphans.items()):
+                    if info['mtime']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
+                        reclaim_files.append(d);del orphans[d]
+                for a,d in reclaim_rows:
+                    db.execute('DELETE FROM artifacts WHERE actor=? AND digest=?',(a,d))
+                # Recompute remaining rows in case a shared task row kept bytes.
+                remaining_rows={r[0] for r in db.execute('SELECT digest FROM artifacts')}
+                reclaim_paths=[self.artifacts/(d+'.bundle') for d in set(reclaim_files)
+                               if d not in remaining_rows]
+                count=len(kept)+len(orphans)+(1 if digest in files else 0)
+                total=sum(m['bundleBytes'] for _,_,m in kept)
+                total+=sum(info['size'] for info in orphans.values())
+                if digest in files:total+=files[digest]['size']
+                additional_count=0 if digest in files else 1
+                additional_bytes=0 if digest in files else len(data)
+                exceeded=(count+additional_count>BOOTSTRAP_ARTIFACT_COUNT_LIMIT or
+                          total+additional_bytes>BOOTSTRAP_ARTIFACT_BYTES_LIMIT)
+                db.execute('COMMIT')
+            for path in reclaim_paths:
+                if path.exists():path.unlink()
+            if exceeded:
+                raise Denied('GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED')
+            if digest not in files:
+                try:
+                    fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                except FileExistsError:
+                    require(not target.is_symlink() and target.is_file() and
+                            target.stat().st_size==len(data) and
+                            hashlib.sha256(target.read_bytes()).hexdigest()==digest,
+                            'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                else:
+                    with os.fdopen(fd,'wb') as stream:
+                        stream.write(data);stream.flush();os.fsync(stream.fileno())
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                current=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',
+                                   (actor,digest)).fetchone()
+                if current is not None:
+                    old=json.loads(current[0])
+                    require(canonical(_bootstrap_binding(old))==canonical(_bootstrap_binding(stored)),
+                            'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
+                    return old
+                require(db.execute('SELECT 1 FROM artifacts WHERE digest=?',(digest,)).fetchone() is None,
+                        'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
+                db.execute('INSERT INTO artifacts VALUES(?,?,?)',
+                           (actor,digest,canonical(stored)))
+            return stored
 
     def enqueue(self,actor,payload):
         with self.db() as db:

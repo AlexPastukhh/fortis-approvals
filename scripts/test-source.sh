@@ -86,6 +86,7 @@ tests=(
   test_visual_review.py
   test_visual_revisions.py
   test_native_workflow.py
+  test_native_bootstrap_main.py
   test_native_git_push_diagnostics.py
   test_git_transfer_efficiency.py
   test_native_pending_status.py

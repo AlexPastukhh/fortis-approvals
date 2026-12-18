@@ -117,6 +117,8 @@ class PolicyAdmission:
                     or type(baseline) is str and baseline not in permitted
                     or coord[1] not in core.adapters or not core.auth.active(coord[0])):
                 raise Denied("OWNER_POLICY_ADMISSION_INVALID")
+            if coord[1:3] == ("github", "bootstrap_main") and "ALLOW" in set(permitted):
+                raise Denied("GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED")
             accepted[coord] = frozenset(permitted)
         self.core = core
         self.choices = MappingProxyType(accepted)
@@ -476,6 +478,8 @@ class UnifiedPolicyCore(IncidentCore):
             raise Stale("OWNER_POLICY_REVISION_CHANGED")
         current = self.authority.decision(coord,overlay,legacy)
         desired = candidate["desiredPolicy"]
+        if coord[1:3] == ("github", "bootstrap_main") and desired == "ALLOW":
+            raise Denied("GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED")
         if (type(desired) is not str or desired not in allowed or
                 desired==current or candidate["expectedPolicy"]!=current or
                 type(candidate["reasonCode"]) is not str or

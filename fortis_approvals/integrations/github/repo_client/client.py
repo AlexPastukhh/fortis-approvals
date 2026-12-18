@@ -595,6 +595,13 @@ class GitHubClient:
         return self.action("push_commits",repo,dict(task=task,artifactSha256=artifact_sha256,
             expectedHeadSha=expected_head_sha,newSha=new_sha),request_id=request_id,reason=reason)
 
+    def bootstrap_main(self, repo, expected_main_sha, artifact_sha256, repository_id,
+                       *, request_id, reason):
+        """Single-attempt hard-ASK bootstrap; never enters IntentClient retries."""
+        return self._action_once("bootstrap_main",repo,dict(
+            expectedMainSha=expected_main_sha,artifactSha256=artifact_sha256,
+            repositoryId=repository_id),request_id=request_id,reason=reason)
+
     def mark_pr_ready(self, repo, number, expected_head_sha, *, request_id=None, reason):
         return self.action("mark_pr_ready",repo,dict(number=number,expectedHeadSha=expected_head_sha),
             request_id=request_id,reason=reason)

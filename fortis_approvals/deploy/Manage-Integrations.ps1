@@ -8,7 +8,7 @@ param(
     [switch]$AcceptUnverifiedRestore,
     [ValidateSet('github','sonarcloud')][string]$Service='',
     [switch]$Build, [switch]$Pull, [switch]$EnableDynamicGitHubRepositories, [switch]$EnableOwnerShell,
-    [switch]$EnablePublisherMount, [switch]$EnableMachinePowerShell, [switch]$EnableRegistryMount, [string]$RegistryReleaseNonce='', [string]$RegistryExpectedSourceDigest='', [switch]$EnableActionCoreNetwork, [switch]$EnableObservatoryNetwork, [switch]$AllowUncertainGrowth,
+    [switch]$EnablePublisherMount, [switch]$EnableMachinePowerShell, [switch]$EnableRegistryMount, [string]$RegistryReleaseNonce='', [string]$RegistryExpectedSourceDigest='', [switch]$EnableActionCoreNetwork, [switch]$EnableObservatoryNetwork, [switch]$AllowUncertainGrowth, [switch]$EnableBootstrapMain,
     [string]$CiControlRepositories='', [string]$CdReadRepositories='', [string]$PreserveUncertainRequests='',
     [string]$PreserveClaimedJobs='', [string]$PreserveApprovedRequest='', [switch]$ConfirmWorkerQuiescent,
     [string]$RegistryReturnContainerId='', [string]$RegistryReturnNonce='', [switch]$RegistryCrashRecovery,
@@ -5058,6 +5058,22 @@ function Read-DynamicRepositoriesFlag {
     if($Value -isnot [bool]){throw 'RELEASE_DYNAMIC_RECORD_INVALID'}
     return $Value
 }
+# Explicit owner configuration gate for github.bootstrap_main. Default
+# disabled; old complete records without the field remain valid as false.
+function Read-BootstrapMainFlag {
+    param($Record)
+    if($null -eq $Record){throw 'RELEASE_BOOTSTRAP_MAIN_RECORD_INVALID'}
+    if($Record -is [Collections.IDictionary]){
+        if(-not $Record.Contains('bootstrapMain')){return $false}
+        $Value=$Record['bootstrapMain']
+    } else {
+        $Property=$Record.PSObject.Properties['bootstrapMain']
+        if($null -eq $Property){return $false}
+        $Value=$Property.Value
+    }
+    if($Value -isnot [bool]){throw 'RELEASE_BOOTSTRAP_MAIN_RECORD_INVALID'}
+    return $Value
+}
 
 function Read-CiControlRepositories {
     param($Record)
@@ -9884,6 +9900,7 @@ function Checked-Image-Binding {
         emergencyRescueArchiveSha256=$EmergencyRescueArchiveSha256.ToUpperInvariant()
         acceptUnverifiedRestore=[bool]$AcceptUnverifiedRestore
         enableDynamicGitHubRepositories=[bool]$EnableDynamicGitHubRepositories
+        enableBootstrapMain=[bool]$EnableBootstrapMain
         enableOwnerShell=[bool]$EnableOwnerShell
         enableActionCoreNetwork=[bool]$EnableActionCoreNetwork
         enableObservatoryNetwork=[bool]$EnableObservatoryNetwork
@@ -10437,6 +10454,7 @@ function Admit {
         owner=$P.owner;repository=$P.repository;filePrBranch=$P.filePrBranch;ciReads=$P.ciReads
         nativeWorktree=$P.nativeWorktree;requiredWorkflows=$P.requiredWorkflows;bootstrapTask=$P.bootstrapTask
         dynamicRepositories=(Read-DynamicRepositoriesFlag $P)
+        bootstrapMain=(Read-BootstrapMainFlag $P)
         ciControlRepositories=(Read-CiControlRepositories $P)
         cdReadRepositories=(Read-CdReadRepositories $P)
         vaultVolume=$P.vaultVolume;ownerShell=(Read-OwnerShellFlag $P);status=$C.State.Status;requireHealthy=(-not $AllowUnhealthy)
@@ -12729,6 +12747,9 @@ if($HandoffMode -or $HandoffActionId -or $HandoffDeliveryId){
     $SuccessorRegistryProfileSha256=$M.registryProfileDigest
     $VaultVolume=$Settings.vaultVolume
     $EnableDynamicGitHubRepositories=[switch]([bool]$Settings.enableDynamicGitHubRepositories)
+    if($Settings.PSObject.Properties['enableBootstrapMain']){
+        $EnableBootstrapMain=[switch]([bool]$Settings.enableBootstrapMain)
+    }
     $EnableOwnerShell=[switch]([bool]$Settings.enableOwnerShell)
     $EnableActionCoreNetwork=[switch]([bool]$Settings.enableActionCoreNetwork)
     $EnableObservatoryNetwork=[switch]([bool]$Settings.enableObservatoryNetwork)
@@ -12839,6 +12860,23 @@ if($Action -eq 'SelfTest'){
     try{$null=Read-DynamicRepositoriesFlag $WrongRecord}
     catch{if($_.Exception.Message -cne 'RELEASE_DYNAMIC_RECORD_INVALID'){throw};$Rejected=$true}
     if(-not $Rejected){throw 'RELEASE_DYNAMIC_RECORD_TYPE_SELFTEST_FAILED'}
+    $BootstrapOldRecord='{"schema":1}' | ConvertFrom-Json
+    $BootstrapNewRecord='{"bootstrapMain":true}' | ConvertFrom-Json
+    $BootstrapWrongRecord='{"bootstrapMain":"true"}' | ConvertFrom-Json
+    if((Read-BootstrapMainFlag $BootstrapOldRecord) -or
+        -not (Read-BootstrapMainFlag $BootstrapNewRecord) -or
+        (Read-BootstrapMainFlag @{}) -or
+        -not (Read-BootstrapMainFlag @{bootstrapMain=$true})){
+        throw 'RELEASE_BOOTSTRAP_MAIN_RECORD_COMPATIBILITY_SELFTEST_FAILED'
+    }
+    $BootstrapRejected=$false
+    try{$null=Read-BootstrapMainFlag $BootstrapWrongRecord}
+    catch{if($_.Exception.Message -cne 'RELEASE_BOOTSTRAP_MAIN_RECORD_INVALID'){throw};$BootstrapRejected=$true}
+    if(-not $BootstrapRejected){throw 'RELEASE_BOOTSTRAP_MAIN_RECORD_TYPE_SELFTEST_FAILED'}
+    $BootstrapForward=@(Forward-NativeParameters @{EnableBootstrapMain=([switch]$true)})
+    if($BootstrapForward.Count -ne 1 -or $BootstrapForward[0] -cne '-EnableBootstrapMain'){
+        throw 'RELEASE_BOOTSTRAP_MAIN_FLAG_FORWARDING_SELFTEST_FAILED'
+    }
     $CiOldRecord='{"schema":1}' | ConvertFrom-Json
     $CiNewRecord='{"ciControlRepositories":"rd-graphs"}' | ConvertFrom-Json
     $CiBadRecord='{"ciControlRepositories":"rd-graphs,rd-graphs"}' | ConvertFrom-Json
@@ -14383,7 +14421,7 @@ if($Auto){
         $Config -or $Probes -or $Image -or $CheckedImageRecord -or $SourceSha -or
         $Build -or $Pull -or $CurrentRecord -or $AttemptRecord -or
         $PreserveUncertainRequests -or $PreserveClaimedJobs -or $PreserveApprovedRequest -or $AllowUncertainGrowth -or
-        $EnableDynamicGitHubRepositories -or $EnableOwnerShell -or $EnableActionCoreNetwork -or $EnableObservatoryNetwork -or
+        $EnableDynamicGitHubRepositories -or $EnableBootstrapMain -or $EnableOwnerShell -or $EnableActionCoreNetwork -or $EnableObservatoryNetwork -or
         $CiControlRepositories -or $CdReadRepositories -or
         $ConfirmWorkerQuiescent -or $EmergencyRescueImage -or
         $EmergencyRescueArchiveSha256 -or $AcceptUnverifiedRestore -or
@@ -14668,6 +14706,10 @@ if($EnableDynamicGitHubRepositories -and ($Action -cnotin @('Apply','Check') -or
     $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or $AttemptRecord -or $CurrentRecord)){
     throw 'RELEASE_DYNAMIC_REPOSITORIES_REQUIRES_APPROVED_IMAGE_BUILD'
 }
+if($EnableBootstrapMain -and ($Action -cnotin @('Apply','Check') -or -not $ApprovedImageSource -or
+    $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or $AttemptRecord -or $CurrentRecord)){
+    throw 'RELEASE_BOOTSTRAP_MAIN_REQUIRES_APPROVED_IMAGE_BUILD'
+}
 if($EnableOwnerShell -and ($Action -cnotin @('Apply','Check') -or -not $ApprovedImageSource -or
     $SourceSha -cnotmatch '^[0-9a-f]{40}$' -or $AttemptRecord -or $CurrentRecord)){
     throw 'RELEASE_OWNER_SHELL_REQUIRES_APPROVED_IMAGE_BUILD'
@@ -14756,13 +14798,13 @@ if($ConfirmWorkerQuiescent -and $Action -cnotin @('Check','Apply','Backup','Prom
     throw 'RELEASE_QUIESCENCE_ACTION_INVALID'
 }
 if($Build -and ($Action -cnotin @('Apply','Check','RegistrySourceDigest') -or $AttemptRecord)){throw 'RELEASE_BUILD_ACTION_INVALID'}
-if($Action -cin @('Backup','Promote') -and ($Config -or $Image -or $SourceSha -or $CurrentRecord -or $AttemptRecord -or $Pull -or $Build -or $Rotate -or $Service -or $CredentialName -or $Probes -or $EnableDynamicGitHubRepositories -or $EnableOwnerShell -or $EnableActionCoreNetwork -or $EnableObservatoryNetwork -or $EnableRegistryMount -or $RegistryReleaseNonce -or $RegistryExpectedSourceDigest -or $CiControlRepositories -or $CdReadRepositories -or $PreserveUncertainRequests -or $PreserveClaimedJobs -or $PreserveApprovedRequest -or $CheckedImageRecord -or $AllowUncertainGrowth)){throw 'PRIMARY_PROMOTION_ARGUMENTS_INVALID'}
+if($Action -cin @('Backup','Promote') -and ($Config -or $Image -or $SourceSha -or $CurrentRecord -or $AttemptRecord -or $Pull -or $Build -or $Rotate -or $Service -or $CredentialName -or $Probes -or $EnableDynamicGitHubRepositories -or $EnableBootstrapMain -or $EnableOwnerShell -or $EnableActionCoreNetwork -or $EnableObservatoryNetwork -or $EnableRegistryMount -or $RegistryReleaseNonce -or $RegistryExpectedSourceDigest -or $CiControlRepositories -or $CdReadRepositories -or $PreserveUncertainRequests -or $PreserveClaimedJobs -or $PreserveApprovedRequest -or $CheckedImageRecord -or $AllowUncertainGrowth)){throw 'PRIMARY_PROMOTION_ARGUMENTS_INVALID'}
 # First owner-controlled image build for pre-seal source readback.
 # It MUST NOT accept release arguments or silently activate Registry.
 if($Action -eq 'RegistrySourceDigest' -and (
     -not $Build -or $Auto -or $Image -or $Config -or $CheckedImageRecord -or
     $CurrentRecord -or $AttemptRecord -or $Pull -or $Rotate -or $Service -or $CredentialName -or
-    $Probes -or $EnableDynamicGitHubRepositories -or $EnableOwnerShell -or
+    $Probes -or $EnableDynamicGitHubRepositories -or $EnableBootstrapMain -or $EnableOwnerShell -or
     $EnablePublisherMount -or $EnableMachinePowerShell -or $EnableRegistryMount -or
     $RegistryReleaseNonce -or $RegistryExpectedSourceDigest -or
     $EnableActionCoreNetwork -or $EnableObservatoryNetwork -or $AllowUncertainGrowth -or
@@ -15442,6 +15484,7 @@ $Runtime=[ordered]@{pilotId='';pilotName=('fortis-github-pilot-'+$RunId);image=$
     owner=$Source.runtime.owner;repository=$Source.runtime.repository;filePrBranch=$Source.runtime.filePrBranch
     ciReads=$true;nativeWorktree=$true;requiredWorkflows=$Source.runtime.requiredWorkflows;bootstrapTask=$Source.runtime.bootstrapTask
     dynamicRepositories=((Read-DynamicRepositoriesFlag $Source.runtime) -or [bool]$EnableDynamicGitHubRepositories)
+    bootstrapMain=((Read-BootstrapMainFlag $Source.runtime) -or [bool]$EnableBootstrapMain)
     ciControlRepositories=$(if($CiControlRepositories){$CiControlRepositories}else{Read-CiControlRepositories $Source.runtime})
     cdReadRepositories=$(if($CdReadRepositories){$CdReadRepositories}else{Read-CdReadRepositories $Source.runtime})
     preserveUncertainRequests=$script:PreserveUncertainRequests
@@ -15458,6 +15501,9 @@ $Runtime=[ordered]@{pilotId='';pilotName=('fortis-github-pilot-'+$RunId);image=$
     registryReleaseNonce=$script:RegistryBoundReleaseNonce
     registryProfileDigest=$script:RegistryProfileDigest
     ownerShell=$OwnerShellEnabled;runId=$RunId}
+    if($Runtime.bootstrapMain -and (-not $Runtime.nativeWorktree -or -not $Runtime.dynamicRepositories)){
+        throw 'RELEASE_BOOTSTRAP_MAIN_REQUIRES_NATIVE_DYNAMIC'
+    }
     if($script:MachineMaterialNonce){$Runtime['machineMaterialNonce']=$script:MachineMaterialNonce}
 if($EnableReleaseHandoff -or (Read-ReleaseHandoffFlag $Source.runtime)){$Runtime['releaseHandoff']=$true}
 if($script:RegistryDelivery){
@@ -15507,8 +15553,10 @@ try {
         -not $_.StartsWith('FORTIS_GITHUB_NATIVE_MULTI_REPO=') -and
         -not $_.StartsWith('FORTIS_GITHUB_CI_CONTROL_REPOSITORIES=') -and
         -not $_.StartsWith('FORTIS_GITHUB_CD_READ_REPOSITORIES=') -and
+        -not $_.StartsWith('FORTIS_GITHUB_BOOTSTRAP_MAIN=') -and
         -not $_.StartsWith('FORTIS_OWNER_SHELL_CONFIG=')})
     if($Runtime.dynamicRepositories){$EnvLines+='FORTIS_GITHUB_NATIVE_MULTI_REPO=1'}
+    if($Runtime.bootstrapMain){$EnvLines+='FORTIS_GITHUB_BOOTSTRAP_MAIN=1'}
     if($Runtime.ciControlRepositories){$EnvLines+='FORTIS_GITHUB_CI_CONTROL_REPOSITORIES='+$Runtime.ciControlRepositories}
     if($Runtime.cdReadRepositories){$EnvLines+='FORTIS_GITHUB_CD_READ_REPOSITORIES='+$Runtime.cdReadRepositories}
     $EnvLines+=@(Extension-EnvLines $CompactConfig $Nonce)
