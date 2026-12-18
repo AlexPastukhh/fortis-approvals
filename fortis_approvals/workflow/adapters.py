@@ -183,37 +183,13 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                     candidates.add(target)
         return candidates
 
-    def _bootstrap_repository_bindings(self):
-        # Only already observed identity links count. Missing mapping must not
-        # make a potentially applicable exact DENY disappear after rename.
-        bindings={}
-        def add(name,repository_id):
-            if (type(name) is str and name and
-                    type(repository_id) is int and
-                    not isinstance(repository_id,bool)):
-                bindings.setdefault(name.casefold(),set()).add(repository_id)
-        with self._db() as db:
-            for name,repository_id in db.execute(
-                    'SELECT name,repository_id FROM bootstrap_repository_names'):
-                add(name,repository_id)
-            for name,repository_id in db.execute(
-                    'SELECT DISTINCT repository,repository_id FROM bootstrap_attempts'):
-                add(name,repository_id)
-        core=self._bootstrap_core()
-        with core._db() as db:
-            for name,repository_id in db.execute(
-                    "SELECT DISTINCT json_extract(payload,'$.target'),"
-                    "json_extract(payload,'$.params.repositoryId') FROM requests "
-                    "WHERE json_extract(payload,'$.service')='github' "
-                    "AND json_extract(payload,'$.operation')='bootstrap_main'"):
-                add(name,repository_id)
-        return bindings
-
     def _bootstrap_require_admitted(self,actor,repository,info):
         # Exact/legacy DENY is bound to the verified repository identity,
         # including case variants and historical names after rename. Known
-        # aliases apply directly; an exact non-ASK rule that cannot be linked
-        # to another observed repositoryId fails closed for owner review.
+        # aliases apply directly; an unmatched exact non-ASK rule always fails
+        # closed for owner review in v1, because slug reuse means an alias
+        # observed for another repositoryId does not reliably bind the owner's
+        # earlier policy decision to that ID.
         core=self._bootstrap_core()
         aliases=self._bootstrap_repository_aliases(
             info['repositoryId'],repository,info)
@@ -228,20 +204,14 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
             policy=core._policy(actor,dict(service='github',
                 operation='bootstrap_main',target=target))
             require(policy=='ASK','OPERATION_DENIED')
-        bindings=None
         for target in sorted(exact_targets-matched,
                              key=lambda value:(value.casefold(),value)):
             policy=core._policy(actor,dict(service='github',
                 operation='bootstrap_main',target=target))
             if policy=='ASK':
                 continue
-            if bindings is None:
-                bindings=self._bootstrap_repository_bindings()
-            bound=bindings.get(target.casefold(),set())
-            if bound and info['repositoryId'] not in bound:
-                # Exact rule is linked to a different observed repository ID.
-                continue
-            require(False,'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED')
+            raise Denied(
+                'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED')
 
     def _submit_bootstrap_guard(self,actor,payload,db):
         require(self.bootstrap_main_enabled(),'GITHUB_BOOTSTRAP_MAIN_DISABLED')

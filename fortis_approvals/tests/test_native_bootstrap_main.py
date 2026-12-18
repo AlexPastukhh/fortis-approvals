@@ -877,6 +877,85 @@ class BootstrapUnitTests(unittest.TestCase):
         self.assertIn('renamed', names)
         self.assertNotIn('sandbox', names)
 
+    def test_reused_slug_binding_to_other_repository_id_still_requires_owner_review(self):
+        legacy_branch = 'fortis-e2e/11111111-1111-4111-8111-111111111111-approve'
+        config = GitHubPilotConfig('PilotOwner', 'renamed',
+            file_pr_branch=legacy_branch, ci_reads=True, native_worktree=True,
+            required_workflows=(1,), dynamic_repositories=True,
+            bootstrap_main=True)
+        auth = Authenticator({'machine': ACTOR})
+        owner = HTTPFixtureWebAuthn()
+        owner.origin = 'http://localhost:18990'
+        class RepoTransport:
+            def request(self, method, path, *, params=None, body=None,
+                        expected_statuses=(200,), allow_not_found=False):
+                if (method == 'GET' and
+                        path.casefold() == '/repos/pilotowner/renamed'):
+                    return dict(id=123456789, name='renamed',
+                        full_name='PilotOwner/renamed', private=True,
+                        default_branch='main', archived=False, disabled=False,
+                        html_url='https://github.com/PilotOwner/renamed',
+                        pushed_at=None)
+                raise AssertionError((method, path))
+        class NoRemote:
+            def __init__(self):
+                self.calls = 0
+            def bootstrap_remote_refs(self, repository):
+                self.calls += 1
+                raise AssertionError('REMOTE_MUST_NOT_BE_CALLED')
+        transport = RepoTransport()
+        backend = NoRemote()
+        core = UnifiedPolicyCore(self.root / 'owner-exact-reused-slug.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='reused-slug')
+        core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        editor = OwnerPolicyEditor(core, owner, source_digest=SOURCE,
+                                   credential_generation=lambda: CREDS)
+        adapter = NativeGitHubAdapter(transport, config=config,
+            root=self.root / 'owner-exact-reused-slug-adapter',
+            actor=ACTOR, backend=backend, store=None, observation_core=core)
+        core.adapters['github'] = adapter
+        with core._db() as db:
+            revision, _, _ = core._snapshot(db)
+        candidate = dict(actor=ACTOR, provider='github',
+            operation='bootstrap_main', scope='exact', target='sandbox',
+            expectedPolicy='ASK', desiredPolicy='DENY',
+            expectedRevision=revision, expectedPolicyVersion=core.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = editor.begin(owner._session, owner._csrf, candidate)
+        editor.finish(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        # Another repository ID later reused the old slug. This observed alias
+        # binding does not prove which repositoryId the earlier exact DENY
+        # owner decision referred to.
+        with adapter._db() as db:
+            db.execute('INSERT INTO bootstrap_repository_names VALUES(?,?)',
+                (999, 'sandbox'))
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED'):
+            adapter.stage_bootstrap_main('renamed', 'a' * 40, b'x')
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED'):
+            core.submit(ACTOR, dict(requestId=str(uuid.uuid4()),
+                service='github', operation='bootstrap_main', target='renamed',
+                params=dict(expectedMainSha='a' * 40,
+                    artifactSha256='b' * 64, repositoryId=123456789),
+                expectedVersion=0, reason='Reused slug exact DENY owner review'))
+        self.assertEqual(backend.calls, 0)
+        with core._db() as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM events').fetchone()[0], 0)
+        with adapter._db() as db:
+            rows = {(row[0], row[1]) for row in db.execute(
+                'SELECT name,repository_id FROM bootstrap_repository_names')}
+        self.assertIn(('sandbox', 999), rows)
+        self.assertIn(('renamed', 123456789), rows)
+        self.assertNotIn(('sandbox', 123456789), rows)
+
     def test_protected_digests_cover_ordinary_native_operations_and_quota(self):
         from types import SimpleNamespace
         from fortis_approvals.core import Core

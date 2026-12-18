@@ -401,11 +401,14 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    exact DENY, case variants и historical slug после rename с тем же
    immutable `repositoryId` применяются в staging и Core admission через
    persisted aliases и authoritative policy sources. Exact DENY, который не
-   удалось связать с текущим или другим наблюдавшимся `repositoryId` (например,
-   правило установлено до первого наблюдения ID, затем repo переименован),
-   не игнорируется: fail-closed
+   совпал с известными aliases (например, правило установлено до первого
+   наблюдения ID, затем repo переименован или старый slug повторно использован
+   другим repository ID), не игнорируется даже при наличии alias binding к
+   другому ID: fail-closed
    `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до явного owner
-   review. v1 не имеет reset/delete журнала. Owner-only read-only разбор и closure —
+   review. Намеренное ограничение доступности v1: такой неоднозначный exact
+   DENY может временно блокировать bootstrap других репозиториев. v1 не имеет
+   reset/delete журнала. Owner-only read-only разбор и closure —
    [owner readback runbook](../GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md) и
    UC-GW-009; owner closure выполняется существующим Owner Portal route, не
    SQLite-правкой, и сохраняет attempt journal/receipt/protected artifacts.

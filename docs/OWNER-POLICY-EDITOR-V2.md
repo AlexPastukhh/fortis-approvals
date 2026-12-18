@@ -218,13 +218,16 @@ historical enrollment epochs, combined Registry/functional predecessors):
 historical evidence is replayed without bootstrap and bootstrap is added to the
 successor epoch with existing digest verification and grants/witnesses
 preserved. Disabled rollout leaves authority unchanged; rollback to disabled
-against migrated state fails closed. An exact DENY that cannot be linked to the
-current or another observed repository ID (for example, written before the
-first repository observation and surviving a rename) is not ignored: bootstrap
-staging/admission fails closed with
+against migrated state fails closed. An exact DENY that does not match known aliases (for example, written before
+the first repository observation and surviving a rename or reuse of the old
+slug by another repository ID) is not ignored: an observed alias binding to a
+different repository ID does not prove which ID the owner's earlier decision
+targeted. Bootstrap staging/admission fails closed with
 `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` until the owner reviews
-the policy through the standard editor/release path. No live authority migration
-or activation is performed by this source change.
+the policy through the standard editor/release path. This ambiguous DENY may
+intentionally block bootstrap of other repositories in v1 (availability
+limitation). No live authority migration or activation is performed by this
+source change.
 
 ## Reviewed successor inventory correction (source candidate, 2026-11-28)
 

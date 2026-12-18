@@ -125,11 +125,14 @@ and is bound to the verified repository identity: owner-created exact rules,
 case variants and historical slugs after rename with the same immutable
 `repositoryId` are matched across persisted aliases and authoritative policy
 sources in both staging and Core `submit_check`; an exact non-ASK rule that
-matches no known alias and is not bound to another observed `repositoryId`
-fails closed for explicit owner review with
+matches no known alias fails closed for explicit owner review with
 `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` (for example, exact DENY
-written before the first repository-ID observation and then a rename), rather
-than being ignored; `NativeGitHubAdapter.inner_policy` never yields ALLOW. Every execution is in `portal.strong_operations` and
+written before the first repository-ID observation and then a rename, or an old
+slug reused by another repository ID), rather than being ignored. An observed
+alias binding of the old slug to another repository ID does not prove which ID
+the owner's earlier decision targeted; this may intentionally block bootstrap
+of other repositories in v1 until owner review (documented availability
+limitation). `NativeGitHubAdapter.inner_policy` never yields ALLOW. Every execution is in `portal.strong_operations` and
 requires fresh Owner Portal WebAuthn. Enabling the gate on an existing
 `UnifiedPolicyCore` or reviewed Registry successor composition uses a
 source-derived `BootstrapMainAuthorityPredecessor` and the standard monotone

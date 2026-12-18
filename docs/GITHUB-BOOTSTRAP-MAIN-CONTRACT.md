@@ -13,7 +13,7 @@ worktree `2026-12-18` после design review и re-review. Параметры 
 
 | Замечание | Внесённое изменение |
 | --- | --- |
-| B1. Exact/legacy DENY должен следовать repository identity | §3.1/§3.5: verified repository aliases (caller spelling, canonical/full name, persisted pre-rename names и имена из существующих bootstrap requests/attempts с тем же immutable `repositoryId`) сохраняются в `bootstrap_repository_names`; authoritative policy sources (`core.policies`, V2 overlay/legacy snapshot или `owner_local_denials`) сканируются case-insensitive по всем алиасам. Owner-created exact DENY, case variants, rename при том же `repositoryId` и V1 legacy exact DENY применяются и в staging (до/под lock), и в Core `submit_check`; effective policy отличная от ASK → `OPERATION_DENIED`. Exact DENY/non-ASK rule, который не совпал с известными aliases и не привязан к другому наблюдавшемуся `repositoryId`, не игнорируется: staging/Core fail-closed с `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до explicit owner review (например, exact DENY установлен до первого наблюдения repository ID и repo переименован). |
+| B1. Exact/legacy DENY должен следовать repository identity | §3.1/§3.5: verified repository aliases (caller spelling, canonical/full name, persisted pre-rename names и имена из существующих bootstrap requests/attempts с тем же immutable `repositoryId`) сохраняются в `bootstrap_repository_names`; authoritative policy sources (`core.policies`, V2 overlay/legacy snapshot или `owner_local_denials`) сканируются case-insensitive по всем алиасам. Owner-created exact DENY, case variants, rename при том же `repositoryId` и V1 legacy exact DENY применяются и в staging (до/под lock), и в Core `submit_check`; effective policy отличная от ASK → `OPERATION_DENIED`. Exact DENY/non-ASK rule, который не совпал с известными aliases, не игнорируется даже при наличии alias binding старого slug к другому `repositoryId`: наблюдение нового владельца slug не доказывает, к какому ID относилось ранее установленное owner-решение. Staging/Core fail-closed с `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до explicit owner review; неоднозначный exact DENY намеренно может временно блокировать bootstrap других репозиториев (ограничение доступности v1). |
 | B3. Не удалять evidence обычных native Git artifacts | §3.3/§3.8/§4: `_bootstrap_protected_digests` собирает `params.artifactSha256` **всех** Core requests (не только bootstrap), проверяет state по конечному списку blocking/safe-terminal и защищает артефакты blocking requests; unknown state/malformed reference fail-closed. `bootstrap_attempts` `PUSH_STARTED` защищает digest, `CONFIRMED` без exact matching receipt (partial/restored evidence) fail-closed. Metadata-less orphan классифицируется консервативно: digest, на который ссылается любой существующий native Git request/attempt, передаётся отдельным `protected_orphans` и сохраняется даже после terminal/partial/restored состояния и TTL, продолжает считаться в quota. Стоимость полной content-hash проверки под `artifact_lock` ограничена: task-artifact rows никогда не удаляются bootstrap-reclaim и не ограничены bootstrap quota, поэтому под lock валидируются их cheap metadata/size invariants, а полный SHA-256 перепроверяется при фактическом использовании; hash-проверка под lock выполняется для ограниченных квотой bootstrap rows и metadata-less orphans; новый storage subsystem/БД/volume не добавляется. |
 | B4. Owner-reviewed migration на actual reviewed registry successor composition | §3.10: `BootstrapMainAuthorityPredecessor` встроен в `RegistryAuthorityPredecessor`, `reviewed_additive_authority`, `ReviewedEnrollmentAddition.validate`, `CompositeUnifiedCore.install_reviewed` и `ReviewedRegistrySuccessor.install`/history restoration. Исторические enrollment epochs восстанавливаются без bootstrap, затем bootstrap добавляется в successor epoch; поддержаны `latestPin`/`frozenHandoff` profiles и protected witness/decisions/grants/history/digest verification. `OWNER_BOOTSTRAP_MAIN_V1` migration требует явного `allow_bootstrap_main_policy_upgrade=True`: с `False` старый persisted authority не мигрирует и остаётся неизменным; combined Registry/functional predecessor variants также не содержат bootstrap baseline/scope. |
 
@@ -198,13 +198,16 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
     с тем же `repositoryId` и V1 legacy exact DENY ищутся по всем
     authoritative policy sources и сохранённым aliases; любая effective policy
     кроме ASK (включая exact DENY) → `OPERATION_DENIED` в staging и Core
-    `submit_check`. Если exact DENY target не совпадает с известными aliases и
-    не привязан в существующих alias/attempt/request записях к другому
-    immutable `repositoryId`, он считается потенциально применимым к
-    текущему repo (например, установлен до первого наблюдения ID, а затем
-    repo переименован): fail-closed
+    `submit_check`. Если exact DENY/non-ASK target не совпадает с известными
+    aliases, он считается потенциально применимым к текущему repo (например,
+    установлен до первого наблюдения ID, repo переименован или старый slug
+    повторно использован другим repository ID): fail-closed
     `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до явного owner
-    review; conditional/inner policy
+    review. Для v1 alias binding старого slug к другому `repositoryId` не
+    считается достоверной привязкой самого owner-решения и не снимает этот
+    запрет; поэтому неоднозначный exact DENY намеренно может временно
+    блокировать bootstrap других репозиториев до owner review. conditional/
+    inner policy
     (`NativeGitHubAdapter.inner_policy`) всегда возвращает ASK для admitted
     actor/op либо DENY и не может превратить ASK/ALLOW в обход hard-ASK —
     эффективная policy остаётся ASK/DENY;
@@ -544,11 +547,13 @@ transaction) и в транзакции записи `PUSH_STARTED` (исклю�
 текущий requestId). Exact-target или V1 legacy exact DENY применяется и к
 verified canonical slug, даже если caller использовал другое написание/alias;
 DENY остаётся DENY и не обходится новым credential/requestId. Если exact
-DENY/legacy DENY target не совпал с известными aliases и не имеет сохранённой
-привязки к другому `repositoryId`, он не игнорируется: fail-closed
-`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` требует явного owner
-review (owner устраняет неоднозначность через штатный policy review/обновление
-exact DENY, без ручного SQLite edit).
+DENY/legacy DENY target не совпал с известными aliases, он не игнорируется:
+fail-closed `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` требует
+явного owner review (owner устраняет неоднозначность через штатный policy
+review/обновление exact DENY, без ручного SQLite edit). Наличие alias binding
+старого slug к другому `repositoryId` не считается достоверной привязкой
+owner-решения; в v1 это намеренно может временно блокировать bootstrap других
+репозиториев до owner review (ограничение доступности, а не ошибка).
 Завершённые/отклонённые `STALE`/`REJECTED`/`EXPIRED` не блокируют новый
 request после свежего readback (refs пусты) и новой WebAuthn ASK.
 `CLOSED_UNCONFIRMED` не является доказательством неисполнения и не даёт
@@ -757,6 +762,7 @@ table и protected artifacts.
 | Дубликат/повтор одного UUID или повторный WRITE при незакрытой попытке | Core requestId uniqueness/payload fingerprint; adapter prior receipt; attempt journal; DISPATCHED before effect; blocking по verified immutable `repositoryId` (case/alias/rename/different digest) при PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED или unresolved `PUSH_STARTED`; unreliable marker commit → `UNCERTAIN` без push | Crash до receipt → DISPATCHED/UNCERTAIN; no replay; owner read-only runbook/closure; attempt journal не сбрасывается |
 | Partial/lost response после push | Durable receipt written only after creation proof + two-channel readback; core reconcile reads receipt only; no receipt → no EXECUTED claim | Нельзя доказать авторство эффекта без receipt; owner read-only readback/разбор |
 | Смена repo visibility/default branch/archived/ID после approval | Preview includes immutable repo state; Core re-prepare equality; fresh pre-push repo check; post-push repo check; drift → STALE/UNCERTAIN | Изменение после receipt не отменяет созданный ref; неатомарность внешних owner-операций признаётся |
+| Exact DENY неоднозначно связан с repository ID (rename или reuse старого slug другим ID) | Известные aliases применяют DENY напрямую; несопоставленный exact non-ASK target fail-closed `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до owner review; alias binding к другому ID не считается доказательством | Намеренное ограничение доступности v1: неоднозначный exact DENY может временно блокировать bootstrap других репозиториев до owner review |
 | Orphan/unsubmitted artifacts / DoS | Квота 16 artifacts / 128 MiB в существующем Store; idempotent same digest; bounded lazy reclaim только unprotected orphan/terminal после TTL; защита active ASK/UNCERTAIN/unresolved attempts, всех requests с artifactSha256 и protected metadata-less orphans (включая ordinary native Git evidence); metadata/file inconsistency fail-closed с сохранением evidence; task artifacts не удаляются и не хешируются полностью под lock | Quota full при только защищённых артефактах → DENY до owner/manual review; metadata-less orphan без ссылок/с валидным digest может быть reclaimable после TTL |
 | Sensitive workflow files в истории | Python path projection flags `.github/workflows/*` in `sensitivePaths`; owner ASK sees paths; bundle still exact | Owner должен вручную review workflow history до approve; локальный scan дополнительный |
 
@@ -834,6 +840,12 @@ live/CI/release как пройденные.
   fresh empty refs — новый request возможен; `CLOSED_UNCONFIRMED` не даёт
   автоматического replay; owner closure тестируется реальным Owner Portal route,
   attempt journal/receipts/protected artifacts сохраняются через release/restore.
+- [ ] Ambiguous exact DENY (установлен до первого наблюдения ID, rename,
+  либо старый slug повторно использован другим `repositoryId`) не обходится
+  наблюдаемым alias binding к другому ID: staging и Core fail-closed
+  `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED`, requests/events/push
+  отсутствуют; неоднозначный DENY намеренно может временно блокировать
+  bootstrap других репозиториев до owner review (v1 availability limitation).
 - [ ] **Quota fixture:** orphan/unsubmitted artifacts учитываются в count/bytes
   quota; idempotent same digest не расходует квоту; превышение → DENY
   `GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED`; lazy reclaim удаляет только

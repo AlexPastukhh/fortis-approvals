@@ -13,19 +13,28 @@ with fresh owner WebAuthn.
 `workflow/adapters.py` now collects **all** exact policy targets for
 `(actor,'github','bootstrap_main')` from the authoritative sources, not only
 targets matching currently known aliases. Known aliases still apply directly
-(`OPERATION_DENIED` when effective policy is not `ASK`). An unmatched exact
-non-ASK rule is checked against existing persisted identity links
-(`bootstrap_repository_names`, `bootstrap_attempts`, existing `bootstrap_main`
-Core requests): if it is linked only to another observed `repositoryId`, it is
-not applicable; otherwise it may describe a pre-rename name of the current
-repository and fails closed with
+(`OPERATION_DENIED` when effective policy is not `ASK`). Any unmatched exact
+non-ASK rule fails closed with
 `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` for explicit owner
-review instead of being ignored. No universal repository inventory was added.
-Regression: `test_exact_deny_before_first_observation_fails_closed_after_rename`
-(owner sets exact DENY on `sandbox` before any staging/repository observation,
-live repo is `renamed` with ID 123456789; staging and Core submit both reject
-with the explicit owner-review code, zero requests/events, remote calls = 0,
-and only `renamed` is recorded as an observed alias).
+review instead of being ignored. In particular, an observed alias binding of
+the old slug to another `repositoryId` is **not** treated as reliable binding of
+the owner's earlier policy decision: slug reuse means that observation does not
+prove which repository ID the exact DENY targeted. No universal repository
+inventory or extended policy authority was added. This conservatively means an
+ambiguous exact DENY may temporarily block bootstrap of other repositories in
+v1 until owner review; this is a documented intentional availability
+limitation, not a bypass.
+Regressions:
+`test_exact_deny_before_first_observation_fails_closed_after_rename` (owner
+sets exact DENY on `sandbox` before any staging/repository observation, live
+repo is `renamed` with ID 123456789; staging and Core submit both reject with
+the explicit owner-review code, zero requests/events, remote calls = 0, and only
+`renamed` is recorded as an observed alias) and
+`test_reused_slug_binding_to_other_repository_id_still_requires_owner_review`
+(exact DENY on `sandbox` exists while alias table records `sandbox -> 999` for
+another repository ID; current repo is `renamed` with ID 123456789; neither
+staging nor Core ignores the potential DENY, zero requests/events/remote calls,
+and `sandbox` is not rebound to 123456789).
 
 ## Second independent review fixes (B1/B3/B4)
 
@@ -155,8 +164,8 @@ and only `renamed` is recorded as an observed alias).
 
 ## Local isolated test evidence
 
-- `fortis_approvals.tests.test_native_bootstrap_main`: 36 tests OK
-  (110.915 s) on the final source changes, including new B1 pre-observation
+- `fortis_approvals.tests.test_native_bootstrap_main`: 37 tests OK
+  (89.369 s) on the final source changes, including new B1 pre-observation
   rename owner-review test, B1 exact/legacy case/rename owner-policy tests,
   B3 ordinary native push artifact/quota/inconsistency/restored-evidence tests,
   B4 explicit false-flag failure and combined Registry/functional bootstrap
@@ -168,7 +177,7 @@ and only `renamed` is recorded as an observed alias).
   `test_owner_incident_portal`,
   `test_owner_policy_legacy_fence_phase6c5`,
   `test_owner_policy_local_core_phase6c`): 195 tests OK
-  (11.498 s), including new B4 sealed-history/enrollment/latestPin/frozenHandoff
+  (8.917 s), including new B4 sealed-history/enrollment/latestPin/frozenHandoff
   successor tests.
 - Broader core/workflow/runtime/successor/semantic batch
   (`test_core`, `test_native_workflow`, `test_r7_unified_candidate`,
@@ -222,12 +231,13 @@ and only `renamed` is recorded as an observed alias).
   `UNCERTAIN`/owner review after marker, as documented.
 - B1 persisted aliases cover names observed through verified repository lookup
   or existing bootstrap requests/attempts; GitHub repo info does not expose a
-  prior name that was never observed before rename. Such an unlinked exact DENY
-  is therefore not silently ignored: it fails closed with
+  prior name that was never observed before rename. Such an unmatched exact DENY
+  is not silently ignored (even if the old slug is observed for another
+  repository ID): it fails closed with
   `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` until owner review
-  resolves it; an exact DENY proven bound only to a different observed
-  repository ID does not block the current repo. No universal repository
-  inventory was added.
+  resolves it. Intentional v1 availability limitation: an ambiguous exact DENY
+  may temporarily block bootstrap of other repositories until owner review. No
+  universal repository inventory was added.
 - B3 does not hash non-bootstrap task artifact contents under `artifact_lock`;
   a task-artifact row corrupted in place without metadata/size mismatch is not
   deleted or rewritten by bootstrap staging and its digest is checked when the
