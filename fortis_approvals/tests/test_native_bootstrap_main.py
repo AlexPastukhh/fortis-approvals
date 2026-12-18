@@ -788,6 +788,95 @@ class BootstrapUnitTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
 
 
+    def test_exact_deny_before_first_observation_fails_closed_after_rename(self):
+        legacy_branch = 'fortis-e2e/11111111-1111-4111-8111-111111111111-approve'
+        config = GitHubPilotConfig('PilotOwner', 'renamed',
+            file_pr_branch=legacy_branch, ci_reads=True, native_worktree=True,
+            required_workflows=(1,), dynamic_repositories=True,
+            bootstrap_main=True)
+        auth = Authenticator({'machine': ACTOR})
+        owner = HTTPFixtureWebAuthn()
+        owner.origin = 'http://localhost:18990'
+        class RepoTransport:
+            def request(self, method, path, *, params=None, body=None,
+                        expected_statuses=(200,), allow_not_found=False):
+                if (method == 'GET' and
+                        path.casefold() == '/repos/pilotowner/renamed'):
+                    return dict(id=123456789, name='renamed',
+                        full_name='PilotOwner/renamed', private=True,
+                        default_branch='main', archived=False, disabled=False,
+                        html_url='https://github.com/PilotOwner/renamed',
+                        pushed_at=None)
+                raise AssertionError((method, path))
+        class NoRemote:
+            def __init__(self):
+                self.calls = 0
+            def bootstrap_remote_refs(self, repository):
+                self.calls += 1
+                raise AssertionError('REMOTE_MUST_NOT_BE_CALLED')
+        transport = RepoTransport()
+        backend = NoRemote()
+        core = UnifiedPolicyCore(self.root / 'owner-exact-pre-observation.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='pre-observation')
+        core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        editor = OwnerPolicyEditor(core, owner, source_digest=SOURCE,
+                                   credential_generation=lambda: CREDS)
+        adapter = NativeGitHubAdapter(transport, config=config,
+            root=self.root / 'owner-exact-pre-observation-adapter',
+            actor=ACTOR, backend=backend, store=None, observation_core=core)
+        core.adapters['github'] = adapter
+        # No bootstrap staging or other repository lookup has observed either
+        # the old name or the current repository ID yet.
+        with adapter._db() as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM bootstrap_repository_names').fetchone()[0], 0)
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM bootstrap_attempts').fetchone()[0], 0)
+        with core._db() as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+        # Owner sets an exact DENY for the pre-rename slug before any
+        # repository identity observation.
+        with core._db() as db:
+            revision, _, _ = core._snapshot(db)
+        candidate = dict(actor=ACTOR, provider='github',
+            operation='bootstrap_main', scope='exact', target='sandbox',
+            expectedPolicy='ASK', desiredPolicy='DENY',
+            expectedRevision=revision, expectedPolicyVersion=core.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = editor.begin(owner._session, owner._csrf, candidate)
+        editor.finish(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        # The repository was renamed with unchanged ID 123456789. Because the
+        # old name cannot be linked to that ID, the potentially applicable
+        # exact DENY fails closed for explicit owner review instead of being
+        # ignored.
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED'):
+            adapter.stage_bootstrap_main('renamed', 'a' * 40, b'x')
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED'):
+            core.submit(ACTOR, dict(requestId=str(uuid.uuid4()),
+                service='github', operation='bootstrap_main', target='renamed',
+                params=dict(expectedMainSha='a' * 40,
+                    artifactSha256='b' * 64, repositoryId=123456789),
+                expectedVersion=0, reason='Unlinked exact DENY owner review'))
+        self.assertEqual(backend.calls, 0)
+        with core._db() as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM events').fetchone()[0], 0)
+        with adapter._db() as db:
+            names = {row[0] for row in db.execute(
+                'SELECT name FROM bootstrap_repository_names WHERE repository_id=?',
+                (123456789,))}
+        self.assertIn('renamed', names)
+        self.assertNotIn('sandbox', names)
+
     def test_protected_digests_cover_ordinary_native_operations_and_quota(self):
         from types import SimpleNamespace
         from fortis_approvals.core import Core

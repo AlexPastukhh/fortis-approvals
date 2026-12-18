@@ -13,7 +13,7 @@ worktree `2026-12-18` после design review и re-review. Параметры 
 
 | Замечание | Внесённое изменение |
 | --- | --- |
-| B1. Exact/legacy DENY должен следовать repository identity | §3.1/§3.5: verified repository aliases (caller spelling, canonical/full name, persisted pre-rename names и имена из существующих bootstrap requests/attempts с тем же immutable `repositoryId`) сохраняются в `bootstrap_repository_names`; authoritative policy sources (`core.policies`, V2 overlay/legacy snapshot или `owner_local_denials`) сканируются case-insensitive по всем алиасам. Owner-created exact DENY, case variants, rename при том же `repositoryId` и V1 legacy exact DENY применяются и в staging (до/под lock), и в Core `submit_check`; effective policy отличная от ASK → `OPERATION_DENIED`. |
+| B1. Exact/legacy DENY должен следовать repository identity | §3.1/§3.5: verified repository aliases (caller spelling, canonical/full name, persisted pre-rename names и имена из существующих bootstrap requests/attempts с тем же immutable `repositoryId`) сохраняются в `bootstrap_repository_names`; authoritative policy sources (`core.policies`, V2 overlay/legacy snapshot или `owner_local_denials`) сканируются case-insensitive по всем алиасам. Owner-created exact DENY, case variants, rename при том же `repositoryId` и V1 legacy exact DENY применяются и в staging (до/под lock), и в Core `submit_check`; effective policy отличная от ASK → `OPERATION_DENIED`. Exact DENY/non-ASK rule, который не совпал с известными aliases и не привязан к другому наблюдавшемуся `repositoryId`, не игнорируется: staging/Core fail-closed с `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до explicit owner review (например, exact DENY установлен до первого наблюдения repository ID и repo переименован). |
 | B3. Не удалять evidence обычных native Git artifacts | §3.3/§3.8/§4: `_bootstrap_protected_digests` собирает `params.artifactSha256` **всех** Core requests (не только bootstrap), проверяет state по конечному списку blocking/safe-terminal и защищает артефакты blocking requests; unknown state/malformed reference fail-closed. `bootstrap_attempts` `PUSH_STARTED` защищает digest, `CONFIRMED` без exact matching receipt (partial/restored evidence) fail-closed. Metadata-less orphan классифицируется консервативно: digest, на который ссылается любой существующий native Git request/attempt, передаётся отдельным `protected_orphans` и сохраняется даже после terminal/partial/restored состояния и TTL, продолжает считаться в quota. Стоимость полной content-hash проверки под `artifact_lock` ограничена: task-artifact rows никогда не удаляются bootstrap-reclaim и не ограничены bootstrap quota, поэтому под lock валидируются их cheap metadata/size invariants, а полный SHA-256 перепроверяется при фактическом использовании; hash-проверка под lock выполняется для ограниченных квотой bootstrap rows и metadata-less orphans; новый storage subsystem/БД/volume не добавляется. |
 | B4. Owner-reviewed migration на actual reviewed registry successor composition | §3.10: `BootstrapMainAuthorityPredecessor` встроен в `RegistryAuthorityPredecessor`, `reviewed_additive_authority`, `ReviewedEnrollmentAddition.validate`, `CompositeUnifiedCore.install_reviewed` и `ReviewedRegistrySuccessor.install`/history restoration. Исторические enrollment epochs восстанавливаются без bootstrap, затем bootstrap добавляется в successor epoch; поддержаны `latestPin`/`frozenHandoff` profiles и protected witness/decisions/grants/history/digest verification. `OWNER_BOOTSTRAP_MAIN_V1` migration требует явного `allow_bootstrap_main_policy_upgrade=True`: с `False` старый persisted authority не мигрирует и остаётся неизменным; combined Registry/functional predecessor variants также не содержат bootstrap baseline/scope. |
 
@@ -198,7 +198,13 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
     с тем же `repositoryId` и V1 legacy exact DENY ищутся по всем
     authoritative policy sources и сохранённым aliases; любая effective policy
     кроме ASK (включая exact DENY) → `OPERATION_DENIED` в staging и Core
-    `submit_check`; conditional/inner policy
+    `submit_check`. Если exact DENY target не совпадает с известными aliases и
+    не привязан в существующих alias/attempt/request записях к другому
+    immutable `repositoryId`, он считается потенциально применимым к
+    текущему repo (например, установлен до первого наблюдения ID, а затем
+    repo переименован): fail-closed
+    `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` до явного owner
+    review; conditional/inner policy
     (`NativeGitHubAdapter.inner_policy`) всегда возвращает ASK для admitted
     actor/op либо DENY и не может превратить ASK/ALLOW в обход hard-ASK —
     эффективная policy остаётся ASK/DENY;
@@ -537,7 +543,12 @@ alias/renamed slug и даже другой `artifactSha256` не обходят
 transaction) и в транзакции записи `PUSH_STARTED` (исключая только сам
 текущий requestId). Exact-target или V1 legacy exact DENY применяется и к
 verified canonical slug, даже если caller использовал другое написание/alias;
-DENY остаётся DENY и не обходится новым credential/requestId.
+DENY остаётся DENY и не обходится новым credential/requestId. Если exact
+DENY/legacy DENY target не совпал с известными aliases и не имеет сохранённой
+привязки к другому `repositoryId`, он не игнорируется: fail-closed
+`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` требует явного owner
+review (owner устраняет неоднозначность через штатный policy review/обновление
+exact DENY, без ручного SQLite edit).
 Завершённые/отклонённые `STALE`/`REJECTED`/`EXPIRED` не блокируют новый
 request после свежего readback (refs пусты) и новой WebAuthn ASK.
 `CLOSED_UNCONFIRMED` не является доказательством неисполнения и не даёт
@@ -667,6 +678,7 @@ bounded metadata `repositoryId`/`expectedMainSha`/`stagedAtUtc`.
 `GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED`,
 `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`,
 `GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`,
+`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED`,
 `GITHUB_BOOTSTRAP_BUNDLE_INVALID`, `GITHUB_BOOTSTRAP_BUNDLE_REF_INVALID`,
 `GITHUB_BOOTSTRAP_SHA_MISMATCH`, `GITHUB_BOOTSTRAP_HISTORY_LIMIT`,
 `GITHUB_BOOTSTRAP_BRANCH_NOT_CREATED_UNCONFIRMED`,

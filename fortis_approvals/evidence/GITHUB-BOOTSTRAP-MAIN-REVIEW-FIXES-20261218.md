@@ -1,11 +1,31 @@
 # `github.bootstrap_main` — source review fixes evidence (2026-12-18)
 
 **Status:** local source-only candidate in task worktree
-`github-bootstrap-main-design-20261218` on top of local commit `ecf4404c6`
-(prior first-round review fixes) and `269f0ceca`. No PR, publication, merge,
-Gateway release, Windows runtime change, activation, real GitHub bootstrap, or
-`qwen-fortis` history rewrite was performed. The operation remains
-default-disabled and hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
+`github-bootstrap-main-design-20261218` on top of local commits `405b5a2a5`
+(second review fixes), `ecf4404c6` (prior first-round review fixes) and
+`269f0ceca`. No PR, publication, merge, Gateway release, Windows runtime change,
+activation, real GitHub bootstrap, or `qwen-fortis` history rewrite was
+performed. The operation remains default-disabled and hard-ASK `{DENY, ASK}`
+with fresh owner WebAuthn.
+
+## Follow-up B1 review fix — unbound exact DENY after pre-observation rename
+
+`workflow/adapters.py` now collects **all** exact policy targets for
+`(actor,'github','bootstrap_main')` from the authoritative sources, not only
+targets matching currently known aliases. Known aliases still apply directly
+(`OPERATION_DENIED` when effective policy is not `ASK`). An unmatched exact
+non-ASK rule is checked against existing persisted identity links
+(`bootstrap_repository_names`, `bootstrap_attempts`, existing `bootstrap_main`
+Core requests): if it is linked only to another observed `repositoryId`, it is
+not applicable; otherwise it may describe a pre-rename name of the current
+repository and fails closed with
+`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` for explicit owner
+review instead of being ignored. No universal repository inventory was added.
+Regression: `test_exact_deny_before_first_observation_fails_closed_after_rename`
+(owner sets exact DENY on `sandbox` before any staging/repository observation,
+live repo is `renamed` with ID 123456789; staging and Core submit both reject
+with the explicit owner-review code, zero requests/events, remote calls = 0,
+and only `renamed` is recorded as an observed alias).
 
 ## Second independent review fixes (B1/B3/B4)
 
@@ -21,7 +41,9 @@ default-disabled and hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
      alias, then requires effective `ASK` for each matching target; owner-created
      exact DENY, case variants, historical slug after rename with unchanged
      repositoryId and V1 legacy exact DENY all return `OPERATION_DENIED` in
-     staging (before/under lock) and Core `submit_check`.
+     staging (before/under lock) and Core `submit_check`. The follow-up fix
+     above closes the remaining pre-observation rename case with explicit
+     fail-closed owner review.
 
 2. **B3 — preserve ordinary native Git artifact evidence without new storage**
    - `workflow/adapters.py` `_bootstrap_protected_digests` now covers every Core
@@ -133,19 +155,21 @@ default-disabled and hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
 
 ## Local isolated test evidence
 
-- `fortis_approvals.tests.test_native_bootstrap_main`: 35 tests OK
-  (72.262 s) on the final source changes, including new B1 exact/legacy
-  case/rename owner-policy tests, B3 ordinary native push artifact/quota/
-  inconsistency/restored-evidence tests, B4 explicit false-flag failure and
-  combined Registry/functional bootstrap predecessor migration.
+- `fortis_approvals.tests.test_native_bootstrap_main`: 36 tests OK
+  (110.915 s) on the final source changes, including new B1 pre-observation
+  rename owner-review test, B1 exact/legacy case/rename owner-policy tests,
+  B3 ordinary native push artifact/quota/inconsistency/restored-evidence tests,
+  B4 explicit false-flag failure and combined Registry/functional bootstrap
+  predecessor migration.
 - Related unit/security batch (`test_composite_authority`,
   `test_composite_successor`, `test_owner_policy_engine_v2`,
   `test_owner_policy_r7_optin_phase6c4`,
   `test_dynamic_github_release_source`, `test_github_pilot_package`,
   `test_owner_incident_portal`,
   `test_owner_policy_legacy_fence_phase6c5`,
-  `test_owner_policy_local_core_phase6c`): 195 tests OK (7.166 s), including
-  new B4 sealed-history/enrollment/latestPin/frozenHandoff successor tests.
+  `test_owner_policy_local_core_phase6c`): 195 tests OK
+  (11.498 s), including new B4 sealed-history/enrollment/latestPin/frozenHandoff
+  successor tests.
 - Broader core/workflow/runtime/successor/semantic batch
   (`test_core`, `test_native_workflow`, `test_r7_unified_candidate`,
   `test_r7_runtime_endpoints`, `test_github_file_pr`,
@@ -153,11 +177,31 @@ default-disabled and hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
   `test_semantic_wire`, `test_semantic_enrollment`,
   `test_semantic_access`, `test_maintenance_boundaries`,
   `test_owner_portal`): 228 tests run in 353.776 s; 177 passed, 35 skipped,
-  0 failures, and 16 errors all caused by the offline venv lacking unrelated
-  `yaml` (`ModuleNotFoundError: No module named 'yaml'` at import of
-  pre-existing `registry/protected_transition.py`); no source-related failure
-  was found. The affected registry/successor/semantic-wire tests require
-  PyYAML and were not counted as passing.
+  0 failures, and 16 errors initially caused by the offline venv lacking PyYAML
+  (`ModuleNotFoundError: No module named 'yaml'` at import of pre-existing
+  `registry/protected_transition.py`).
+- Reproducible run of those 16 PyYAML-blocked tests **without changing
+  infrastructure**, using the existing read-only dependency directory compatible
+  with Python 3.11:
+  `PYTHONPATH=fortis_approvals/tests:/workspace/repo/Workfiles/powershell-plan-checks-20261117/python-deps TMPDIR=/tmp /workspace/repo/Workfiles/fortis-approvals-offline-venv-20261106/bin/python -m unittest -q <16 dotted test IDs>`
+  → **16 tests OK (145.143 s)**. The 16 IDs are the two `test_successor_evidence`
+  tests (`EnrollmentEvidenceBoundsTests.test_scoped_exact_evidence_bounds`,
+  `HistoricalAuthorityPinsTests.test_owner_observed_provenance_matches_unmodified_production_pins`),
+  the 13 `SourceLineageTests` methods listed in the first-run error log
+  (`test_bootstrap_backup_readback_rejects_changed_bytes`,
+  `test_bootstrap_offline_pair_exact_check_and_lost_ack`,
+  `test_continuation_pair_and_subsequent_ordinary_lifecycle`,
+  `test_enrollment_edge_on_completed_298_format_clone`,
+  `test_exceptional_pair_and_subsequent_ordinary_lifecycle`,
+  `test_live_snapshot_shm_churn_preserves_exact_replay_and_frozen_guard`,
+  `test_live_snapshot_still_rejects_durable_changes_and_unsafe_sidecars`,
+  `test_ordinary_controller_begin_mount_and_wire_readback`,
+  `test_postmerge_four_suffix_pair_and_subsequent_ordinary_lifecycle`,
+  `test_postmerge_pair_and_subsequent_ordinary_lifecycle`,
+  `test_protected_pair_atomic_begin_and_exact_frozen_admission`,
+  `test_rebind_pair_and_subsequent_ordinary_lifecycle`,
+  `test_two_manual_merges_on_completed_298_format_clone`), and
+  `test_semantic_wire.OwnerSemanticStartupTests.test_expanded_owner_entrypoint_exact_scope_group_and_effect_guard`.
 - `python -m compileall -q fortis_approvals` and
   `python scripts/update-source-manifests.py --check`: PASS on final source /
   docs / evidence (after manifest refresh).
@@ -178,8 +222,12 @@ default-disabled and hard-ASK `{DENY, ASK}` with fresh owner WebAuthn.
   `UNCERTAIN`/owner review after marker, as documented.
 - B1 persisted aliases cover names observed through verified repository lookup
   or existing bootstrap requests/attempts; GitHub repo info does not expose a
-  prior name that was never observed before rename, so such an unseen historical
-  slug cannot be reconstructed from live API alone.
+  prior name that was never observed before rename. Such an unlinked exact DENY
+  is therefore not silently ignored: it fails closed with
+  `GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` until owner review
+  resolves it; an exact DENY proven bound only to a different observed
+  repository ID does not block the current repo. No universal repository
+  inventory was added.
 - B3 does not hash non-bootstrap task artifact contents under `artifact_lock`;
   a task-artifact row corrupted in place without metadata/size mismatch is not
   deleted or rewritten by bootstrap staging and its digest is checked when the

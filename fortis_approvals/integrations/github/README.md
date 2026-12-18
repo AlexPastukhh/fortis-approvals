@@ -124,8 +124,12 @@ including all-methods editor mode); owner editor preview/apply rejects
 and is bound to the verified repository identity: owner-created exact rules,
 case variants and historical slugs after rename with the same immutable
 `repositoryId` are matched across persisted aliases and authoritative policy
-sources in both staging and Core `submit_check`; `NativeGitHubAdapter.inner_policy`
-never yields ALLOW. Every execution is in `portal.strong_operations` and
+sources in both staging and Core `submit_check`; an exact non-ASK rule that
+matches no known alias and is not bound to another observed `repositoryId`
+fails closed for explicit owner review with
+`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` (for example, exact DENY
+written before the first repository-ID observation and then a rename), rather
+than being ignored; `NativeGitHubAdapter.inner_policy` never yields ALLOW. Every execution is in `portal.strong_operations` and
 requires fresh Owner Portal WebAuthn. Enabling the gate on an existing
 `UnifiedPolicyCore` or reviewed Registry successor composition uses a
 source-derived `BootstrapMainAuthorityPredecessor` and the standard monotone
