@@ -201,6 +201,20 @@ full-state clone/readback, Apply, Owner Portal acceptance, Backup and Promote.
 After release the owner may separately choose a new policy. The source
 candidate must not be advertised as deployed until this is completed.
 
+## Bootstrap-main authority transition (source candidate, 2026-12-18)
+
+Enabling the default-disabled hard-ASK `github.bootstrap_main` gate on existing
+persisted `UNIFIED_V2` state adds exactly one coordinate/grant/scope field.
+Source-owned `BootstrapMainAuthorityPredecessor` reconstructs the exact
+disabled-gate authority, and `install_policy_authority` records one monotone
+authority epoch while preserving prior epochs/events/rules/decisions, V1 legacy
+DENY and all other grants. The explicit release value
+`"ownerPolicyAuthorityUpgrade": "OWNER_BOOTSTRAP_MAIN_V1"` is accepted only
+with `UNIFIED_V2`; the source-derived predecessor is also used when the owner
+enables the bootstrap config gate. Disabled rollout leaves authority unchanged;
+rollback to disabled against migrated state fails closed. No live authority
+migration or activation is performed by this source change.
+
 ## Reviewed successor inventory correction (source candidate, 2026-11-28)
 
 The actual #289 owner screenshot showed missing Registry semantic methods even

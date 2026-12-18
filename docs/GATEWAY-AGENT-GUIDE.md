@@ -73,7 +73,11 @@ own backup, promotion, autostart and rollback; initial cutover evidence is dated
   `WorkflowClient.bootstrap_main(...)` after live capability
   `githubBootstrapMain`; absent marker means disabled/STOP. PENDING waits in
   Owner Portal; `UNCERTAIN` follows [UC-GW-009](use-cases/incidents.md#uc-gw-009)
-  and unresolved attempt journal blocks repeat bootstrap.
+  and unresolved attempt journal blocks repeat bootstrap for the same verified
+  immutable `repositoryId` (case/alias/rename/different digest included).
+  Unreliable marker commit is fail-closed `UNCERTAIN`; owner-only read-only
+  investigation of unresolved `PUSH_STARTED` follows
+  [owner readback runbook](GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md).
 - Provider credentials stay in Gateway. The separate legacy Repo Git helper
   still exists; its removal and migration of other repositories were not part
   of acceptance. Do not use that helper or a connector for this Gateway path.

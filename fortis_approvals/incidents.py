@@ -99,6 +99,7 @@ class IncidentCore(Core):
         adapter=self.adapters.get(row['request']['service'])
         job=None
         evidence=None
+        bootstrap_attempt=None
         if adapter is not None:
             store=getattr(adapter,'store',None)
             if callable(getattr(store,'job',None)):
@@ -126,12 +127,18 @@ class IncidentCore(Core):
                 receipt=adapter.receipt(request_id)
                 if receipt is not None:
                     evidence={'source':'github-receipts','result':receipt}
-        return {'schemaVersion':1,'request':row,'events':events,
+                lookup=getattr(adapter,'bootstrap_attempt',None)
+                if callable(lookup):
+                    bootstrap_attempt=lookup(request_id)
+        result={'schemaVersion':1,'request':row,'events':events,
                 'eventOffset':event_offset,'eventTotal':count,
                 'eventsTruncated':event_offset+len(events)<count,
                 'worker':job,'receipt':evidence,
                 'incidentClosure':self.owner_incident_closure(request_id)
                     if row['state']=='CLOSED_UNCONFIRMED' else None}
+        if bootstrap_attempt is not None:
+            result['bootstrapAttempt']=bootstrap_attempt
+        return result
 
     def owner_close_simple(self, request_id, expected_fingerprint, owner):
         """Owner-authenticated administrative dismissal; not a result assertion.

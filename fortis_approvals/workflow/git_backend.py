@@ -240,9 +240,11 @@ class GitHubGitBackend:
     def push_bootstrap(self,repo,expected,data,*,start_attempt):
         """Validate fully, durably mark PUSH_STARTED, then one CAS push.
 
-        Every failure before start_attempt is Stale (no external push). After
-        start_attempt returns, no outcome can be classified as Stale; any
-        ambiguity becomes the fixed unconfirmed error for Core UNCERTAIN.
+        Every verified failure before the marker callback is Stale (no
+        external push). An exception from the marker callback itself is an
+        unreliable marker-write outcome and becomes the fixed unconfirmed
+        error (no push, Core UNCERTAIN), never STALE. After the callback
+        returns, every failure/ambiguity is likewise UNCERTAIN.
         """
         with ExitStack() as stack, self.credentials(repo) as config:
             try:
@@ -268,11 +270,14 @@ class GitHubGitBackend:
             try:
                 start_attempt(metadata)
             except Stale:
-                # A pre-marker metadata/binding check failed; no push started.
+                # A verified pre-marker failure means no durable marker was
+                # written and no push started.
                 raise
             except Exception:
-                # The durable marker was not confirmed; no push has started.
-                raise Stale('GITHUB_BOOTSTRAP_PRESTART_FAILED') from None
+                # Marker commit/ACK outcome is unreliable. Do not push and do
+                # not let Core classify this as STALE.
+                raise GitHubTransportError(
+                    'GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED') from None
             try:
                 with push_phase('push',expected):
                     lease='--force-with-lease=refs/heads/main:'
@@ -286,7 +291,8 @@ class GitHubGitBackend:
                             readback['branches']!={'main':expected}):
                         raise GitHubTransportError('GITHUB_BOOTSTRAP_READBACK_UNCONFIRMED')
                 return metadata,dict(branches=readback['branches'],tags=[])
-            except (Stale,Denied):
+            except Exception:
+                # The marker is durable; every failure/ambiguity is UNCERTAIN.
                 raise GitHubTransportError('GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED') from None
 
     def _init(self,folder):

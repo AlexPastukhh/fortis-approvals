@@ -82,36 +82,83 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         require(core is not None,'GITHUB_BOOTSTRAP_CORE_REQUIRED')
         return core
 
-    def _bootstrap_unresolved(self,repository,db=None):
-        def inspect_core(connection):
-            return connection.execute(
-                "SELECT id,state FROM requests WHERE json_extract(payload,'$.service')='github' "
-                "AND json_extract(payload,'$.operation')='bootstrap_main' "
-                "AND json_extract(payload,'$.target')=? "
-                "AND state IN ('PENDING','APPROVED','DISPATCHED','UNCERTAIN','CLOSED_UNCONFIRMED')",
-                (repository,)).fetchall()
+    @staticmethod
+    def _bootstrap_core_conflicts(connection,repository_id,*,exclude_request_id=None):
+        sql=("SELECT id,state FROM requests WHERE json_extract(payload,'$.service')='github' "
+             "AND json_extract(payload,'$.operation')='bootstrap_main' "
+             "AND json_extract(payload,'$.params.repositoryId')=? "
+             "AND state IN ('PENDING','APPROVED','DISPATCHED','UNCERTAIN','CLOSED_UNCONFIRMED')")
+        args=[repository_id]
+        if exclude_request_id is not None:
+            sql+=" AND id<>?";args.append(exclude_request_id)
+        return connection.execute(sql,args).fetchall()
+
+    @staticmethod
+    def _bootstrap_attempt_conflict(connection,repository_id,*,exclude_request_id=None):
+        sql=("SELECT 1 FROM bootstrap_attempts WHERE repository_id=? "
+             "AND phase!='CONFIRMED'")
+        args=[repository_id]
+        if exclude_request_id is not None:
+            sql+=" AND request_id<>?";args.append(exclude_request_id)
+        sql+=" LIMIT 1"
+        return connection.execute(sql,args).fetchone() is not None
+
+    def _bootstrap_unresolved(self,repository_id,db=None,*,exclude_request_id=None):
+        require(type(repository_id) is int and not isinstance(repository_id,bool) and
+                0<repository_id<2**63,'GITHUB_BOOTSTRAP_REPO_INFO_INVALID')
         if db is None:
             core=self._bootstrap_core()
             with core._db() as connection:
-                rows=inspect_core(connection)
+                rows=self._bootstrap_core_conflicts(
+                    connection,repository_id,exclude_request_id=exclude_request_id)
         else:
-            rows=inspect_core(db)
+            rows=self._bootstrap_core_conflicts(
+                db,repository_id,exclude_request_id=exclude_request_id)
         if rows:
             return True
         with self._db() as connection:
-            row=connection.execute(
-                "SELECT 1 FROM bootstrap_attempts WHERE repository=? AND phase!='CONFIRMED' LIMIT 1",
-                (repository,)).fetchone()
-        return row is not None
+            return self._bootstrap_attempt_conflict(
+                connection,repository_id,exclude_request_id=exclude_request_id)
+
+    def _bootstrap_require_admitted(self,actor,repository,canonical_repository):
+        # Exact/legacy DENY remains authoritative for the verified canonical
+        # repository identity, even when a caller used a case/alias form.
+        core=self._bootstrap_core()
+        targets=(repository,) if repository==canonical_repository else (
+            repository,canonical_repository)
+        for target in targets:
+            policy=core._policy(actor,dict(service='github',
+                operation='bootstrap_main',target=target))
+            require(policy=='ASK','OPERATION_DENIED')
 
     def _submit_bootstrap_guard(self,actor,payload,db):
         require(self.bootstrap_main_enabled(),'GITHUB_BOOTSTRAP_MAIN_DISABLED')
-        require(not self._bootstrap_unresolved(payload['target'],db),
+        info=self._bootstrap_repo_info(payload['target'],
+            expected_repository_id=payload['params']['repositoryId'])
+        self._bootstrap_require_admitted(actor,payload['target'],
+            info['repositoryCanonical'])
+        require(not self._bootstrap_unresolved(info['repositoryId'],db),
                 'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
 
     def submit_check(self,actor,payload,db):
         if type(payload) is dict and payload.get('operation')=='bootstrap_main':
             self._submit_bootstrap_guard(actor,payload,db)
+
+    def bootstrap_attempt(self, request_id):
+        """Safe read-only projection of the durable bootstrap marker/journal."""
+        if type(request_id) is not str or not re.fullmatch(
+                r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',request_id):
+            return None
+        with self._db() as db:
+            row=db.execute(
+                'SELECT phase,repository,repository_id,expected_main_sha,'
+                'artifact_sha256,started_at,confirmed_at '
+                'FROM bootstrap_attempts WHERE request_id=?',(request_id,)).fetchone()
+        if row is None:
+            return None
+        return dict(phase=row[0],repository=row[1],repositoryId=row[2],
+            expectedMainSha=row[3],artifactSha256=row[4],
+            startedAt=row[5],confirmedAt=row[6])
 
     def _bootstrap_protected_digests(self):
         protected=set()
@@ -145,7 +192,10 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         require(type(repository_id) is int and not isinstance(repository_id,bool) and
                 0<repository_id<2**63,'GITHUB_BOOTSTRAP_REPO_INFO_INVALID')
         full=raw.get('full_name')
-        require(type(full) is str and
+        canonical=(full.split('/',1)[1] if type(full) is str and full.count('/')==1
+                   else None)
+        require(type(full) is str and type(canonical) is str and
+                bool(re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,99}',canonical)) and
                 full.casefold()==(self.owner+'/'+repository).casefold() and
                 type(raw.get('private')) is bool and
                 type(raw.get('archived')) is bool and
@@ -159,6 +209,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         if expected_repository_id is not None and repository_id!=expected_repository_id:
             raise Denied('GITHUB_BOOTSTRAP_REPOSITORY_ID_MISMATCH')
         return dict(repositoryId=repository_id,repositoryFullName=full,
+                    repositoryCanonical=canonical,
                     repositoryPrivate=True,defaultBranch='main')
 
     def _bootstrap_remote_absent(self,repository):
@@ -244,6 +295,8 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         validate_github_action('bootstrap_main',repo,p)
         row,data=self._bootstrap_artifact(request)
         info=self._bootstrap_repo_info(repo,expected_repository_id=p['repositoryId'])
+        self._bootstrap_require_admitted(self.actor,repo,
+            info['repositoryCanonical'])
         remote=self._bootstrap_remote_absent(repo)
         preview=dict(operation='bootstrap_main',repository=repo,
             repositoryId=info['repositoryId'],
@@ -266,17 +319,31 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         self._repo(repository);sha(expected_main_sha)
         require(type(data) is bytes and 0<len(data)<=MAX_BUNDLE,'GIT_BUNDLE_LIMIT')
         info=self._bootstrap_repo_info(repository)
+        self._bootstrap_require_admitted(self.actor,repository,
+            info['repositoryCanonical'])
+        # Fail closed before remote/bundle work when the verified repository
+        # identity already has an active/unresolved attempt. Rechecked under
+        # the admission lock below to close the race with Core submit.
+        require(not self._bootstrap_unresolved(info['repositoryId']),
+                'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
         self._bootstrap_remote_absent(repository)
         metadata=self.backend.validate_bootstrap(repository,expected_main_sha,data)
         require(type(metadata) is dict,'GITHUB_BOOTSTRAP_BUNDLE_INVALID')
-        metadata=dict(metadata,repositoryId=info['repositoryId'])
-        require(len(canonical({k:v for k,v in metadata.items()
-                              if k not in ('kind','stagedAtUtc')}).encode())<=200000,
-                'GITHUB_BOOTSTRAP_HISTORY_LIMIT')
         digest=hashlib.sha256(data).hexdigest()
         with self._bootstrap_lock:
-            require(not self._bootstrap_unresolved(repository),
+            # Re-verify live identity and policy while serialized with Core
+            # admission/staging; store only the metadata bound to this ID.
+            locked_info=self._bootstrap_repo_info(repository)
+            require(locked_info['repositoryId']==info['repositoryId'],
+                    'GITHUB_BOOTSTRAP_REPOSITORY_ID_MISMATCH')
+            self._bootstrap_require_admitted(self.actor,repository,
+                locked_info['repositoryCanonical'])
+            require(not self._bootstrap_unresolved(locked_info['repositoryId']),
                     'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
+            metadata=dict(metadata,repositoryId=locked_info['repositoryId'])
+            require(len(canonical({k:v for k,v in metadata.items()
+                                  if k not in ('kind','stagedAtUtc')}).encode())<=200000,
+                    'GITHUB_BOOTSTRAP_HISTORY_LIMIT')
             protected=self._bootstrap_protected_digests()
             stored=self.workflow.stage_bootstrap_artifact(
                 self.actor,digest,data,metadata,protected=protected)
@@ -293,22 +360,41 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
             sensitivePaths=stored['sensitivePaths'],policy='ASK',approval='WebAuthn')
 
     def _start_bootstrap_attempt(self,request,preview,row):
+        """Write the durable PUSH_STARTED marker or fail closed as UNCERTAIN.
+
+        Precondition Denied means no marker was written; any other DB/commit
+        exception has an unreliable marker outcome and must never become a
+        false STALE or permit a repeat WRITE.
+        """
         ident=request['requestId'];p=request['params'];repo=request['target']
-        with self._db() as db:
-            db.execute('BEGIN IMMEDIATE')
-            require(db.execute('SELECT 1 FROM bootstrap_attempts WHERE request_id=?',
-                               (ident,)).fetchone() is None,
-                    'GITHUB_BOOTSTRAP_ATTEMPT_ALREADY_STARTED')
-            require(db.execute(
-                "SELECT 1 FROM bootstrap_attempts WHERE repository=? AND phase!='CONFIRMED'",
-                (repo,)).fetchone() is None,
-                'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
-            db.execute('INSERT INTO bootstrap_attempts '
-                '(request_id,repository,repository_id,expected_main_sha,'
-                'artifact_sha256,phase,started_at,confirmed_at) '
-                "VALUES(?,?,?,?,?,'PUSH_STARTED',?,NULL)",
-                (ident,repo,p['repositoryId'],p['expectedMainSha'],
-                 p['artifactSha256'],int(time.time())))
+        core=self._bootstrap_core()
+        try:
+            with self._db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM bootstrap_attempts WHERE request_id=?',
+                              (ident,)).fetchone() is not None:
+                    # The marker for this request already exists; never treat
+                    # that as a pre-marker stale/no-push outcome.
+                    raise GitHubTransportError(
+                        'GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED')
+                with core._db() as connection:
+                    conflicts=self._bootstrap_core_conflicts(
+                        connection,p['repositoryId'],exclude_request_id=ident)
+                require(not conflicts,'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
+                require(not self._bootstrap_attempt_conflict(
+                    db,p['repositoryId'],exclude_request_id=ident),
+                    'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
+                db.execute('INSERT INTO bootstrap_attempts '
+                    '(request_id,repository,repository_id,expected_main_sha,'
+                    'artifact_sha256,phase,started_at,confirmed_at) '
+                    "VALUES(?,?,?,?,?,'PUSH_STARTED',?,NULL)",
+                    (ident,repo,p['repositoryId'],p['expectedMainSha'],
+                     p['artifactSha256'],int(time.time())))
+        except Denied:
+            raise
+        except Exception:
+            raise GitHubTransportError(
+                'GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED') from None
 
     def _save_bootstrap_receipt(self,request,result):
         ident=request['requestId'];p=request['params'];repo=request['target']
@@ -368,7 +454,6 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                 raise _bootstrap_stale(exc) from None
             except Exception:
                 raise Stale('GITHUB_BOOTSTRAP_PRECHECK_FAILED') from None
-            started={'value':False}
             def start_attempt(metadata):
                 expected={k:row[k] for k in (
                     'repository','kind','branch','expectedMainSha','artifactSha256',
@@ -377,20 +462,34 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                 if canonical(metadata)!=canonical(expected):
                     raise Stale('GITHUB_BOOTSTRAP_METADATA_MISMATCH')
                 try:
+                    # Last external identity/visibility check stays as close
+                    # as possible to the durable marker write. External checks
+                    # are not atomic with SQLite; mismatch still stops pre-push.
+                    info=self._bootstrap_repo_info(repo,
+                        expected_repository_id=p['repositoryId'])
+                    self._bootstrap_require_admitted(self.actor,repo,
+                        info['repositoryCanonical'])
+                except Stale:
+                    raise
+                except Denied as exc:
+                    raise _bootstrap_stale(exc) from None
+                except Exception:
+                    raise Stale('GITHUB_BOOTSTRAP_PRESTART_FAILED') from None
+                try:
                     self._start_bootstrap_attempt(request,preview,row)
                 except Denied as exc:
                     raise _bootstrap_stale(exc) from None
-                started['value']=True
             try:
                 _,git_readback=self.backend.push_bootstrap(
                     repo,p['expectedMainSha'],data,start_attempt=start_attempt)
             except Stale:
                 raise
             except Exception:
-                if started['value']:
-                    raise GitHubTransportError(
-                        'GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED') from None
-                raise Stale('GITHUB_BOOTSTRAP_PRECHECK_FAILED') from None
+                # Any non-Stale outcome at/after the marker callback is
+                # fail-closed: never convert an unreliable marker commit or
+                # post-PUSH_STARTED effect into STALE.
+                raise GitHubTransportError(
+                    'GITHUB_BOOTSTRAP_PUSH_STARTED_UNCONFIRMED') from None
             # PUSH_STARTED is durable; no failure below may become STALE.
             try:
                 require(canonical(git_readback)==canonical(
@@ -462,6 +561,8 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                 started_at INTEGER NOT NULL, confirmed_at INTEGER)""")
             db.execute("CREATE INDEX IF NOT EXISTS bootstrap_attempts_repository "
                        "ON bootstrap_attempts(repository,phase)")
+            db.execute("CREATE INDEX IF NOT EXISTS bootstrap_attempts_repository_id "
+                       "ON bootstrap_attempts(repository_id,phase)")
         if config.dynamic_repositories:
             # No second repository allowlist: upstream token determines access.
             # Legacy single-repository mode remains the default until owner rollout.

@@ -331,7 +331,7 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
     if unified_policy_source_opt_in is not None:
         from .extensions.owner_policy_r7_v2 import (
             derive_admission, trusted_scope_binding, reviewed_mirror_v1_previous_scope,
-            RegistryAuthorityPredecessor)
+            RegistryAuthorityPredecessor, BootstrapMainAuthorityPredecessor)
         from .extensions.owner_policy_editor_v2 import OwnerPolicyEditor
         core._composing = False
         scope_binding=trusted_scope_binding(organizations=organizations,
@@ -359,6 +359,16 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
             predecessor=RegistryAuthorityPredecessor(
                 core,scope_binding,choices,
                 previous_functional_digests=functional.reviewed_authority_predecessor_digests())
+        bootstrap_predecessor=None
+        if github_pilot is not None and github_pilot.bootstrap_main is True:
+            # Enabling the default-disabled gate adds exactly one source-defined
+            # baseline/choice/grant/scope coordinate. Reconstruct the exact
+            # disabled-gate authority in source; PolicyAdmission still requires
+            # the persisted digest to match or fails closed. The explicit
+            # OWNER_BOOTSTRAP_MAIN_V1 flag is accepted as the named release
+            # opt-in but does not widen any other choice.
+            bootstrap_predecessor=BootstrapMainAuthorityPredecessor(
+                core,scope_binding,choices,all_methods=all_methods)
         if reviewed_registry_successor is not None:
             from .extensions.staging import ReleaseGate
             gate = ReleaseGate(registry_candidate_reader._release_nonce, runtime.digest)
@@ -378,7 +388,10 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
             reviewed_previous_scope=reviewed_mirror_v1_previous_scope(
                 scope_binding, all_methods=all_methods),
             reviewed_registry_predecessor=predecessor,
-            reviewed_upgrade_from=(predecessor.choices if predecessor is not None else
+            reviewed_bootstrap_predecessor=bootstrap_predecessor,
+            reviewed_upgrade_from=(
+                predecessor.choices if predecessor is not None else
+                bootstrap_predecessor.choices if bootstrap_predecessor is not None else
                 derive_admission(core,broker,native=native,
                  extension_runtime=runtime,allow_label_policy_upgrade=all_methods)
                  if upgrade or all_methods else None))

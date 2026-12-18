@@ -151,7 +151,9 @@ class Store:
 
         Serialized with artifact admission/reclaim by artifact_lock. The file is
         written before its SQLite metadata row; a crash in between leaves an
-        orphan file that is counted by quota and reclaimable only after TTL.
+        orphan file that is counted by quota and reclaimable only after TTL if
+        unprotected. Metadata/file inconsistencies fail closed without deleting
+        evidence; protected metadata-less orphans are never reclaimed.
         """
         now=int(time.time()) if now is None else now
         require(type(now) is int and now>=0,'WORKFLOW_ARTIFACT_INVALID')
@@ -168,47 +170,88 @@ class Store:
         stored={**metadata,'kind':'bootstrap_main','artifactSha256':digest,
                 'bundleBytes':len(data),'stagedAtUtc':now}
         target=self.artifacts/(digest+'.bundle')
+        def parse_metadata(raw):
+            try: value=json.loads(raw)
+            except (TypeError,ValueError):
+                raise Denied('WORKFLOW_ARTIFACT_INVALID') from None
+            require(type(value) is dict,'WORKFLOW_ARTIFACT_INVALID')
+            return value
+        def read_artifact_file(name, expected_size=None):
+            path=self.artifacts/(name+'.bundle')
+            try:
+                require(not path.is_symlink() and path.is_file(),
+                        'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                info=path.stat()
+                require(0<info.st_size<=MAX_BUNDLE and
+                        (expected_size is None or info.st_size==expected_size),
+                        'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                raw=path.read_bytes()
+            except Denied:
+                raise
+            except OSError:
+                raise Denied('GITHUB_BOOTSTRAP_ARTIFACT_CHANGED') from None
+            require(len(raw)==info.st_size and
+                    hashlib.sha256(raw).hexdigest()==name,
+                    'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+            return info,raw
         with self.artifact_lock:
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 row=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',
                                (actor,digest)).fetchone()
                 if row is not None:
-                    old=json.loads(row[0])
+                    old=parse_metadata(row[0])
                     require(old.get('kind')=='bootstrap_main' and
                             canonical(_bootstrap_binding(old))==canonical(_bootstrap_binding(stored)),
                             'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
-                    require(not target.is_symlink() and target.is_file() and
-                            target.stat().st_size==len(data) and
+                    read_artifact_file(digest,expected_size=len(data))
+                    require(target.stat().st_size==len(data) and
                             hashlib.sha256(target.read_bytes()).hexdigest()==digest,
                             'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
                     return old
-                other=[json.loads(raw) for (raw,) in db.execute(
+                other=[parse_metadata(raw) for (raw,) in db.execute(
                     'SELECT metadata FROM artifacts WHERE digest=?',(digest,))]
                 require(not other and all(item.get('kind')=='bootstrap_main'
                         for item in other), 'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
                 files=self._artifact_files()
                 if digest in files:
                     info=files[digest]
-                    require(not target.is_symlink() and info['size']==len(data) and
-                            hashlib.sha256(target.read_bytes()).hexdigest()==digest,
+                    require(info['size']==len(data),'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
+                    read_artifact_file(digest,expected_size=len(data))
+                    require(hashlib.sha256(target.read_bytes()).hexdigest()==digest,
                             'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED')
-                rows=[(r['actor'],r['digest'],json.loads(r['metadata']))
+                rows=[(r['actor'],r['digest'],parse_metadata(r['metadata']))
                       for r in db.execute('SELECT actor,digest,metadata FROM artifacts')]
                 known={d for _,d,_ in rows}
-                # Tasks/other kinds are not bootstrap quota entries. Bootstrap
-                # metadata plus metadata-less files (orphan/interrupted writes)
-                # are the complete bounded set.
                 bootstrap=[]
+                # Validate every metadata/file pair and orphan file BEFORE any
+                # reclaim mutation. Inconsistency fails closed and preserves
+                # the existing evidence bytes/rows for manual review.
                 for a,d,m in rows:
-                    if type(m) is dict and m.get('kind')=='bootstrap_main':
+                    require(type(d) is str and re.fullmatch('[0-9a-f]{64}',d) is not None and
+                            type(m) is dict,'WORKFLOW_ARTIFACT_INVALID')
+                    if d not in files:
+                        raise Denied('WORKFLOW_ARTIFACT_INVALID')
+                    if m.get('kind')=='bootstrap_main':
                         require(type(m.get('stagedAtUtc')) is int and m['stagedAtUtc']>=0 and
                                 type(m.get('bundleBytes')) is int and 0<m['bundleBytes']<=MAX_BUNDLE and
-                                type(m.get('artifactSha256')) is str and m['artifactSha256']==d,
+                                type(m.get('artifactSha256')) is str and m['artifactSha256']==d and
+                                files[d]['size']==m['bundleBytes'],
                                 'WORKFLOW_ARTIFACT_INVALID')
+                        read_artifact_file(d,expected_size=m['bundleBytes'])
                         bootstrap.append((a,d,m))
-                orphans={d:info for d,info in files.items()
-                         if d not in known and d!=digest}
+                    else:
+                        require(files[d]['size']<=MAX_BUNDLE,'WORKFLOW_ARTIFACT_INVALID')
+                        read_artifact_file(d,expected_size=files[d]['size'])
+                orphans={}
+                for d,info in files.items():
+                    if d in known or d==digest:
+                        continue
+                    # Metadata-less file from an interrupted stage/reclaim or a
+                    # corrupt store entry. Content must match its digest name;
+                    # a mismatch is evidence and must not be deleted.
+                    read_artifact_file(d,expected_size=info['size'])
+                    orphans[d]=info
                 reclaim_rows=[]
                 reclaim_files=[]
                 kept=[]
@@ -219,14 +262,16 @@ class Store:
                     else:
                         kept.append((a,d,m))
                 for d,info in list(orphans.items()):
-                    if info['mtime']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
+                    # Protected metadata-less orphans are still counted and
+                    # never reclaimed, even after TTL.
+                    if d not in protected and info['mtime']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
                         reclaim_files.append(d);del orphans[d]
                 for a,d in reclaim_rows:
                     db.execute('DELETE FROM artifacts WHERE actor=? AND digest=?',(a,d))
                 # Recompute remaining rows in case a shared task row kept bytes.
                 remaining_rows={r[0] for r in db.execute('SELECT digest FROM artifacts')}
                 reclaim_paths=[self.artifacts/(d+'.bundle') for d in set(reclaim_files)
-                               if d not in remaining_rows]
+                               if d not in remaining_rows and d not in protected]
                 count=len(kept)+len(orphans)+(1 if digest in files else 0)
                 total=sum(m['bundleBytes'] for _,_,m in kept)
                 total+=sum(info['size'] for info in orphans.values())
@@ -256,7 +301,7 @@ class Store:
                 current=db.execute('SELECT metadata FROM artifacts WHERE actor=? AND digest=?',
                                    (actor,digest)).fetchone()
                 if current is not None:
-                    old=json.loads(current[0])
+                    old=parse_metadata(current[0])
                     require(canonical(_bootstrap_binding(old))==canonical(_bootstrap_binding(stored)),
                             'GITHUB_BOOTSTRAP_ARTIFACT_BINDING_MISMATCH')
                     return old

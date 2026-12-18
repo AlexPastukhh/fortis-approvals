@@ -120,9 +120,16 @@ changed by this source PR. Disabled gate: no broker grant, policy DENY, no
 `('github','bootstrap_main')` are `{DENY, ASK}` (actor and exact coordinates,
 including all-methods editor mode); owner editor preview/apply rejects
 `desiredPolicy=ALLOW` with
-`GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`, legacy exact DENY remains fixed,
-and `NativeGitHubAdapter.inner_policy` never yields ALLOW. Every execution is
-in `portal.strong_operations` and requires fresh Owner Portal WebAuthn.
+`GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`, exact/legacy DENY remains fixed
+and is applied to the verified canonical repository slug as well as caller
+target spelling, and `NativeGitHubAdapter.inner_policy` never yields ALLOW.
+Every execution is in `portal.strong_operations` and requires fresh Owner
+Portal WebAuthn. Enabling the gate on an existing `UnifiedPolicyCore` uses a
+source-derived `BootstrapMainAuthorityPredecessor` and the standard monotone
+authority-epoch upgrade (`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1`
+is accepted only with `UNIFIED_V2`), preserving prior epochs/events/rules,
+legacy DENY, decisions and other grants without resetting authority; disabled
+rollout and rollback fail closed.
 
 **Staging and limits:** `POST /v1/git/bootstrap-artifact` requires exact
 `{repository, expectedMainSha, bundle}` and binds the artifact to actor,
@@ -137,9 +144,13 @@ secret-scanning. Existing `Store.artifacts` is reused with
 `kind=bootstrap_main`, an `artifact_lock`, a finite quota of 16 artifacts /
 128 MiB and 24h lazy reclaim for unprotected orphans/terminal rows only.
 Metadata-less orphan files from an interrupted file-before-SQLite write are
-counted and reclaimed after TTL; active `PENDING`, `APPROVED`, `DISPATCHED`,
-`UNCERTAIN`, `CLOSED_UNCONFIRMED` and unresolved `PUSH_STARTED` artifacts are
-never auto-deleted. Token scope is unchanged (existing Contents read/write and
+counted and reclaimed after TTL only if their digest is not protected; a
+protected metadata-less orphan (active `PENDING`, `APPROVED`, `DISPATCHED`,
+`UNCERTAIN`, `CLOSED_UNCONFIRMED` or unresolved `PUSH_STARTED`) is counted and
+never auto-deleted. Before any reclaim the store validates every metadata/file
+pair and orphan digest/size; missing/corrupt/mismatch metadata or files fail
+closed and preserve evidence rows/files for manual review instead of deleting
+or overwriting them. Token scope is unchanged (existing Contents read/write and
 Metadata read; no GitHub Administration/repository creation permission).
 
 **Execution and state:** `GitHubClient.bootstrap_main` / the Repo helper
@@ -148,13 +159,20 @@ single-attempt action (not added to `IntentClient` automatic retry). Action
 params are exact `{expectedMainSha, artifactSha256, repositoryId}`; preview
 binds immutable repository ID, private/default-branch state, empty branch/tag
 refs, full commit list/root/paths/risk paths and bundle digest. Before
-`PUSH_STARTED` all repo/ref/artifact/bundle validation failures produce Core
-`STALE` with no push. Only after complete bundle validation does the adapter
-write a durable `bootstrap_attempts` `PUSH_STARTED` row in the existing
-`github-receipts.sqlite`; after that marker any ambiguity (timeout, transport,
-non-zero push, `[up to date]`/porcelain flag `=`, lease conflict, readback
-mismatch/extra ref or repo ID change) becomes `UNCERTAIN` with no receipt and
-no automatic replay. The strict porcelain parser checks exact source SHA,
+`PUSH_STARTED` all verified repo/ref/artifact/bundle validation failures
+produce Core `STALE` with no push. Exact/legacy DENY applies to the verified
+canonical repository slug; active/unresolved blocking is bound to the verified
+immutable `repositoryId` in staging, Core admission and the `PUSH_STARTED`
+writer, so case/alias/rename targets and different artifact digests cannot
+bypass it. Bundle validation and the last live repository
+ID/visibility/private/default-branch check are completed immediately before
+the durable write (external checks remain non-atomic with SQLite/push). The
+adapter writes the `bootstrap_attempts` `PUSH_STARTED` row in the existing
+`github-receipts.sqlite`; an unreliable marker commit/ACK outcome is
+fail-closed `UNCERTAIN` without push, never a false `STALE`; after that marker
+any ambiguity (timeout, transport, non-zero push, `[up to date]`/porcelain flag
+`=`, lease conflict, readback mismatch/extra ref or repo ID change) becomes
+`UNCERTAIN` with no receipt and no automatic replay. The strict porcelain parser checks exact source SHA,
 exact destination `refs/heads/main` and structured new-branch flag `*`
 (accepting only `To ...`/`Done` service lines; localized summary is not
 proof). Receipt is written only after confirmed creation plus two readbacks
@@ -168,12 +186,15 @@ protected by precheck + Git receive-pack/create semantics + CAS lease expecting
 absence + creation flag + readback. Other branch/tag absence, visibility,
 archived/disabled, default branch and repo identity checks are non-atomic and
 full protection from concurrent external owner operations is not claimed; a
-mismatch yields `STALE`/`UNCERTAIN`. New submit for the same repository is
+mismatch yields `STALE`/`UNCERTAIN`. New submit for the same verified
+`repositoryId` (including case/alias/rename or another artifact digest) is
 rejected `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED` while an earlier request is
 `PENDING`/`APPROVED`/`DISPATCHED`/`UNCERTAIN`/`CLOSED_UNCONFIRMED` or any
 `PUSH_STARTED` attempt lacks `CONFIRMED`; there is no v1 attempt-journal reset,
-so closure of an unresolved attempt does not unblock a blind replay. Source
-tests: `fortis_approvals/tests/test_native_bootstrap_main.py`.
+so owner closure of an unresolved attempt does not unblock a blind replay.
+Owner-only read-only investigation of unresolved `PUSH_STARTED` is in
+[`docs/GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md`](../../../docs/GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md).
+Source tests: `fortis_approvals/tests/test_native_bootstrap_main.py`.
 
 Native `push_commits` transfers the existing worktree commit objects in a Git
 bundle, validates ancestry/expected remote SHA and publishes the same commit.

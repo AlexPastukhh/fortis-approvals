@@ -183,7 +183,8 @@ class UnifiedPolicyCore(IncidentCore):
     def install_policy_authority(self, choices, *, scope_binding=None,
                                  reviewed_upgrade_from=None,
                                  reviewed_previous_scope=None,
-                                 reviewed_registry_predecessor=None):
+                                 reviewed_registry_predecessor=None,
+                                 reviewed_bootstrap_predecessor=None):
         if self.authority is not None:
             raise Denied("OWNER_POLICY_ALREADY_INSTALLED")
         authority = PolicyAdmission(self,choices,scope_binding=scope_binding)
@@ -201,6 +202,14 @@ class UnifiedPolicyCore(IncidentCore):
                     or reviewed_upgrade_from is None):
                 raise Denied("OWNER_POLICY_AUTHORITY_UPGRADE_REVIEW_REQUIRED")
             self._reviewed_registry_predecessor = reviewed_registry_predecessor
+        self._reviewed_bootstrap_predecessor = None
+        if reviewed_bootstrap_predecessor is not None:
+            from .owner_policy_r7_v2 import BootstrapMainAuthorityPredecessor
+            if (type(reviewed_bootstrap_predecessor) is not
+                    BootstrapMainAuthorityPredecessor
+                    or reviewed_upgrade_from is None):
+                raise Denied("OWNER_POLICY_AUTHORITY_UPGRADE_REVIEW_REQUIRED")
+            self._reviewed_bootstrap_predecessor = reviewed_bootstrap_predecessor
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
             names = _names(db)
@@ -286,10 +295,13 @@ class UnifiedPolicyCore(IncidentCore):
         return self._compiled_historical_admission(
             choices, authority, expected,
             previous_scope=getattr(self, '_reviewed_previous_scope', None),
-            predecessor=getattr(self, '_reviewed_registry_predecessor', None))
+            predecessor=getattr(self, '_reviewed_registry_predecessor', None),
+            bootstrap_predecessor=getattr(
+                self, '_reviewed_bootstrap_predecessor', None))
 
     def _compiled_historical_admission(self, choices, authority, expected, *,
-                                       previous_scope, predecessor):
+                                       previous_scope, predecessor,
+                                       bootstrap_predecessor=None):
         # Reconstruct the exact old digest using a source-owned finite set of
         # scopes. Historical event rows cannot inject a scope or widen grants.
         scopes = [authority.scope_binding]
@@ -298,6 +310,8 @@ class UnifiedPolicyCore(IncidentCore):
         variants = [(scope, dict(authority.baseline)) for scope in scopes]
         if predecessor is not None:
             variants.extend(predecessor.variants())
+        if bootstrap_predecessor is not None:
+            variants.extend(bootstrap_predecessor.variants())
         for scope, baseline in variants:
             # An older epoch cannot reference an operation that did not exist.
             if baseline is not None and not set(choices) <= set(baseline):

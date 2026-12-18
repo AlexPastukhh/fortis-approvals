@@ -66,7 +66,7 @@ class LocalBootstrapBackend(GitHubGitBackend):
         self.git.run = counted_run
 
     def url(self, repo):
-        if type(repo) is not str or repo != 'sandbox':
+        if type(repo) is not str or repo.casefold() != 'sandbox':
             raise Denied('GIT_REPOSITORY_DENIED')
         return str(self.remote)
 
@@ -122,6 +122,7 @@ class FakeBootstrapAPI:
         self.backend = fixture.backend
         self.repo_id = 123456789
         self.full_name = 'PilotOwner/sandbox'
+        self.repo_slug = 'sandbox'
         self.private = True
         self.archived = False
         self.disabled = False
@@ -136,7 +137,13 @@ class FakeBootstrapAPI:
         if not GitHubHTTPTransport._route_allowed(method, path):
             raise Denied('GITHUB_HTTP_ROUTE_DENIED')
         self.calls.append((method, path))
-        base = '/repos/PilotOwner/sandbox'
+        prefix = '/repos/PilotOwner/'
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            slug, sep, tail = rest.partition('/')
+            if slug.casefold() == self.repo_slug.casefold():
+                path = prefix + self.repo_slug + (sep + tail if sep else '')
+        base = '/repos/PilotOwner/' + self.repo_slug
         refs = self.backend.refs('sandbox')
         if method == 'GET' and path == base:
             if self.missing:
@@ -318,6 +325,113 @@ class BootstrapUnitTests(unittest.TestCase):
             other.stage_bootstrap_artifact('actor', bad_digest, bad, bad_meta,
                 protected=protected, now=now + 21)
 
+    def test_store_protected_metadata_less_orphan_is_never_reclaimed(self):
+        store = Store(self.root / 'store-protected-orphan')
+        now = 2_000_000
+        staged = []
+        for i in range(15):
+            data = ('protected-row-%02d' % i).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            meta = self._metadata(digest, expected=('%040x' % (i + 1)), size=len(data))
+            store.stage_bootstrap_artifact('actor', digest, data, meta,
+                protected=set(), now=now)
+            staged.append(digest)
+        orphan = b'protected-metadata-less-orphan'
+        orphan_digest = hashlib.sha256(orphan).hexdigest()
+        orphan_path = store.artifacts / (orphan_digest + '.bundle')
+        orphan_path.write_bytes(orphan)
+        os.utime(orphan_path, (now, now))
+        protected = set(staged) | {orphan_digest}
+        extra = b'quota-probe'
+        extra_digest = hashlib.sha256(extra).hexdigest()
+        extra_meta = self._metadata(extra_digest, expected='f' * 40, size=len(extra))
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED'):
+            store.stage_bootstrap_artifact('actor', extra_digest, extra,
+                extra_meta, protected=protected,
+                now=now + BOOTSTRAP_ARTIFACT_TTL_SECONDS + 1)
+        self.assertEqual(orphan_path.read_bytes(), orphan)
+        self.assertFalse((store.artifacts / (extra_digest + '.bundle')).exists())
+        for digest in staged:
+            self.assertTrue((store.artifacts / (digest + '.bundle')).is_file())
+        with store.db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM artifacts').fetchone()[0],
+                             15)
+
+    def test_store_metadata_file_inconsistency_preserves_evidence_and_fails_closed(self):
+        store = Store(self.root / 'store-inconsistent')
+        now = 2_100_000
+        first = b'first-consistent'
+        first_digest = hashlib.sha256(first).hexdigest()
+        second = b'second-consistent'
+        second_digest = hashlib.sha256(second).hexdigest()
+        for data, digest, expected in (
+                (first, first_digest, '1' * 40),
+                (second, second_digest, '2' * 40)):
+            store.stage_bootstrap_artifact('actor', digest, data,
+                self._metadata(digest, expected=expected, size=len(data)),
+                protected={first_digest, second_digest}, now=now)
+        first_path = store.artifacts / (first_digest + '.bundle')
+        second_path = store.artifacts / (second_digest + '.bundle')
+        first_path.unlink()
+        probe = b'inconsistent-probe'
+        probe_digest = hashlib.sha256(probe).hexdigest()
+        with self.assertRaisesRegex(Denied, 'WORKFLOW_ARTIFACT_INVALID'):
+            store.stage_bootstrap_artifact('actor', probe_digest, probe,
+                self._metadata(probe_digest, expected='3' * 40, size=len(probe)),
+                protected=set(), now=now + BOOTSTRAP_ARTIFACT_TTL_SECONDS + 1)
+        self.assertFalse(first_path.exists())
+        self.assertEqual(second_path.read_bytes(), second)
+        with store.db() as db:
+            self.assertEqual(
+                {r[0] for r in db.execute('SELECT digest FROM artifacts')},
+                {first_digest, second_digest})
+        # A non-target corrupt orphan is evidence, not a reclaim candidate.
+        corrupt_store = Store(self.root / 'store-corrupt-orphan')
+        corrupt = b'not-the-digest-bytes'
+        corrupt_digest = hashlib.sha256(b'expected-corrupt-content').hexdigest()
+        corrupt_path = corrupt_store.artifacts / (corrupt_digest + '.bundle')
+        corrupt_path.write_bytes(corrupt)
+        os.utime(corrupt_path, (now, now))
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ARTIFACT_CHANGED'):
+            corrupt_store.stage_bootstrap_artifact('actor', probe_digest, probe,
+                self._metadata(probe_digest, expected='3' * 40, size=len(probe)),
+                protected=set(), now=now + BOOTSTRAP_ARTIFACT_TTL_SECONDS + 1)
+        self.assertEqual(corrupt_path.read_bytes(), corrupt)
+        self.assertFalse((corrupt_store.artifacts / (probe_digest + '.bundle')).exists())
+
+    def test_store_crash_orphan_accounting_fails_closed_until_ttl_reclaim(self):
+        store = Store(self.root / 'store-crash')
+        now = 2_200_000
+        staged = []
+        for i in range(15):
+            data = ('crash-staged-%02d' % i).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            store.stage_bootstrap_artifact('actor', digest, data,
+                self._metadata(digest, expected=('%040x' % (i + 1)), size=len(data)),
+                protected=set(), now=now)
+            staged.append((digest, data))
+        orphan = b'crash-between-file-and-row'
+        orphan_digest = hashlib.sha256(orphan).hexdigest()
+        orphan_path = store.artifacts / (orphan_digest + '.bundle')
+        orphan_path.write_bytes(orphan)
+        os.utime(orphan_path, (now, now))
+        extra = b'after-crash-new'
+        extra_digest = hashlib.sha256(extra).hexdigest()
+        extra_meta = self._metadata(extra_digest, expected='9' * 40, size=len(extra))
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED'):
+            store.stage_bootstrap_artifact('actor', extra_digest, extra,
+                extra_meta, protected=set(), now=now)
+        self.assertEqual(orphan_path.read_bytes(), orphan)
+        protected = {digest for digest, _ in staged[:14]}
+        result = store.stage_bootstrap_artifact('actor', extra_digest, extra,
+            extra_meta, protected=protected,
+            now=now + BOOTSTRAP_ARTIFACT_TTL_SECONDS + 1)
+        self.assertEqual(result['artifactSha256'], extra_digest)
+        self.assertFalse(orphan_path.exists())
+        self.assertFalse((store.artifacts / (staged[14][0] + '.bundle')).exists())
+        for digest, _ in staged[:14]:
+            self.assertTrue((store.artifacts / (digest + '.bundle')).is_file())
+
     def test_store_bootstrap_byte_quota_is_finite(self):
         store = Store(self.root / 'store-bytes')
         with patch('fortis_approvals.workflow.store.BOOTSTRAP_ARTIFACT_BYTES_LIMIT', 10):
@@ -455,6 +569,85 @@ class BootstrapUnitTests(unittest.TestCase):
         self.assertEqual(policy_core._policy(ACTOR, req), 'DENY')
         self.assertEqual(policy_core._policy(ACTOR, {**req, 'target': 'other'}), 'ASK')
 
+    def test_exact_and_legacy_deny_apply_to_canonical_bootstrap_identity(self):
+        from fortis_approvals.extensions.owner_policy_local_core_phase6c import LocalDenyCore
+        from fortis_approvals.extensions.owner_policy_local_deny_apply_phase6c1 import OwnerLocalDenyApply
+        legacy_branch = 'fortis-e2e/11111111-1111-4111-8111-111111111111-approve'
+        config = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch=legacy_branch, ci_reads=True, native_worktree=True,
+            required_workflows=(1,), dynamic_repositories=True,
+            bootstrap_main=True)
+        auth = Authenticator({'machine': ACTOR})
+        owner = HTTPFixtureWebAuthn()
+        owner.origin = 'http://localhost:18990'
+        class RepoTransport:
+            def request(self, method, path, *, params=None, body=None,
+                        expected_statuses=(200,), allow_not_found=False):
+                if method == 'GET' and path.startswith('/repos/PilotOwner/'):
+                    return dict(id=7001, name='sandbox',
+                        full_name='PilotOwner/sandbox', private=True,
+                        default_branch='main', archived=False, disabled=False,
+                        html_url='https://github.com/PilotOwner/sandbox',
+                        pushed_at=None)
+                raise AssertionError((method, path))
+        payload = dict(requestId=str(uuid.uuid4()), service='github',
+            operation='bootstrap_main', target='Sandbox',
+            params=dict(expectedMainSha='a' * 40,
+                artifactSha256='b' * 64, repositoryId=7001),
+            expectedVersion=0, reason='Case variant exact/legacy deny probe')
+        core = UnifiedPolicyCore(self.root / 'exact-deny.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK',
+                (ACTOR, 'github', 'bootstrap_main', 'sandbox'): 'DENY'},
+            authenticator=auth, owner_verifier=owner, policy_version='exact-test')
+        core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        adapter = NativeGitHubAdapter(RepoTransport(), config=config,
+            root=self.root / 'exact-adapter', actor=ACTOR, backend=None,
+            store=None, observation_core=core)
+        core.adapters['github'] = adapter
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            core.submit(ACTOR, payload)
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            adapter.stage_bootstrap_main('Sandbox', 'a' * 40, b'x')
+        with core._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
+        # V1 legacy exact DENY for the canonical repository also denies a
+        # case/alias target that would otherwise match only actor ASK.
+        legacy_path = self.root / 'legacy-deny.sqlite'
+        legacy = LocalDenyCore(legacy_path, adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='legacy-test')
+        apply = OwnerLocalDenyApply(legacy, owner, source_digest=SOURCE,
+            credential_generation_digest=CREDS, runtime_sonar_only=False)
+        candidate = dict(actor=ACTOR, provider='github',
+            operation='bootstrap_main', target='sandbox',
+            expectedConfiguredScope='actor', expectedConfiguredPolicy='ASK',
+            expectedPolicyVersion=legacy.policy_version, expectedRevision=0,
+            reasonCode='OWNER_DENY_EXACT')
+        begun = apply.begin_deny(owner._session, owner._csrf, candidate)
+        apply.finish_deny(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        legacy_core = UnifiedPolicyCore(legacy_path,
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='legacy-v2')
+        legacy_core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        legacy_adapter = NativeGitHubAdapter(RepoTransport(), config=config,
+            root=self.root / 'legacy-adapter', actor=ACTOR, backend=None,
+            store=None, observation_core=legacy_core)
+        legacy_core.adapters['github'] = legacy_adapter
+        self.assertEqual(legacy_core._policy(ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'DENY')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            legacy_core.submit(ACTOR, payload)
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            legacy_adapter.stage_bootstrap_main('Sandbox', 'a' * 40, b'x')
+        with legacy_core._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
 
 class BootstrapTLSIntegrationTests(unittest.TestCase):
     login = m1.PilotTLSWebAuthnTests.login
@@ -518,6 +711,17 @@ class BootstrapTLSIntegrationTests(unittest.TestCase):
 
     def store(self):
         return self.app().store
+
+    def _stock_native_git_layout(self):
+        # This offline fixture replaces the real in-state Git backend with a
+        # local remote; add the stock empty runner layout release helpers expect.
+        native = self.root / 'private' / 'native-git'
+        gitdir = native / 'git'; runner = gitdir / 'runner'
+        for directory in (gitdir, runner, runner / 'home', runner / 'empty-hooks'):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            directory.chmod(0o700)
+        empty_config = runner / 'empty.config'
+        empty_config.write_bytes(b''); empty_config.chmod(0o600)
 
     def ask(self, request_id=None, reason='Offline real Git bootstrap test'):
         ident = request_id or str(uuid.uuid4())
@@ -613,6 +817,32 @@ class BootstrapTLSIntegrationTests(unittest.TestCase):
         self.assertEqual(created['state'], 'EXECUTED')
         self.assertTrue((self.fixture.worktrees / 'post-bootstrap-check').is_dir())
         self.assertFalse((self.fixture.root / 'HELPER_RAN').exists())
+        # Release/restore clone preserves exact confirmed bootstrap attempt,
+        # original receipt row, request history and protected bundle bytes.
+        from fortis_approvals.deploy import github_pilot_helpers as helpers
+        self._stock_native_git_layout()
+        identity = {'uid': os.geteuid(), 'gid': os.getegid()}
+        before_state = helpers.inspect_state(self.root, github=True, native=True,
+                                             **identity)
+        restore = Path(tempfile.mkdtemp(prefix='bootstrap-confirmed-restore-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(restore, ignore_errors=True))
+        restored = helpers.clone_state(self.root, restore, github=True,
+                                       native=True, **identity)
+        self.assertEqual(restored, before_state)
+        artifact = self.store().artifacts / (receipt['artifactSha256'] + '.bundle')
+        self.assertEqual(
+            (restore / 'private' / 'native-git' / 'artifacts' /
+             (receipt['artifactSha256'] + '.bundle')).read_bytes(),
+            artifact.read_bytes())
+        with sqlite3.connect(restore / 'private' / 'github-receipts.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT result FROM receipts WHERE request_id=?', (ident,)).fetchone()[0],
+                json.dumps(receipt, sort_keys=True, ensure_ascii=False, separators=(',', ':')))
+            self.assertEqual(db.execute(
+                'SELECT phase,repository_id,expected_main_sha,artifact_sha256 '
+                'FROM bootstrap_attempts WHERE request_id=?', (ident,)).fetchone(),
+                ('CONFIRMED', self.api.repo_id, self.fixture.expected,
+                 receipt['artifactSha256']))
 
     def test_existing_branch_or_tag_refs_denied_before_artifact_or_pending(self):
         adapter = self.adapter()
@@ -857,18 +1087,185 @@ class BootstrapTLSIntegrationTests(unittest.TestCase):
         with patch.object(self.fixture.backend.git, 'run', side_effect=racing_run):
             code, row, _ = self.decide(ident, 'approve')
         self.assertEqual(row['state'], 'UNCERTAIN')
-        # Simulate owner administrative closure without inventing a safe reset:
-        # unresolved attempt journal remains and blocks any new bootstrap.
-        with self.core._db() as db:
-            db.execute("UPDATE requests SET state='CLOSED_UNCONFIRMED' WHERE id=?",
-                       (ident,))
-        with self.assertRaises(Denied):
-            self.ask()
-        self.assertEqual(self.fixture.backend.pushes, 1)
+        # Owner administrative closure goes through the real authenticated
+        # Owner Portal route/session, never direct SQLite editing. It does
+        # not create a receipt or reset/delete the unresolved attempt journal.
+        code, unresolved, _ = self.owner_call('/v1/owner/unresolved')
+        self.assertEqual(code, 200)
+        owned = next(x for x in unresolved['items'] if x['requestId'] == ident)
+        code, closed, _ = self.owner_call('/v1/owner/incidents/close/simple',
+            {'requestId': ident, 'fingerprint': owned['fingerprint']})
+        self.assertEqual((code, closed['state']), (200, 'CLOSED_UNCONFIRMED'))
+        self.assertIsNone(closed['result'])
+        self.assertIsNone(self.adapter().receipt(ident))
+        self.assertEqual(closed['incidentClosure']['owner'], self.portal.auth.owner)
+        self.assertEqual(closed['incidentClosure']['outcome'], 'UNCONFIRMED')
+        self.assertFalse(closed['incidentClosure']['remoteEffectVerified'])
+        self.assertEqual(self.core.owner_unresolved()['total'], 0)
         with self.adapter()._db() as db:
             self.assertEqual(db.execute(
                 'SELECT phase FROM bootstrap_attempts WHERE request_id=?',
                 (ident,)).fetchone()[0], 'PUSH_STARTED')
+        details = self.flow.details(ident)
+        self.assertEqual(details['bootstrapAttempt'], dict(
+            phase='PUSH_STARTED', repository='sandbox',
+            repositoryId=self.api.repo_id, expectedMainSha=self.fixture.expected,
+            artifactSha256=details['bootstrapAttempt']['artifactSha256'],
+            startedAt=details['bootstrapAttempt']['startedAt'], confirmedAt=None))
+        self.assertEqual(details['bootstrapAttempt']['artifactSha256'],
+                         self.core._read(ident)['request']['params']['artifactSha256'])
+        digest = self.core._read(ident)['request']['params']['artifactSha256']
+        protected = self.store().artifacts / (digest + '.bundle')
+        self.assertTrue(protected.is_file())
+        before = protected.read_bytes()
+        # Closure remains fail-closed: same/alias/case/different digest and
+        # other request IDs cannot bypass the verified repositoryId.
+        with self.assertRaises(Denied):
+            self.ask()
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED'):
+            self.core.submit(m1.ACTOR, dict(
+                requestId=str(uuid.uuid4()), service='github',
+                operation='bootstrap_main', target='Sandbox',
+                params=dict(expectedMainSha=self.fixture.expected,
+                    artifactSha256='b' * 64, repositoryId=self.api.repo_id),
+                expectedVersion=0, reason='Case-variant unresolved attempt probe'))
+        self.assertEqual(protected.read_bytes(), before)
+        self.assertEqual(self.fixture.backend.pushes, 1)
+        # Existing release/restore helper preserves github-receipts.sqlite
+        # (including bootstrap_attempts), request/audit history, and artifact.
+        from fortis_approvals.deploy import github_pilot_helpers as helpers
+        self._stock_native_git_layout()
+        orphan = b'release-preserved-metadata-less-orphan'
+        orphan_digest = hashlib.sha256(orphan).hexdigest()
+        orphan_path = self.store().artifacts / (orphan_digest + '.bundle')
+        orphan_path.write_bytes(orphan); orphan_path.chmod(0o600)
+        identity = {'uid': os.geteuid(), 'gid': os.getegid()}
+        receipt = helpers.inspect_state(self.root, github=True, native=True,
+                                        **identity)
+        restore = Path(tempfile.mkdtemp(prefix='bootstrap-restore-'))
+        self.addCleanup(lambda: __import__('shutil').rmtree(restore, ignore_errors=True))
+        restored = helpers.clone_state(self.root, restore, github=True,
+                                       native=True, **identity)
+        self.assertEqual(restored, receipt)
+        self.assertEqual(
+            (restore / 'private' / 'github-receipts.sqlite').read_bytes(),
+            (self.root / 'private' / 'github-receipts.sqlite').read_bytes())
+        self.assertEqual(
+            (restore / 'private' / 'native-git' / 'artifacts' /
+             (digest + '.bundle')).read_bytes(), before)
+        self.assertEqual(
+            (restore / 'private' / 'native-git' / 'artifacts' /
+             (orphan_digest + '.bundle')).read_bytes(), orphan)
+        with sqlite3.connect(restore / 'private' / 'github-receipts.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT phase,repository_id,expected_main_sha,artifact_sha256 '
+                'FROM bootstrap_attempts WHERE request_id=?', (ident,)).fetchone(),
+                ('PUSH_STARTED', self.api.repo_id, self.fixture.expected, digest))
+            self.assertIsNone(db.execute(
+                'SELECT result FROM receipts WHERE request_id=?', (ident,)).fetchone())
+
+    def test_repository_id_binding_blocks_case_alias_rename_and_different_digest(self):
+        ident, reply = self.ask()
+        self.assertEqual(reply['state'], 'PENDING')
+        digest = self.core._read(ident)['request']['params']['artifactSha256']
+        data = self.worker.bootstrap_package(
+            'sandbox', self.fixture.expected, str(uuid.uuid4()), 'Alias guard fixture')
+        adapter = self.adapter()
+        stage_before = sorted(p.name for p in self.store().artifacts.iterdir())
+        for target in ('Sandbox', 'renamed'):
+            if target == 'renamed':
+                self.api.full_name = 'PilotOwner/renamed'
+                self.api.repo_slug = 'renamed'
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(Denied,
+                        'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED'):
+                    self.core.submit(m1.ACTOR, dict(
+                        requestId=str(uuid.uuid4()), service='github',
+                        operation='bootstrap_main', target=target,
+                        params=dict(expectedMainSha=self.fixture.expected,
+                            artifactSha256='c' * 64,
+                            repositoryId=self.api.repo_id),
+                        expectedVersion=0,
+                        reason='Different digest repository identity probe'))
+                with self.assertRaisesRegex(Denied,
+                        'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED'):
+                    adapter.stage_bootstrap_main(target,
+                        self.fixture.expected, data)
+                self.assertEqual(sorted(p.name for p in
+                    self.store().artifacts.iterdir()), stage_before)
+        # The durable PUSH_STARTED writer itself also binds to repository_id,
+        # not the caller's target spelling/alias.
+        self.api.full_name = 'PilotOwner/sandbox'
+        self.api.repo_slug = 'sandbox'
+        fake = dict(requestId=str(uuid.uuid4()), target='Sandbox',
+            params=dict(expectedMainSha=self.fixture.expected,
+                artifactSha256=digest, repositoryId=self.api.repo_id))
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED'):
+            adapter._start_bootstrap_attempt(fake, {}, {})
+        with adapter._db() as db:
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM bootstrap_attempts WHERE request_id=?',
+                (fake['requestId'],)).fetchone())
+        self.assertEqual(self.fixture.backend.pushes, 0)
+        self.assertEqual(self.api.posts, 0)
+
+    def test_marker_commit_lost_ack_fails_closed_without_push_or_stale(self):
+        ident, reply = self.ask()
+        self.assertEqual(reply['state'], 'PENDING')
+        self.login()
+        adapter = self.adapter()
+        original = adapter._start_bootstrap_attempt
+        calls = {'n': 0}
+        def committed_then_lost_ack(request, preview, row):
+            original(request, preview, row)
+            calls['n'] += 1
+            raise RuntimeError('OFFLINE_MARKER_ACK_LOST')
+        with patch.object(adapter, '_start_bootstrap_attempt',
+                          side_effect=committed_then_lost_ack):
+            code, row, _ = self.decide(ident, 'approve')
+        self.assertEqual((code, row['state']), (200, 'UNCERTAIN'))
+        self.assertEqual(calls['n'], 1)
+        self.assertEqual(self.fixture.backend.pushes, 0)
+        self.assertIsNone(adapter.receipt(ident))
+        with adapter._db() as db:
+            self.assertEqual(db.execute(
+                'SELECT phase FROM bootstrap_attempts WHERE request_id=?',
+                (ident,)).fetchone()[0], 'PUSH_STARTED')
+        self.assertEqual(self.flow.result(ident, reconcile=True)['state'],
+                         'UNCERTAIN')
+        with self.assertRaises(Denied):
+            self.ask()
+        self.assertEqual(self.fixture.backend.pushes, 0)
+
+    def test_marker_write_unreliable_without_row_fails_closed_and_blocks(self):
+        ident, reply = self.ask()
+        self.assertEqual(reply['state'], 'PENDING')
+        self.login()
+        adapter = self.adapter()
+        with patch.object(adapter, '_start_bootstrap_attempt',
+                          side_effect=RuntimeError('OFFLINE_MARKER_WRITE_UNKNOWN')):
+            code, row, _ = self.decide(ident, 'approve')
+        self.assertEqual((code, row['state']), (200, 'UNCERTAIN'))
+        self.assertEqual(self.fixture.backend.pushes, 0)
+        self.assertIsNone(adapter.receipt(ident))
+        with adapter._db() as db:
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM bootstrap_attempts WHERE request_id=?',
+                (ident,)).fetchone())
+        self.assertEqual(self.flow.result(ident, reconcile=True)['state'],
+                         'UNCERTAIN')
+        # The unresolved Core request retains repositoryId binding and blocks
+        # even alias/case variants and a different artifact digest.
+        with self.assertRaisesRegex(Denied, 'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED'):
+            self.core.submit(m1.ACTOR, dict(
+                requestId=str(uuid.uuid4()), service='github',
+                operation='bootstrap_main', target='Sandbox',
+                params=dict(expectedMainSha=self.fixture.expected,
+                    artifactSha256='d' * 64,
+                    repositoryId=self.api.repo_id),
+                expectedVersion=0,
+                reason='Unreliable marker request identity probe'))
+        self.assertEqual(self.fixture.backend.pushes, 0)
 
     def test_two_concurrent_bootstrap_admissions_serialize_to_one_pending(self):
         data = self.worker.bootstrap_package(
@@ -991,6 +1388,263 @@ class BootstrapTLSIntegrationTests(unittest.TestCase):
                 params=dict(expectedMainSha=self.fixture.expected,
                     artifactSha256=digest, repositoryId=uploaded['repositoryId']),
                 expectedVersion=0, reason='Second concurrent admission fixture'))
+
+
+class BootstrapPolicyTransitionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='bootstrap-policy-transition-')
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.owner = HTTPFixtureWebAuthn()
+        self.owner.origin = 'http://localhost:19203'
+        self.sonar = m1.ReadAndProposalFakeSonar()
+        self.grant = 'R7-SOURCE-TEST-GRANT-00000000000000000001'
+        legacy = 'fortis-e2e/11111111-1111-4111-8111-111111111111-approve'
+        self.config_disabled = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch=legacy, ci_reads=True, native_worktree=True,
+            required_workflows=(101,), dynamic_repositories=True,
+            bootstrap_main=False)
+        self.config_enabled = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch=legacy, ci_reads=True, native_worktree=True,
+            required_workflows=(101,), dynamic_repositories=True,
+            bootstrap_main=True)
+        class Transport:
+            def request(self, *args, **kwargs):
+                raise AssertionError('UPSTREAM_MUST_NOT_BE_CALLED_DURING_BUILD')
+        self.transport = Transport()
+
+    def build(self, state, config, opt_in):
+        from fortis_approvals.r7_unified_candidate import build_r7_unified_candidate
+        with patch('fortis_approvals.r7_unified_candidate.IncidentOwnerWebAuthn',
+                   return_value=self.owner):
+            return build_r7_unified_candidate(state=state,
+                owner_origin='http://localhost:19203',
+                ingress_host='host.docker.internal:19204',
+                ingress_grant=self.grant, sonar_transport=self.sonar,
+                organizations=('acme',), project_keys=('acme_project',),
+                github_pilot=config, github_transport=self.transport,
+                unified_policy_source_opt_in=opt_in)
+
+    def test_bootstrap_transition_preserves_history_denies_grants_and_rollout(self):
+        from fortis_approvals.deploy.github_pilot_helpers import _local_policy_receipt
+        from fortis_approvals.extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn
+        from fortis_approvals.extensions.runtime import ExtensionConfig
+        from fortis_approvals.r7_unified_server import _owner_release_unified_policy
+
+        cfg = ExtensionConfig({'schemaVersion': 1, 'providers': {},
+            'ownerPolicyEditor': 'UNIFIED_V2',
+            'ownerPolicyAuthorityUpgrade': 'OWNER_BOOTSTRAP_MAIN_V1'})
+        option = _owner_release_unified_policy(cfg, str(uuid.uuid4()),
+            lambda: CREDS)
+        self.assertTrue(option.allow_bootstrap_main_policy_upgrade)
+        with self.assertRaises(Denied):
+            ExtensionConfig({'schemaVersion': 1, 'providers': {},
+                'ownerPolicyAuthorityUpgrade': 'OWNER_BOOTSTRAP_MAIN_V1'})
+
+        state = self.root / 'state'; state.mkdir(mode=0o700)
+        opt_disabled = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS)
+        core, owner, portal, ingress = self.build(state,
+            self.config_disabled, opt_disabled)
+        self.assertIs(type(core), UnifiedPolicyCore)
+        old_authority = core.authority.sha
+        # Historical V2 owner edit/DENY decision on another method.
+        with core._db() as db:
+            rev, _, _ = core._snapshot(db)
+        candidate = dict(actor=m1.ACTOR, provider='github',
+            operation='mark_pr_ready', scope='exact', target='sandbox',
+            expectedPolicy='ASK', desiredPolicy='DENY',
+            expectedRevision=rev,
+            expectedPolicyVersion=core.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = portal.editor.begin(owner._session, owner._csrf, candidate)
+        portal.editor.finish(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            old_meta = db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall()
+            old_rules = db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall()
+            old_events = db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall()
+            old_receipt = _local_policy_receipt(db)
+        self.assertEqual(old_meta[0][1], old_authority)
+        self.assertEqual(old_meta[0][0], 1)
+        # Disabled rollout of the same source/config leaves authority,
+        # historical events/DENY and grants byte-for-byte unchanged.
+        disabled_again, _, _, disabled_ingress = self.build(state,
+            self.config_disabled, opt_disabled)
+        self.assertEqual(disabled_again.authority.sha, old_authority)
+        self.assertEqual(disabled_again._policy(m1.ACTOR, dict(service='github',
+            operation='mark_pr_ready', target='sandbox')), 'DENY')
+        self.assertEqual(disabled_again._policy(m1.ACTOR, dict(service='github',
+            operation='create_pull_request', target='sandbox')), 'ALLOW')
+        self.assertEqual(disabled_again._policy(m1.ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'DENY')
+        with self.assertRaises(Denied):
+            disabled_again.authority.admitted(
+                (m1.ACTOR, 'github', 'bootstrap_main'))
+        self.assertNotIn('githubBootstrapMain',
+            disabled_ingress._dispatch('/v1/workspace/capabilities', {},
+                self.grant, m1.ACTOR))
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), old_meta)
+            self.assertEqual(db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall(), old_rules)
+            self.assertEqual(db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall(),
+                old_events)
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='owner_local_policy_v2_authority_epochs'").fetchone())
+
+        # Enabled transition adds only bootstrap_main authority and appends
+        # one monotone epoch; it never resets/rewrites prior history.
+        opt_enabled = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_bootstrap_main_policy_upgrade=True)
+        migrated, _, migrated_portal, migrated_ingress = self.build(state,
+            self.config_enabled, opt_enabled)
+        new_authority = migrated.authority.sha
+        self.assertNotEqual(new_authority, old_authority)
+        self.assertEqual(migrated.authority.choices[
+            (m1.ACTOR, 'github', 'bootstrap_main')], {'DENY', 'ASK'})
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'ASK')
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='mark_pr_ready', target='sandbox')), 'DENY')
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='create_pull_request', target='sandbox')), 'ALLOW')
+        self.assertIn('githubBootstrapMain', migrated_ingress._dispatch(
+            '/v1/workspace/capabilities', {}, self.grant, m1.ACTOR))
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            meta = db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall()
+            epochs = db.execute(
+                'SELECT id,through_revision,old_authority,new_authority,old_choices '
+                'FROM owner_local_policy_v2_authority_epochs ORDER BY id').fetchall()
+            self.assertEqual(meta[0][0], old_meta[0][0])
+            self.assertEqual(meta[0][1], new_authority)
+            self.assertEqual(meta[0][2], old_meta[0][2])
+            self.assertEqual(len(epochs), 1)
+            self.assertEqual(epochs[0][:4],
+                (1, old_meta[0][0], old_authority, new_authority))
+            self.assertEqual(db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall(), old_rules)
+            self.assertEqual(db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall(),
+                old_events)
+            self.assertEqual(_local_policy_receipt(db)['revision'],
+                             old_receipt['revision'])
+        rows = migrated_portal.editor.inventory()['operations']
+        bootstrap_row = next(r for r in rows if r['actor'] == m1.ACTOR and
+            (r['provider'], r['operation']) == ('github', 'bootstrap_main') and
+            r['scope'] == 'actor')
+        self.assertEqual(bootstrap_row['editablePolicies'], ['ASK', 'DENY'])
+        self.assertNotIn('ALLOW', bootstrap_row['editablePolicies'])
+        # Restart on the migrated authority adds no second epoch and keeps
+        # all history effective.
+        restarted, _, _, _ = self.build(state, self.config_enabled, opt_enabled)
+        self.assertEqual(restarted.authority.sha, new_authority)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM owner_local_policy_v2_authority_epochs'
+            ).fetchone()[0], 1)
+        # Rollback to the disabled gate against migrated state fails closed
+        # without resetting or rewriting authority.
+        with self.assertRaises(Denied):
+            self.build(state, self.config_disabled, opt_disabled)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), meta)
+        # An isolated state copy can start disabled/rollback? Disabled
+        # fails closed, while enabled restart preserves exact epochs/history.
+        copied_state = self.root / 'state-copy'
+        __import__('shutil').copytree(state, copied_state)
+        copied, _, _, _ = self.build(copied_state, self.config_enabled, opt_enabled)
+        self.assertEqual(copied.authority.sha, new_authority)
+        with sqlite3.connect(copied_state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), meta)
+            self.assertEqual(db.execute(
+                'SELECT id,through_revision,old_authority,new_authority,old_choices '
+                'FROM owner_local_policy_v2_authority_epochs').fetchall(), epochs)
+        with self.assertRaises(Denied):
+            self.build(copied_state, self.config_disabled, opt_disabled)
+
+    def test_bootstrap_transition_preserves_prior_authority_epochs_and_rules(self):
+        from fortis_approvals.extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn
+        state = self.root / 'epoch-state'; state.mkdir(mode=0o700)
+        plain = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS)
+        core, owner, portal, _ = self.build(state, self.config_disabled, plain)
+        with core._db() as db:
+            rev, _, _ = core._snapshot(db)
+        candidate = dict(actor=m1.ACTOR, provider='github',
+            operation='mark_pr_ready', scope='exact', target='sandbox',
+            expectedPolicy='ASK', desiredPolicy='DENY',
+            expectedRevision=rev, expectedPolicyVersion=core.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = portal.editor.begin(owner._session, owner._csrf, candidate)
+        portal.editor.finish(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            old_rules = db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall()
+            old_events = db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall()
+        labels_only = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_label_policy_upgrade=True)
+        label_core, _, _, _ = self.build(state, self.config_disabled,
+            labels_only)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            first_epoch = db.execute(
+                'SELECT * FROM owner_local_policy_v2_authority_epochs '
+                'ORDER BY id').fetchall()
+            self.assertEqual(len(first_epoch), 1)
+            self.assertEqual(first_epoch[0][1], 1)
+        self.assertNotEqual(label_core.authority.sha, core.authority.sha)
+        bootstrap_labels = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_label_policy_upgrade=True,
+            allow_bootstrap_main_policy_upgrade=True)
+        migrated, _, _, _ = self.build(state, self.config_enabled,
+            bootstrap_labels)
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='mark_pr_ready', target='sandbox')), 'DENY')
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'ASK')
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            epochs = db.execute(
+                'SELECT * FROM owner_local_policy_v2_authority_epochs '
+                'ORDER BY id').fetchall()
+            self.assertEqual(len(epochs), 2)
+            self.assertEqual(epochs[0], first_epoch[0])
+            self.assertEqual(epochs[1][1], 1)
+            self.assertEqual(epochs[1][2], label_core.authority.sha)
+            self.assertEqual(epochs[1][3], migrated.authority.sha)
+            self.assertEqual(db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall(), old_rules)
+            self.assertEqual(db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall(),
+                old_events)
+        restarted, _, _, _ = self.build(state, self.config_enabled,
+            bootstrap_labels)
+        self.assertEqual(restarted.authority.sha, migrated.authority.sha)
+        self.assertEqual(restarted._policy(m1.ACTOR, dict(service='github',
+            operation='mark_pr_ready', target='sandbox')), 'DENY')
 
 
 class BootstrapGateDisabledTests(unittest.TestCase):

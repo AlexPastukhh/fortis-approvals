@@ -107,6 +107,11 @@ class ReleaseOptInSourceTests(unittest.TestCase):
         self.assertIn('PILOT_BOOTSTRAP_MAIN_CONFIG_INVALID',self.helper)
         self.assertIn('GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED',
             (ROOT/'fortis_approvals/extensions/owner_policy_engine_v2.py').read_text())
+        self.assertIn('OWNER_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/extensions/runtime.py').read_text())
+        self.assertIn('OWNER_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/r7_unified_server.py').read_text())
+        self.assertTrue((ROOT/'docs/GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md').is_file())
         self.assertNotIn('bootstrap_main', (ROOT/'fortis_approvals/workflow/intents.py').read_text().split('GITHUB_COMMANDS = ',1)[1].split(')',1)[0])
 
     def test_selftest_and_primary_promotion_are_separate(self):

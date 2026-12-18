@@ -335,18 +335,23 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    staging отклоняется до чтения bundle.
 2. **Hard-ASK:** policy choices для `('github','bootstrap_main')` только
    `{DENY, ASK}` (включая owner policy editor и all-methods mode); ALLOW
-   отклоняется/недостижим, legacy exact DENY сохраняется, `inner_policy`
+   отклоняется/недостижим, exact/legacy DENY применяется к verified
+   canonical repository slug (не обходится case/alias/rename), `inner_policy`
    не превращает ASK в ALLOW, `portal.strong_operations` требует свежий
    Owner Portal WebAuthn. PENDING/APPROVED/DISPATCHED/UNCERTAIN — [UC-GW-009](incidents.md#uc-gw-009);
    машинный AI не вызывает owner routes.
-3. **Preconditions:** target — owner repo с exact slug; live GitHub info
-   даёт immutable `repositoryId`, `full_name`, `private=true`, `archived=false`,
-   `disabled=false`, `default_branch='main'`. Remote не содержит ни одной
-   branch или tag ref (`ls-remote --heads --tags` пуст, REST main ref 404).
-   Локальный primary clean на `main` с exact `expectedMainSha`; owner
-   отдельно проверяет privacy/secret находки в истории (скан — дополнительное
-   свидетельство, не Gateway enforcement) и решает до approval, принимать
-   историю как есть или отдельно переписывать (операция историю не меняет).
+3. **Preconditions:** target — owner repo; live GitHub info даёт immutable
+   `repositoryId` и canonical `full_name`; проверяются `private=true`,
+   `archived=false`, `disabled=false`, `default_branch='main'`. Remote не
+   содержит ни одной branch или tag ref (`ls-remote --heads --tags` пуст,
+   REST main ref 404). Блокировка active/unresolved повторов привязана к
+   verified immutable `repositoryId`: case variant, alias/renamed slug и
+   другой `artifactSha256` не обходят её; проверка действует в staging,
+   Core admission и `PUSH_STARTED` writer. Локальный primary clean на `main`
+   с exact `expectedMainSha`; owner отдельно проверяет privacy/secret находки
+   в истории (скан — дополнительное свидетельство, не Gateway enforcement) и
+   решает до approval, принимать историю как есть или отдельно переписывать
+   (операция историю не меняет).
 4. **Staging:** Repo helper `WorkflowClient.bootstrap_main` упаковывает
    `refs/heads/main` в bundle через Worker journal и загружает
    `/v1/git/bootstrap-artifact` (`{repository, expectedMainSha, bundle}`);
@@ -356,42 +361,62 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    `Store.artifacts` (`kind=bootstrap_main`) с `artifact_lock`, квотой
    16 artifacts / 128 MiB и lazy reclaim TTL 24h; учитываются
    orphan/unsubmitted файлы, прерывание file→SQLite не обходит квоту;
+   protected metadata-less orphan с digest active/unresolved request/attempt
+   сохраняется и считается в quota; metadata/file inconsistency (missing/
+   corrupt/mismatch) fail-closed с сохранением evidence до ручного разбора;
    active ASK/UNCERTAIN/CLOSED_UNCONFIRMED/unresolved artifacts не удаляются.
 5. **ASK/исполнение:** typed `bootstrap_main` params exact
    `{expectedMainSha, artifactSha256, repositoryId}`; preview связывает
    immutable ID, repo private/default branch, отсутствие branch/tag refs,
    bundle digest и metadata. До `PUSH_STARTED` drift artifact/repoId/refs/
-   bundle → Core `STALE`, push не начинается. Bundle validation полностью
-   завершается до durable `bootstrap_attempts` `PUSH_STARTED` в существующей
-   `github-receipts.sqlite`; затем один push `expectedMainSha:refs/heads/main`
-   с CAS lease expecting absence, `--no-follow-tags --porcelain`. Strict
-   parser ждёт exact source SHA/destination `refs/heads/main` и new-branch
-   flag `*`; exit 0/`[up to date]` не является подтверждением создания.
-   Receipt `EXECUTED` — только после creation proof + двух readback (Git
-   branches/tags ровно `main=expected` без tags; REST repo identity/private/
-   default branch + main ref exact SHA).
-6. **STOP / UNCERTAIN:** после `PUSH_STARTED` timeout, lost ACK, non-zero,
-   `[up to date]`, lease rejection, readback mismatch/extra ref/смена repoId
-   → `UNCERTAIN` без receipt и без automatic replay. `result/reconcile`
-   возвращает EXECUTED только из exact confirmed receipt. Повторный submit
-   того же repo при `PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED`
-   или unresolved attempt (`PUSH_STARTED` без `CONFIRMED`) →
-   `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`; v1 не имеет reset журнала.
+   bundle → Core `STALE`, push не начинается. Bundle validation и последняя
+   live repo ID/visibility/private/default-branch проверка максимально близко
+   к durable marker завершаются до записи `bootstrap_attempts` `PUSH_STARTED`
+   в существующей `github-receipts.sqlite` (writer проверяет blocking по
+   repositoryId); затем один push `expectedMainSha:refs/heads/main` с CAS
+   lease expecting absence, `--no-follow-tags --porcelain`. Strict parser ждёт
+   exact source SHA/destination `refs/heads/main` и new-branch flag `*`; exit
+   0/`[up to date]` не является подтверждением создания. Receipt `EXECUTED`
+   — только после creation proof + двух readback (Git branches/tags ровно
+   `main=expected` без tags; REST repo identity/private/default branch + main
+   ref exact SHA).
+6. **STOP / UNCERTAIN:** неоднозначный durable marker commit/write или сбой
+   после `PUSH_STARTED` (timeout, lost ACK, non-zero, `[up to date]`, lease
+   rejection, readback mismatch/extra ref/смена repoId) → `UNCERTAIN` без
+   receipt и без automatic replay; никогда не ложный `STALE`.
+   `result/reconcile` возвращает EXECUTED только из exact confirmed receipt.
+   Повторный submit того же verified repositoryId при
+   `PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED` или unresolved
+   attempt (`PUSH_STARTED` без `CONFIRMED`) → `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`;
+   v1 не имеет reset/delete журнала. Owner-only read-only разбор и closure —
+   [owner readback runbook](../GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md) и
+   UC-GW-009; owner closure выполняется существующим Owner Portal route, не
+   SQLite-правкой, и сохраняет attempt journal/receipt/protected artifacts.
 7. **Границы:** атомарно защищено только создание `refs/heads/main`;
    отсутствие других branch/tag, visibility/archived/default branch и
    repository identity проверяются неатомарно, полная защита от конкурентных
-   owner-действий не заявляется; расхождение → `STALE`/`UNCERTAIN`. Нет
-   force/tags/delete/other refs, history rewrite, PR, token scope expansion
-   или Windows runtime changes; owner merge/update/release остаются
-   отдельными действиями. Общий случай нескольких repo не меняет UC-CONT-003;
-   GitHub operations по-прежнему только через typed Gateway.
+   owner-действий не заявляется; расхождение → `STALE`/`UNCERTAIN`.
+   Persisted policy-authority transition bootstrap-disabled → enabled
+   выполняется штатным source-owned predecessor/epoch механизмом с
+   сохранением historical epochs/events/decisions/rules/legacy DENY/other
+   grants; `ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` доступен как
+   owner-reviewed opt-in (`UNIFIED_V2`); disabled rollout и rollback
+   fail-closed проверены на изолированных копиях. Нет force/tags/delete/other
+   refs, history rewrite, PR, token scope expansion или Windows runtime
+   changes; owner merge/update/release остаются отдельными действиями. Общий
+   случай нескольких repo не меняет UC-CONT-003; GitHub operations по-прежнему
+   только через typed Gateway.
 
 **Готово (source vs live):** source contract/tests/UC и `source manifest`
 готовы к review; `SOURCE_READY` не равен `PR_MERGED`, `IMAGE_ACTIVATED` или
 `LIVE_API_VERIFIED`. Live acceptance требует отдельного owner release,
 capabilities `githubBootstrapMain`, owner WebAuthn PENDING/EXECUTED, exact
-receipt/readback и отсутствия незапланированных refs. Технический контракт:
-[github bootstrap contract](../GITHUB-BOOTSTRAP-MAIN-CONTRACT.md).
+receipt/readback и отсутствия незапланированных refs; для существующего
+`UnifiedPolicyCore` — отдельного owner-managed release с authority transition
+без ручного SQLite reset. Технический контракт:
+[github bootstrap contract](../GITHUB-BOOTSTRAP-MAIN-CONTRACT.md); owner
+readback/разбор unresolved `PUSH_STARTED`:
+[GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK](../GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md).
 
 ### Owner-selectable outer policy (future reviewed release, source candidate)
 

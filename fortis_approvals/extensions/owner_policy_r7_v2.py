@@ -18,6 +18,7 @@ class R7UnifiedPolicySourceOptIn:
     allow_label_policy_upgrade: bool = False
     allow_all_method_policy_upgrade: bool = False
     release_handoff_generation: object = None
+    allow_bootstrap_main_policy_upgrade: bool = False
 
     def __post_init__(self):
         if (type(self.source_digest) is not str or
@@ -25,6 +26,7 @@ class R7UnifiedPolicySourceOptIn:
                 not callable(self.credential_generation) or
                 type(self.allow_label_policy_upgrade) is not bool or
                 type(self.allow_all_method_policy_upgrade) is not bool or
+                type(self.allow_bootstrap_main_policy_upgrade) is not bool or
                 (self.release_handoff_generation is not None and
                  not callable(self.release_handoff_generation))):
             raise Denied("R7_UNIFIED_POLICY_IDENTITY_REQUIRED")
@@ -222,6 +224,85 @@ def reviewed_mirror_v1_previous_scope(scope, *, all_methods):
     previous["extensions"]["definitions"]["mirror"]["source"] = (
         _MIRROR_V1_CAPACITY_SOURCE_BEFORE)
     return previous
+
+
+class BootstrapMainAuthorityPredecessor:
+    """Source-derived predecessor for enabling hard-ASK github.bootstrap_main.
+
+    Removes only the new config-gate coordinate/grant/scope field from the
+    reviewed current composition. The old authority digest remains the
+    decisive comparison; arbitrary scope drift, missing/extra grants or
+    non-bootstrap baseline changes are rejected by PolicyAdmission/history.
+    """
+
+    def __init__(self, core, scope, choices, *, all_methods=False):
+        from copy import deepcopy
+        if type(all_methods) is not bool:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        self._scope = deepcopy(scope)
+        self._all_methods = all_methods
+        self._baseline = dict(core.policies)
+        github = self._scope.get('github')
+        if (type(github) is not dict or
+                github.get('bootstrap_main') is not True):
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        removed_baseline = {
+            key: value for key, value in self._baseline.items()
+            if (type(key) is tuple and len(key) >= 3 and
+                key[1:3] == ('github', 'bootstrap_main'))}
+        if (not removed_baseline or
+                any(len(key) != 3 or value != 'ASK'
+                    for key, value in removed_baseline.items())):
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        bootstrap_choices = {
+            key: value for key, value in choices.items()
+            if (type(key) is tuple and len(key) >= 3 and
+                key[1:3] == ('github', 'bootstrap_main'))}
+        if (set(bootstrap_choices) != set(removed_baseline) or
+                any(type(value) not in (set, frozenset, tuple) or
+                    set(value) != {'DENY', 'ASK'}
+                    for value in bootstrap_choices.values())):
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        self._baseline = {
+            key: value for key, value in self._baseline.items()
+            if key not in removed_baseline}
+        self.choices = {
+            key: value for key, value in choices.items()
+            if key not in bootstrap_choices}
+        github.pop('bootstrap_main')
+        grants_found = False
+        for section in ('readGrants', 'writeGrants'):
+            grants = self._scope.get(section)
+            if type(grants) is not dict:
+                raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+            for actor, operations in list(grants.items()):
+                if type(operations) is not list:
+                    raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+                kept = []
+                for operation in operations:
+                    if operation in (('github', 'bootstrap_main'),
+                                     ['github', 'bootstrap_main']):
+                        if section != 'writeGrants':
+                            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+                        grants_found = True
+                    else:
+                        kept.append(operation)
+                if len(kept) != len(operations):
+                    if kept:
+                        grants[actor] = kept
+                    else:
+                        grants.pop(actor)
+        if not grants_found:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+
+    def variants(self):
+        from copy import deepcopy
+        scopes = [deepcopy(self._scope)]
+        old = reviewed_mirror_v1_previous_scope(
+            self._scope, all_methods=self._all_methods)
+        if old is not None:
+            scopes.append(old)
+        return [(scope, dict(self._baseline)) for scope in scopes]
 
 
 # Reviewed Registry provider source transition: #254/#259/#262/#265/#268
