@@ -365,6 +365,15 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    сохраняется и считается в quota; metadata/file inconsistency (missing/
    corrupt/mismatch) fail-closed с сохранением evidence до ручного разбора;
    active ASK/UNCERTAIN/CLOSED_UNCONFIRMED/unresolved artifacts не удаляются.
+   Digest-защита покрывает все Core requests с `params.artifactSha256`
+   (включая обычные native Git `push_commits`), unknown state/malformed ref
+   и `CONFIRMED` без exact receipt fail-closed; metadata-less orphan,
+   на который ссылается terminal/partial/restored request или attempt,
+   передаётся отдельным `protected_orphans` и не удаляется после TTL. Под
+   `artifact_lock` bootstrap rows/orphans хешируются полностью (в пределах
+   quota 16/128 MiB), а task-artifact rows проверяются cheap metadata/size и
+   перепроверяются digest-ом при фактическом использовании, чтобы не читать
+   неограниченный task-volume под lock; новый storage subsystem не создаётся.
 5. **ASK/исполнение:** typed `bootstrap_main` params exact
    `{expectedMainSha, artifactSha256, repositoryId}`; preview связывает
    immutable ID, repo private/default branch, отсутствие branch/tag refs,
@@ -388,7 +397,11 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    Повторный submit того же verified repositoryId при
    `PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED` или unresolved
    attempt (`PUSH_STARTED` без `CONFIRMED`) → `GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED`;
-   v1 не имеет reset/delete журнала. Owner-only read-only разбор и closure —
+   exact/legacy DENY привязан к verified repository identity: owner-created
+   exact DENY, case variants и historical slug после rename с тем же
+   immutable `repositoryId` применяются в staging и Core admission через
+   persisted aliases и authoritative policy sources. v1 не имеет reset/delete
+   журнала. Owner-only read-only разбор и closure —
    [owner readback runbook](../GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md) и
    UC-GW-009; owner closure выполняется существующим Owner Portal route, не
    SQLite-правкой, и сохраняет attempt journal/receipt/protected artifacts.
@@ -399,9 +412,14 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    Persisted policy-authority transition bootstrap-disabled → enabled
    выполняется штатным source-owned predecessor/epoch механизмом с
    сохранением historical epochs/events/decisions/rules/legacy DENY/other
-   grants; `ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` доступен как
-   owner-reviewed opt-in (`UNIFIED_V2`); disabled rollout и rollback
-   fail-closed проверены на изолированных копиях. Нет force/tags/delete/other
+   grants; `ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` обязателен
+   как явный owner-reviewed opt-in для миграции (`allow_bootstrap_main_policy_upgrade=False`
+   fail-closed и оставляет state неизменным), поддержан также для actual
+   reviewed Registry successor composition с `latestPin`/`frozenHandoff` и
+   historical enrollment epochs; combined Registry/functional predecessor
+   strips bootstrap, а protected witnesses/decisions/grants/history и digest
+   verification сохраняются. Disabled rollout и rollback fail-closed
+   проверены на изолированных копиях. Нет force/tags/delete/other
    refs, history rewrite, PR, token scope expansion или Windows runtime
    changes; owner merge/update/release остаются отдельными действиями. Общий
    случай нескольких repo не меняет UC-CONT-003; GitHub operations по-прежнему

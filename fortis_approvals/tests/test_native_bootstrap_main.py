@@ -649,6 +649,330 @@ class BootstrapUnitTests(unittest.TestCase):
             self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
 
 
+    def test_owner_exact_deny_case_rename_and_legacy_survive_repository_identity(self):
+        legacy_branch = 'fortis-e2e/11111111-1111-4111-8111-111111111111-approve'
+        config = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch=legacy_branch, ci_reads=True, native_worktree=True,
+            required_workflows=(1,), dynamic_repositories=True,
+            bootstrap_main=True)
+        auth = Authenticator({'machine': ACTOR})
+        owner = HTTPFixtureWebAuthn()
+        owner.origin = 'http://localhost:18990'
+        class RepoTransport:
+            def __init__(self):
+                self.slug = 'sandbox'
+                self.full_name = 'PilotOwner/sandbox'
+                self.repo_id = 7101
+            def request(self, method, path, *, params=None, body=None,
+                        expected_statuses=(200,), allow_not_found=False):
+                if (method == 'GET' and path.count('/') == 3 and
+                        path.startswith('/repos/PilotOwner/') and
+                        path.rsplit('/', 1)[1].casefold() == self.slug.casefold()):
+                    return dict(id=self.repo_id, name=self.slug,
+                        full_name=self.full_name, private=True,
+                        default_branch='main', archived=False, disabled=False,
+                        html_url='https://github.com/' + self.full_name,
+                        pushed_at=None)
+                raise AssertionError((method, path))
+        def set_exact_policy(core, owner_auth, editor, target, desired='DENY'):
+            with core._db() as db:
+                rev, _, _ = core._snapshot(db)
+            candidate = dict(actor=ACTOR, provider='github',
+                operation='bootstrap_main', scope='exact', target=target,
+                expectedPolicy='ASK', desiredPolicy=desired,
+                expectedRevision=rev, expectedPolicyVersion=core.policy_version,
+                reasonCode='OWNER_POLICY_CHANGE')
+            begun = editor.begin(owner_auth._session, owner_auth._csrf, candidate)
+            editor.finish(owner_auth._session, owner_auth._csrf,
+                begun['ceremonyId'], {'syntheticTestOnlyUv': True},
+                begun['change'])
+        transport = RepoTransport()
+        core = UnifiedPolicyCore(self.root / 'owner-exact-case.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='case-test')
+        core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        editor = OwnerPolicyEditor(core, owner, source_digest=SOURCE,
+                                   credential_generation=lambda: CREDS)
+        adapter = NativeGitHubAdapter(transport, config=config,
+            root=self.root / 'owner-exact-case-adapter', actor=ACTOR,
+            backend=None, store=None, observation_core=core)
+        core.adapters['github'] = adapter
+        # Owner-created exact DENY for differently-cased target must deny
+        # staging and Core admission for the canonical same-ID repository.
+        set_exact_policy(core, owner, editor, 'Sandbox')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            adapter.stage_bootstrap_main('sandbox', 'a' * 40, b'x')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            core.submit(ACTOR, dict(requestId=str(uuid.uuid4()),
+                service='github', operation='bootstrap_main', target='sandbox',
+                params=dict(expectedMainSha='a' * 40,
+                    artifactSha256='b' * 64, repositoryId=7101),
+                expectedVersion=0, reason='Owner exact case DENY probe'))
+        with core._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
+        # Exact DENY for canonical slug remains effective after rename to a
+        # new live slug while repositoryId is unchanged; alias is persisted
+        # even by the pre-rename denied staging attempt.
+        transport2 = RepoTransport()
+        core2 = UnifiedPolicyCore(self.root / 'owner-exact-rename.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='rename-test')
+        core2.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        editor2 = OwnerPolicyEditor(core2, owner, source_digest=SOURCE,
+                                    credential_generation=lambda: CREDS)
+        adapter2 = NativeGitHubAdapter(transport2, config=config,
+            root=self.root / 'owner-exact-rename-adapter', actor=ACTOR,
+            backend=None, store=None, observation_core=core2)
+        core2.adapters['github'] = adapter2
+        set_exact_policy(core2, owner, editor2, 'sandbox')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            adapter2.stage_bootstrap_main('sandbox', 'a' * 40, b'x')
+        transport2.slug = 'renamed'
+        transport2.full_name = 'PilotOwner/renamed'
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            adapter2.stage_bootstrap_main('renamed', 'a' * 40, b'x')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            core2.submit(ACTOR, dict(requestId=str(uuid.uuid4()),
+                service='github', operation='bootstrap_main', target='renamed',
+                params=dict(expectedMainSha='a' * 40,
+                    artifactSha256='b' * 64, repositoryId=7101),
+                expectedVersion=0, reason='Owner exact rename DENY probe'))
+        with core2._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
+        # Existing V1 legacy exact DENY follows the same case/rename identity.
+        legacy_path = self.root / 'owner-legacy-rename.sqlite'
+        from fortis_approvals.extensions.owner_policy_local_core_phase6c import LocalDenyCore
+        from fortis_approvals.extensions.owner_policy_local_deny_apply_phase6c1 import OwnerLocalDenyApply
+        legacy = LocalDenyCore(legacy_path, adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='legacy')
+        apply = OwnerLocalDenyApply(legacy, owner, source_digest=SOURCE,
+            credential_generation_digest=CREDS, runtime_sonar_only=False)
+        candidate = dict(actor=ACTOR, provider='github',
+            operation='bootstrap_main', target='sandbox',
+            expectedConfiguredScope='actor', expectedConfiguredPolicy='ASK',
+            expectedPolicyVersion=legacy.policy_version, expectedRevision=0,
+            reasonCode='OWNER_DENY_EXACT')
+        begun = apply.begin_deny(owner._session, owner._csrf, candidate)
+        apply.finish_deny(owner._session, owner._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        legacy_core = UnifiedPolicyCore(legacy_path,
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=auth, owner_verifier=owner, policy_version='legacy-v2')
+        legacy_core.install_policy_authority(
+            {(ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}})
+        transport3 = RepoTransport()
+        legacy_adapter = NativeGitHubAdapter(transport3, config=config,
+            root=self.root / 'owner-legacy-rename-adapter', actor=ACTOR,
+            backend=None, store=None, observation_core=legacy_core)
+        legacy_core.adapters['github'] = legacy_adapter
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            legacy_adapter.stage_bootstrap_main('Sandbox', 'a' * 40, b'x')
+        transport3.slug = 'renamed'; transport3.full_name = 'PilotOwner/renamed'
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            legacy_adapter.stage_bootstrap_main('renamed', 'a' * 40, b'x')
+        with self.assertRaisesRegex(Denied, 'OPERATION_DENIED'):
+            legacy_core.submit(ACTOR, dict(requestId=str(uuid.uuid4()),
+                service='github', operation='bootstrap_main', target='renamed',
+                params=dict(expectedMainSha='a' * 40,
+                    artifactSha256='b' * 64, repositoryId=7101),
+                expectedVersion=0, reason='Legacy exact rename DENY probe'))
+        with legacy_core._db() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM requests').fetchone()[0], 0)
+
+
+    def test_protected_digests_cover_ordinary_native_operations_and_quota(self):
+        from types import SimpleNamespace
+        from fortis_approvals.core import Core
+        from fortis_approvals.workflow.store import Store as WorkflowStore
+        class FakeGitHub:
+            def prepare(self,payload):
+                return dict(operation=payload['operation'],
+                    target=payload['target'],params=payload['params'])
+        core_path = self.root / 'b3-core.sqlite'
+        core = Core(core_path,
+            adapters={'github': FakeGitHub()},
+            policies={(ACTOR, 'github', 'push_commits'): 'ASK'},
+            authenticator=Authenticator({'machine': ACTOR}),
+            policy_version='b3-test')
+        config = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch='fortis-e2e/11111111-1111-4111-8111-111111111111-approve',
+            ci_reads=True, native_worktree=True, required_workflows=(1,),
+            dynamic_repositories=True, bootstrap_main=True)
+        store = WorkflowStore(self.root / 'b3-store')
+        adapter_root = self.root / 'b3-adapter'; adapter_root.mkdir(mode=0o700)
+        adapter = NativeGitHubAdapter(SimpleNamespace(request=lambda *a, **k: None),
+            config=config, root=adapter_root, actor=ACTOR, backend=None,
+            store=store, observation_core=core)
+        push_ident = str(uuid.uuid4())
+        push_digest = hashlib.sha256(b'ordinary-push-artifact').hexdigest()
+        sent = core.submit(ACTOR, dict(requestId=push_ident,
+            service='github', operation='push_commits', target='sandbox',
+            params=dict(task='task-1', artifactSha256=push_digest,
+                expectedHeadSha=None, newSha='b' * 40),
+            expectedVersion=0, reason='PENDING ordinary push evidence'))
+        self.assertEqual(sent['state'], 'PENDING')
+        self.assertIn(push_digest, adapter._bootstrap_protected_digests())
+        # Exercise every active/unresolved Core state for ordinary operation.
+        for state in ('PENDING', 'APPROVED', 'DISPATCHED', 'UNCERTAIN',
+                      'CLOSED_UNCONFIRMED'):
+            with core._db() as db:
+                db.execute('UPDATE requests SET state=? WHERE id=?',
+                           (state, push_ident))
+            with self.subTest(state=state):
+                self.assertIn(push_digest,
+                              adapter._bootstrap_protected_digests())
+        # Terminal history is classifiable as safe terminal, while an
+        # unknown state must fail closed rather than classify the artifact.
+        with core._db() as db:
+            db.execute("UPDATE requests SET state='STALE' WHERE id=?",
+                       (push_ident,))
+        self.assertNotIn(push_digest, adapter._bootstrap_protected_digests())
+        # A terminal request still pins a metadata-less orphan: without its
+        # metadata row it cannot be safely classified as reclaimable evidence.
+        self.assertIn(push_digest,
+                      adapter._bootstrap_protected_orphan_digests())
+        with core._db() as db:
+            db.execute("UPDATE requests SET state='UNCLASSIFIED' WHERE id=?",
+                       (push_ident,))
+        with self.assertRaisesRegex(Denied,
+                'WORKFLOW_ARTIFACT_REFERENCE_INVALID'):
+            adapter._bootstrap_protected_digests()
+        with self.assertRaisesRegex(Denied,
+                'WORKFLOW_ARTIFACT_REFERENCE_INVALID'):
+            adapter._bootstrap_protected_orphan_digests()
+        with core._db() as db:
+            raw_payload = db.execute(
+                'SELECT payload FROM requests WHERE id=?', (push_ident,)
+            ).fetchone()[0]
+            broken = json.loads(raw_payload)
+            broken['params']['artifactSha256'] = 'not-a-digest'
+            db.execute('UPDATE requests SET payload=? WHERE id=?',
+                (json.dumps(broken, sort_keys=True, separators=(',', ':')),
+                 push_ident))
+        with self.assertRaisesRegex(Denied,
+                'WORKFLOW_ARTIFACT_REFERENCE_INVALID'):
+            adapter._bootstrap_protected_digests()
+        with core._db() as db:
+            db.execute('UPDATE requests SET payload=?, state=? WHERE id=?',
+                       (raw_payload, 'PENDING', push_ident))
+
+        # The metadata-less ordinary artifact (partial failure/restored
+        # evidence) is protected across TTL and counted in bootstrap quota.
+        now = 3_000_000
+        orphan_path = store.artifacts / (push_digest + '.bundle')
+        orphan_path.write_bytes(b'ordinary-push-artifact')
+        orphan_path.chmod(0o600)
+        os.utime(orphan_path, (now, now))
+        protected = set(adapter._bootstrap_protected_digests())
+        protected_orphans = set(adapter._bootstrap_protected_orphan_digests())
+        self.assertIn(push_digest, protected)
+        self.assertIn(push_digest, protected_orphans)
+        bootstrap_rows = set()
+        for index in range(15):
+            data = ('b3-bootstrap-%02d' % index).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            meta = dict(kind='bootstrap_main', repository='sandbox',
+                repositoryId=123456789, branch='main', expectedMainSha='a' * 40,
+                artifactSha256=digest, bundleBytes=len(data),
+                historyCommitCount=1, historyRootSha='a' * 40,
+                historyCommits=['a' * 40], paths=['README.md'],
+                sensitivePaths=[], historyRiskPaths=[])
+            store.stage_bootstrap_artifact(ACTOR, digest, data, meta,
+                protected=protected, protected_orphans=protected_orphans,
+                now=now)
+            bootstrap_rows.add(digest)
+        # One protected ordinary orphan plus 15 protected bootstrap rows fill
+        # the 16-entry quota. Now mark the Core request terminal: the digest is
+        # no longer in the active protected set, but the metadata-less orphan
+        # is still preserved by protected_orphans across TTL.
+        with core._db() as db:
+            db.execute("UPDATE requests SET state='STALE' WHERE id=?",
+                       (push_ident,))
+        protected = bootstrap_rows | set(adapter._bootstrap_protected_digests())
+        protected_orphans = set(adapter._bootstrap_protected_orphan_digests())
+        self.assertNotIn(push_digest, protected)
+        self.assertIn(push_digest, protected_orphans)
+        extra = b'b3-extra'
+        extra_digest = hashlib.sha256(extra).hexdigest()
+        extra_meta = dict(kind='bootstrap_main', repository='sandbox',
+            repositoryId=123456789, branch='main', expectedMainSha='c' * 40,
+            artifactSha256=extra_digest, bundleBytes=len(extra),
+            historyCommitCount=1, historyRootSha='c' * 40,
+            historyCommits=['c' * 40], paths=['README.md'],
+            sensitivePaths=[], historyRiskPaths=[])
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED'):
+            store.stage_bootstrap_artifact(ACTOR, extra_digest, extra,
+                extra_meta, protected=protected,
+                protected_orphans=protected_orphans,
+                now=now + BOOTSTRAP_ARTIFACT_TTL_SECONDS + 10)
+        self.assertEqual(orphan_path.read_bytes(), b'ordinary-push-artifact')
+        self.assertFalse((store.artifacts / (extra_digest + '.bundle')).exists())
+
+    def test_bootstrap_attempt_inconsistency_fails_closed_preserving_orphan(self):
+        from types import SimpleNamespace
+        from fortis_approvals.core import Core
+        from fortis_approvals.workflow.store import Store as WorkflowStore
+        core = Core(self.root / 'b3-attempt-core.sqlite',
+            adapters={'github': object()},
+            policies={(ACTOR, 'github', 'bootstrap_main'): 'ASK'},
+            authenticator=Authenticator({'machine': ACTOR}),
+            policy_version='b3-attempt')
+        config = GitHubPilotConfig('PilotOwner', 'sandbox',
+            file_pr_branch='fortis-e2e/11111111-1111-4111-8111-111111111111-approve',
+            ci_reads=True, native_worktree=True, required_workflows=(1,),
+            dynamic_repositories=True, bootstrap_main=True)
+        store = WorkflowStore(self.root / 'b3-attempt-store')
+        adapter_root = self.root / 'b3-attempt-adapter'; adapter_root.mkdir(mode=0o700)
+        adapter = NativeGitHubAdapter(SimpleNamespace(request=lambda *a, **k: None),
+            config=config, root=adapter_root, actor=ACTOR, backend=None,
+            store=store, observation_core=core)
+        digest = hashlib.sha256(b'orphan-attempt').hexdigest()
+        orphan = store.artifacts / (digest + '.bundle')
+        orphan.write_bytes(b'orphan-attempt'); orphan.chmod(0o600)
+        ident = str(uuid.uuid4())
+        with adapter._db() as db:
+            db.execute("INSERT INTO bootstrap_attempts VALUES(?,?,?,?,?,?,?,NULL)",
+                (ident, 'sandbox', 123456789, 'a' * 40, digest,
+                 'PUSH_STARTED', 1))
+        # PUSH_STARTED protects the artifact in both classifications; a
+        # metadata-less orphan cannot be reclaimed even if it is terminal.
+        self.assertIn(digest, adapter._bootstrap_protected_digests())
+        self.assertIn(digest, adapter._bootstrap_protected_orphan_digests())
+        with adapter._db() as db:
+            db.execute("UPDATE bootstrap_attempts SET phase='CONFIRMED' "
+                       "WHERE request_id=?", (ident,))
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID'):
+            adapter._bootstrap_protected_digests()
+        with self.assertRaisesRegex(Denied,
+                'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID'):
+            adapter._bootstrap_protected_orphan_digests()
+        # Restored/partial data: an exact receipt makes the attempt terminal
+        # for active protection, while the metadata-less orphan is still kept
+        # because it cannot be safely classified as reclaimable.
+        receipt = dict(requestId=ident, operation='bootstrap_main',
+            repository='sandbox', repositoryId=123456789, branch='main',
+            sha='a' * 40, artifactSha256=digest, remoteHeadSha='a' * 40,
+            creationConfirmed=True, historyCommitCount=1,
+            historyRootSha='a' * 40)
+        with adapter._db() as db:
+            db.execute('INSERT INTO receipts VALUES(?,?)',
+                (ident, json.dumps(receipt, sort_keys=True,
+                                   separators=(',', ':'))))
+        self.assertNotIn(digest, adapter._bootstrap_protected_digests())
+        self.assertIn(digest, adapter._bootstrap_protected_orphan_digests())
+        self.assertEqual(orphan.read_bytes(), b'orphan-attempt')
+
+
 class BootstrapTLSIntegrationTests(unittest.TestCase):
     login = m1.PilotTLSWebAuthnTests.login
     decide = m1.PilotTLSWebAuthnTests.decide
@@ -1504,6 +1828,16 @@ class BootstrapPolicyTransitionTests(unittest.TestCase):
                 "SELECT 1 FROM sqlite_master WHERE type='table' "
                 "AND name='owner_local_policy_v2_authority_epochs'").fetchone())
 
+        # Enabling the gate on persisted authority without the explicit
+        # reviewed opt-in must fail closed and preserve the old authority.
+        opt_no_flag = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_bootstrap_main_policy_upgrade=False)
+        with self.assertRaises(Denied):
+            self.build(state, self.config_enabled, opt_no_flag)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), old_meta)
         # Enabled transition adds only bootstrap_main authority and appends
         # one monotone epoch; it never resets/rewrites prior history.
         opt_enabled = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
@@ -1645,6 +1979,119 @@ class BootstrapPolicyTransitionTests(unittest.TestCase):
         self.assertEqual(restarted.authority.sha, migrated.authority.sha)
         self.assertEqual(restarted._policy(m1.ACTOR, dict(service='github',
             operation='mark_pr_ready', target='sandbox')), 'DENY')
+
+
+    def test_registry_predecessor_combines_bootstrap_and_functional_epochs(self):
+        from copy import deepcopy
+        from contextlib import closing
+        from fortis_approvals.extensions.owner_policy_r7_v2 import (
+            BootstrapMainAuthorityPredecessor, RegistryAuthorityPredecessor,
+            _REGISTRY_MANAGED_SOURCE_BEFORE)
+        from fortis_approvals.extensions.owner_policy_engine_v2 import PolicyAdmission
+        from fortis_approvals.integrations.github.gateway.review_attestation import (
+            ACTOR as REVIEW, SERVICE, BUNDLE_OPERATION)
+        from fortis_approvals.integrations.registry.read_contract import PLANNER_ACTOR
+        from fortis_approvals.synthetic import SyntheticAdapter
+        ordinary = SyntheticAdapter(self.root / 'bootstrap-registry-predecessor.sqlite')
+        old_coord = (m1.ACTOR, 'synthetic', 'old_operation', 'target')
+        read_ops = ('candidate_head', 'candidate_list_desired',
+                    'candidate_original_operation')
+        read_coords = {(m1.ACTOR, 'registry', op, 'fortis-approvals'):
+                       'DENY' for op in read_ops}
+        review_coord = (REVIEW, SERVICE, BUNDLE_OPERATION,
+                        'fortis-approvals')
+        planner_coord = (PLANNER_ACTOR, 'registry', 'ingest_merged',
+                         'fortis-approvals')
+        def ask(*args):
+            return 'ASK'
+        old_github = {
+            'owner': 'PilotOwner', 'repository': 'sandbox',
+            'branch_prefix': 'fortis-e2e/', 'file_pr_branch': '',
+            'ci_reads': False, 'native_worktree': True,
+            'required_workflows': [], 'bootstrap_task': '',
+            'dynamic_repositories': True, 'bootstrap_main': True,
+            'ci_control_repositories': [], 'cd_read_repositories': []}
+        scope = {
+            'origin': 'registry-bootstrap-predecessor',
+            'github': deepcopy(old_github),
+            'readGrants': {m1.ACTOR: [['github', 'list_branches']]},
+            'writeGrants': {m1.ACTOR: sorted([
+                ['github', 'push_commits'],
+                ['github', 'bootstrap_main']])},
+            'registryFunctional': '581381a958f9d2736810c657524582497eea71db13fa478971e136d8c822059b',
+            'extensions': {
+                'definitions': {'registry': {
+                    'source': _REGISTRY_MANAGED_SOURCE_BEFORE,
+                    'operations': [[op, '1', 'read', True, None, None]
+                                   for op in read_ops]}},
+                'credentials': {'registry': {}}}}
+        policies = {old_coord: 'ALLOW', **read_coords,
+            (m1.ACTOR, 'github', 'bootstrap_main'): 'ASK',
+            review_coord: ask, planner_coord: ask}
+        all_policies = {'DENY', 'ASK', 'ALLOW'}
+        choices = {old_coord: all_policies, **{key: all_policies for key in read_coords},
+            (m1.ACTOR, 'github', 'bootstrap_main'): {'DENY', 'ASK'}}
+        auth = Authenticator({'machine': m1.ACTOR, 'review': REVIEW,
+                              'planner': PLANNER_ACTOR})
+        adapters = {'synthetic': ordinary, 'registry': object(),
+                    'release-review': object(), 'github': object()}
+        path = self.root / 'bootstrap-registry-state.sqlite'
+        core = UnifiedPolicyCore(path, adapters=adapters, policies=policies,
+            authenticator=auth, owner_verifier=self.owner,
+            policy_version='registry-bootstrap')
+        bootstrap_predecessor = BootstrapMainAuthorityPredecessor(
+            core, scope, choices, all_methods=False)
+        predecessor = RegistryAuthorityPredecessor(core, scope, choices,
+            previous_functional_digests=(
+                '41d27088b48ab14887ab99602f6d86dd3ebcaf7e8e4d30b9c5b409cf6f337bb4',),
+            bootstrap_predecessor=bootstrap_predecessor)
+        variants = predecessor.variants()
+        self.assertGreaterEqual(len(variants), 2)
+        for variant_scope, variant_baseline in variants:
+            self.assertNotIn('bootstrap_main', variant_scope.get('github', {}))
+            self.assertNotIn((m1.ACTOR, 'github', 'bootstrap_main'),
+                             variant_baseline)
+            self.assertIn(old_coord, variant_baseline)
+        functional = [(variant_scope, variant_baseline)
+            for variant_scope, variant_baseline in variants
+            if 'registryFunctional' in variant_scope]
+        self.assertTrue(functional)
+        old_scope, old_baseline = functional[0]
+        old_choices = dict(predecessor.choices)
+        self.assertNotIn((m1.ACTOR, 'github', 'bootstrap_main'), old_choices)
+        old_digest = PolicyAdmission(core, old_choices,
+            scope_binding=old_scope,
+            historical_baseline=old_baseline).sha
+        old_path = self.root / 'bootstrap-registry-old.sqlite'
+        old_core = UnifiedPolicyCore(old_path, adapters=adapters,
+            policies=old_baseline, authenticator=auth,
+            owner_verifier=self.owner, policy_version='old-registry')
+        old_core.install_policy_authority(old_choices,
+            scope_binding=old_scope)
+        self.assertEqual(old_core.authority.sha, old_digest)
+        new_path = self.root / 'bootstrap-registry-new.sqlite'
+        with closing(sqlite3.connect(old_path)) as source,                 closing(sqlite3.connect(new_path)) as target:
+            source.backup(target)
+        new_path.chmod(0o600)
+        new_core = UnifiedPolicyCore(new_path, adapters=adapters,
+            policies=policies, authenticator=auth, owner_verifier=self.owner,
+            policy_version='new-registry')
+        new_digest = PolicyAdmission(new_core, choices,
+            scope_binding=scope).sha
+        new_core.install_policy_authority(choices, scope_binding=scope,
+            reviewed_registry_predecessor=predecessor,
+            reviewed_bootstrap_predecessor=bootstrap_predecessor,
+            reviewed_upgrade_from=predecessor.choices)
+        self.assertEqual(new_core.authority.sha, new_digest)
+        self.assertEqual(new_core.authority.choices[
+            (m1.ACTOR, 'github', 'bootstrap_main')], {'DENY', 'ASK'})
+        with new_core._db() as db:
+            epochs = db.execute(
+                'SELECT old_authority,new_authority '
+                'FROM owner_local_policy_v2_authority_epochs ORDER BY id'
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in epochs],
+                         [(old_digest, new_digest)])
 
 
 class BootstrapGateDisabledTests(unittest.TestCase):

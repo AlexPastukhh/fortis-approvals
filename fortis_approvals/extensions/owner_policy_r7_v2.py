@@ -263,6 +263,9 @@ class BootstrapMainAuthorityPredecessor:
                     set(value) != {'DENY', 'ASK'}
                     for value in bootstrap_choices.values())):
             raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        self._bootstrap_baseline = dict(removed_baseline)
+        self._bootstrap_choices = {
+            key: frozenset(value) for key, value in bootstrap_choices.items()}
         self._baseline = {
             key: value for key, value in self._baseline.items()
             if key not in removed_baseline}
@@ -270,7 +273,9 @@ class BootstrapMainAuthorityPredecessor:
             key: value for key, value in choices.items()
             if key not in bootstrap_choices}
         github.pop('bootstrap_main')
+        self._github_old = deepcopy(github)
         grants_found = False
+        bootstrap_grant_actors = set()
         for section in ('readGrants', 'writeGrants'):
             grants = self._scope.get(section)
             if type(grants) is not dict:
@@ -285,6 +290,7 @@ class BootstrapMainAuthorityPredecessor:
                         if section != 'writeGrants':
                             raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
                         grants_found = True
+                        bootstrap_grant_actors.add(actor)
                     else:
                         kept.append(operation)
                 if len(kept) != len(operations):
@@ -294,6 +300,63 @@ class BootstrapMainAuthorityPredecessor:
                         grants.pop(actor)
         if not grants_found:
             raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        self._bootstrap_grant_actors = tuple(sorted(bootstrap_grant_actors))
+
+    def baseline_additions(self):
+        return dict(self._bootstrap_baseline)
+
+    def choice_additions(self):
+        return dict(self._bootstrap_choices)
+
+    def predecessor_scope(self):
+        from copy import deepcopy
+        return deepcopy(self._scope)
+
+    def apply_choices(self, predecessor_choices):
+        if type(predecessor_choices) is not dict:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        if any(type(key) is tuple and len(key) >= 3 and
+               key[1:3] == ('github', 'bootstrap_main')
+               for key in predecessor_choices):
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        result = dict(predecessor_choices)
+        result.update(self._bootstrap_choices)
+        return result
+
+    def apply_scope(self, predecessor_scope):
+        from copy import deepcopy
+        if type(predecessor_scope) is not dict:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        result = deepcopy(predecessor_scope)
+        github = result.get('github')
+        if type(github) is not dict or github != self._github_old:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        result['github'] = {**github, 'bootstrap_main': True}
+        read = result.get('readGrants')
+        write = result.get('writeGrants')
+        if type(read) is not dict or type(write) is not dict:
+            raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        def has_bootstrap(operations):
+            return any(operation in (('github', 'bootstrap_main'),
+                                     ['github', 'bootstrap_main'])
+                       for operation in operations)
+        for operations in read.values():
+            if type(operations) is not list or has_bootstrap(operations):
+                raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        for actor, operations in write.items():
+            if type(operations) is not list:
+                raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+            if has_bootstrap(operations) and actor not in self._bootstrap_grant_actors:
+                raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+        for actor in self._bootstrap_grant_actors:
+            operations = write.get(actor)
+            if type(operations) is not list or has_bootstrap(operations):
+                raise Denied('OWNER_POLICY_BOOTSTRAP_PREDECESSOR_INVALID')
+            operation = (['github', 'bootstrap_main']
+                         if any(type(item) is list for item in operations)
+                         else ('github', 'bootstrap_main'))
+            write[actor] = sorted([*operations, operation])
+        return result
 
     def variants(self):
         from copy import deepcopy
@@ -320,20 +383,44 @@ class RegistryAuthorityPredecessor:
     unchanged. Stored authority SHA is still the decisive comparison.
     No caller or DB supplies a historical scope/baseline.
     """
-    def __init__(self, core, scope, choices, *, previous_functional_digests=()):
+    def __init__(self, core, scope, choices, *, previous_functional_digests=(),
+                 bootstrap_predecessor=None):
         from copy import deepcopy
         from ..integrations.github.gateway.review_attestation import ACTOR, SERVICE, BUNDLE_OPERATION
         from ..integrations.registry.read_contract import PLANNER_ACTOR
-        self._scope=deepcopy(scope)
-        self._baseline=dict(core.policies)
+        base_scope=deepcopy(scope)
+        base_baseline=dict(core.policies)
+        base_choices=dict(choices)
+        if bootstrap_predecessor is not None:
+            if type(bootstrap_predecessor) is not BootstrapMainAuthorityPredecessor:
+                raise Denied('OWNER_POLICY_REGISTRY_PREDECESSOR_INVALID')
+            baseline_add=bootstrap_predecessor.baseline_additions()
+            choice_add=bootstrap_predecessor.choice_additions()
+            if not (baseline_add and choice_add and
+                    all(base_baseline.get(key)==value
+                        for key,value in baseline_add.items()) and
+                    all(key in base_choices and
+                        frozenset(base_choices[key])==value
+                        for key,value in choice_add.items())):
+                raise Denied('OWNER_POLICY_REGISTRY_PREDECESSOR_INVALID')
+            base_scope=bootstrap_predecessor.predecessor_scope()
+            base_baseline={k:v for k,v in base_baseline.items()
+                           if k not in baseline_add}
+            base_choices={k:v for k,v in base_choices.items()
+                          if k not in choice_add}
+            choices=base_choices
+        self._scope=deepcopy(base_scope)
+        self._baseline=base_baseline
+        self._full_baseline=dict(base_baseline)
         new_asks={(ACTOR,SERVICE,BUNDLE_OPERATION,'fortis-approvals'),
                   (PLANNER_ACTOR,'registry','ingest_merged','fortis-approvals')}
         read_ops={'candidate_head','candidate_list_desired','candidate_original_operation'}
         definitions=self._scope['extensions']['definitions']
         credentials=self._scope['extensions']['credentials']
         registry=definitions.get('registry')
-        if (type(self._scope.get('registryFunctional')) is not str
-                or not re.fullmatch('[0-9a-f]{64}',self._scope['registryFunctional'])
+        registry_functional=self._scope.get('registryFunctional')
+        if (type(registry_functional) is not str
+                or not re.fullmatch('[0-9a-f]{64}',registry_functional)
                 or registry is None or credentials.get('registry')!={}
                 or {row[0] for row in registry['operations']}!=read_ops
                 or any(row[2]!='read' or row[3] is not True or row[4:]!=[None,None]
@@ -376,7 +463,7 @@ class RegistryAuthorityPredecessor:
                 or (len(previous_functional_digests)>5 and not reviewed_post285)
                 or (_CUTOVER_273_CONFIG_SHA256 in previous_functional_digests and not reviewed_post285)
                 or any(type(digest) is not str or not re.fullmatch('[0-9a-f]{64}',digest)
-                       or digest==scope['registryFunctional'] for digest in previous_functional_digests)
+                       or digest==registry_functional for digest in previous_functional_digests)
                 or len(set(previous_functional_digests))!=len(previous_functional_digests)):
             raise Denied('OWNER_POLICY_REGISTRY_PREDECESSOR_INVALID')
         # The immediate predecessor and older functional epochs can both
@@ -384,7 +471,7 @@ class RegistryAuthorityPredecessor:
         # field. The policy engine matches each stored hash independently.
         self._functional_predecessors = []
         for digest in previous_functional_digests:
-            previous_scope = deepcopy(scope)
+            previous_scope = deepcopy(base_scope)
             previous_scope['registryFunctional'] = digest
             # Five promoted pre-managed releases and exact managed #273.
             # Reconstruct the provider source with its reviewed config digest;
@@ -394,7 +481,7 @@ class RegistryAuthorityPredecessor:
             if (previous_registry['source'] == _REGISTRY_MANAGED_SOURCE_AFTER
                     and not (reviewed_post285 and digest == _CUTOVER_273_CONFIG_SHA256)):
                 previous_registry['source'] = _REGISTRY_MANAGED_SOURCE_BEFORE
-            self._functional_predecessors.append((previous_scope, dict(core.policies)))
+            self._functional_predecessors.append((previous_scope, dict(self._full_baseline)))
         if self._functional_predecessors:
             self.choices = dict(choices)
 

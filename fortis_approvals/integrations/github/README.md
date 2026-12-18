@@ -121,15 +121,22 @@ changed by this source PR. Disabled gate: no broker grant, policy DENY, no
 including all-methods editor mode); owner editor preview/apply rejects
 `desiredPolicy=ALLOW` with
 `GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED`, exact/legacy DENY remains fixed
-and is applied to the verified canonical repository slug as well as caller
-target spelling, and `NativeGitHubAdapter.inner_policy` never yields ALLOW.
-Every execution is in `portal.strong_operations` and requires fresh Owner
-Portal WebAuthn. Enabling the gate on an existing `UnifiedPolicyCore` uses a
+and is bound to the verified repository identity: owner-created exact rules,
+case variants and historical slugs after rename with the same immutable
+`repositoryId` are matched across persisted aliases and authoritative policy
+sources in both staging and Core `submit_check`; `NativeGitHubAdapter.inner_policy`
+never yields ALLOW. Every execution is in `portal.strong_operations` and
+requires fresh Owner Portal WebAuthn. Enabling the gate on an existing
+`UnifiedPolicyCore` or reviewed Registry successor composition uses a
 source-derived `BootstrapMainAuthorityPredecessor` and the standard monotone
-authority-epoch upgrade (`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1`
-is accepted only with `UNIFIED_V2`), preserving prior epochs/events/rules,
-legacy DENY, decisions and other grants without resetting authority; disabled
-rollout and rollback fail closed.
+authority-epoch upgrade; the explicit release flag
+`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` is required for migration
+(`allow_bootstrap_main_policy_upgrade=False` fails closed and leaves old
+authority unchanged). Reviewed successor migration preserves protected
+witnesses/decisions/grants/history and digest verification across `latestPin`,
+`frozenHandoff` and historical enrollment epochs; combined Registry/functional
+predecessor variants exclude bootstrap baseline/scope. Disabled rollout and
+rollback fail closed.
 
 **Staging and limits:** `POST /v1/git/bootstrap-artifact` requires exact
 `{repository, expectedMainSha, bundle}` and binds the artifact to actor,
@@ -144,14 +151,22 @@ secret-scanning. Existing `Store.artifacts` is reused with
 `kind=bootstrap_main`, an `artifact_lock`, a finite quota of 16 artifacts /
 128 MiB and 24h lazy reclaim for unprotected orphans/terminal rows only.
 Metadata-less orphan files from an interrupted file-before-SQLite write are
-counted and reclaimed after TTL only if their digest is not protected; a
-protected metadata-less orphan (active `PENDING`, `APPROVED`, `DISPATCHED`,
-`UNCERTAIN`, `CLOSED_UNCONFIRMED` or unresolved `PUSH_STARTED`) is counted and
-never auto-deleted. Before any reclaim the store validates every metadata/file
-pair and orphan digest/size; missing/corrupt/mismatch metadata or files fail
-closed and preserve evidence rows/files for manual review instead of deleting
-or overwriting them. Token scope is unchanged (existing Contents read/write and
-Metadata read; no GitHub Administration/repository creation permission).
+counted and reclaimed after TTL only if their digest is not protected; active
+or unresolved bootstrap requests/attempts, every ordinary native Git Core
+request referencing `params.artifactSha256`, and metadata-less orphans
+referenced by existing/terminal/partial/restored requests or attempts are
+preserved across TTL and remain counted in quota. Unknown request states and
+malformed artifact references fail closed, and `CONFIRMED` bootstrap attempts
+without their exact matching receipt fail closed rather than deleting
+evidence. Before any reclaim the store validates every metadata/file pair and
+bootstrap/orphan SHA-256/size; task-artifact rows are never removed by bootstrap
+reclaim and are checked cheaply (metadata/size) under `artifact_lock` with full
+content digest rechecked on actual use, avoiding an unbounded task-volume read
+under lock without adding a new storage subsystem. Missing/corrupt/mismatch
+metadata or files fail closed and preserve evidence rows/files for manual
+review instead of deleting or overwriting them. Token scope is unchanged
+(existing Contents read/write and Metadata read; no GitHub Administration/
+repository creation permission).
 
 **Execution and state:** `GitHubClient.bootstrap_main` / the Repo helper
 packages clean local `main` with the Worker, stages once and submits one
@@ -160,8 +175,9 @@ params are exact `{expectedMainSha, artifactSha256, repositoryId}`; preview
 binds immutable repository ID, private/default-branch state, empty branch/tag
 refs, full commit list/root/paths/risk paths and bundle digest. Before
 `PUSH_STARTED` all verified repo/ref/artifact/bundle validation failures
-produce Core `STALE` with no push. Exact/legacy DENY applies to the verified
-canonical repository slug; active/unresolved blocking is bound to the verified
+produce Core `STALE` with no push. Exact/legacy DENY applies to all verified
+repository aliases (canonical/current/historical names, case-insensitive) and
+owner-created exact rules; active/unresolved blocking is bound to the verified
 immutable `repositoryId` in staging, Core admission and the `PUSH_STARTED`
 writer, so case/alias/rename targets and different artifact digests cannot
 bypass it. Bundle validation and the last live repository

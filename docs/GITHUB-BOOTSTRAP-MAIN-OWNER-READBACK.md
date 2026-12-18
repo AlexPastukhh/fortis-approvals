@@ -95,8 +95,10 @@ state-readback helpers (`github_pilot_helpers.inspect_state` / `clone_state` и
 контроллерный State-Helper), а не ручное редактирование файлов. Они обязаны
 байт-в-байт сохранять `github-receipts.sqlite` (включая таблицу
 `bootstrap_attempts`), receipts/audit Core и protected artifact files.
-Защищённые metadata-less orphan artifacts также сохраняются и никогда не
-удаляются автоматически. Для `UNCERTAIN` — обычный exact preservation scope;
+Защищённые metadata-less orphan artifacts (включая evidence обычных native Git
+операций, на которое ссылаются Core request/attempt) также сохраняются и
+никогда не удаляются автоматически. Для `UNCERTAIN` — обычный exact
+preservation scope;
 `CLOSED_UNCONFIRMED` сохраняет owner audit и не переписывает исходный failure.
 При backup/restore/quiescence сохраняются требования
 [UC-GW-009](use-cases/incidents.md#uc-gw-009); release admission не должен

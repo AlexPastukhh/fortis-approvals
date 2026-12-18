@@ -207,13 +207,19 @@ Enabling the default-disabled hard-ASK `github.bootstrap_main` gate on existing
 persisted `UNIFIED_V2` state adds exactly one coordinate/grant/scope field.
 Source-owned `BootstrapMainAuthorityPredecessor` reconstructs the exact
 disabled-gate authority, and `install_policy_authority` records one monotone
-authority epoch while preserving prior epochs/events/rules/decisions, V1 legacy
-DENY and all other grants. The explicit release value
-`"ownerPolicyAuthorityUpgrade": "OWNER_BOOTSTRAP_MAIN_V1"` is accepted only
-with `UNIFIED_V2`; the source-derived predecessor is also used when the owner
-enables the bootstrap config gate. Disabled rollout leaves authority unchanged;
-rollback to disabled against migrated state fails closed. No live authority
-migration or activation is performed by this source change.
+authority epoch while preserving prior epochs/events/rules/decisions,
+protected witnesses, V1 legacy DENY and all other grants. Migration requires
+the explicit release value `"ownerPolicyAuthorityUpgrade": "OWNER_BOOTSTRAP_MAIN_V1"`
+(accepted only with `UNIFIED_V2`): with
+`allow_bootstrap_main_policy_upgrade=False` the old persisted authority is not
+migrated and startup fails closed. The same source-owned predecessor integrates
+with reviewed Registry successor composition (`latestPin`, `frozenHandoff`,
+historical enrollment epochs, combined Registry/functional predecessors):
+historical evidence is replayed without bootstrap and bootstrap is added to the
+successor epoch with existing digest verification and grants/witnesses
+preserved. Disabled rollout leaves authority unchanged; rollback to disabled
+against migrated state fails closed. No live authority migration or activation
+is performed by this source change.
 
 ## Reviewed successor inventory correction (source candidate, 2026-11-28)
 

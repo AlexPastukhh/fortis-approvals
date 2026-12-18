@@ -1,12 +1,21 @@
 # `github.bootstrap_main` — контракт, модель угроз, приёмка и source-реализация
 
-**Статус:** source v1 и исправления по координационному NO-GO review
-реализованы в изолированном task worktree `2026-12-18` после design review
-и короткого re-review. Параметры config gate, квоты `16 artifacts / 128 MiB`
-и TTL `24h` приняты владельцем для v1. Действующий Gateway, канонический
-`fortis-approvals/main`, Windows runtime и `qwen-fortis` не изменялись.
-Операция default-disabled и не активирована; публикация, PR, merge,
-Gateway release и реальные GitHub bootstrap-операции не выполнялись.
+**Статус:** source v1 и исправления по координационному NO-GO review и
+повторному independent review (B1/B3/B4) реализованы в изолированном task
+worktree `2026-12-18` после design review и re-review. Параметры config gate,
+квоты `16 artifacts / 128 MiB` и TTL `24h` приняты владельцем для v1.
+Действующий Gateway, канонический `fortis-approvals/main`, Windows runtime и
+`qwen-fortis` не изменялись. Операция default-disabled и не активирована;
+публикация, PR, merge, Gateway release и реальные GitHub bootstrap-операции не
+выполнялись.
+
+### Что изменено после повторного независимого review (B1/B3/B4)
+
+| Замечание | Внесённое изменение |
+| --- | --- |
+| B1. Exact/legacy DENY должен следовать repository identity | §3.1/§3.5: verified repository aliases (caller spelling, canonical/full name, persisted pre-rename names и имена из существующих bootstrap requests/attempts с тем же immutable `repositoryId`) сохраняются в `bootstrap_repository_names`; authoritative policy sources (`core.policies`, V2 overlay/legacy snapshot или `owner_local_denials`) сканируются case-insensitive по всем алиасам. Owner-created exact DENY, case variants, rename при том же `repositoryId` и V1 legacy exact DENY применяются и в staging (до/под lock), и в Core `submit_check`; effective policy отличная от ASK → `OPERATION_DENIED`. |
+| B3. Не удалять evidence обычных native Git artifacts | §3.3/§3.8/§4: `_bootstrap_protected_digests` собирает `params.artifactSha256` **всех** Core requests (не только bootstrap), проверяет state по конечному списку blocking/safe-terminal и защищает артефакты blocking requests; unknown state/malformed reference fail-closed. `bootstrap_attempts` `PUSH_STARTED` защищает digest, `CONFIRMED` без exact matching receipt (partial/restored evidence) fail-closed. Metadata-less orphan классифицируется консервативно: digest, на который ссылается любой существующий native Git request/attempt, передаётся отдельным `protected_orphans` и сохраняется даже после terminal/partial/restored состояния и TTL, продолжает считаться в quota. Стоимость полной content-hash проверки под `artifact_lock` ограничена: task-artifact rows никогда не удаляются bootstrap-reclaim и не ограничены bootstrap quota, поэтому под lock валидируются их cheap metadata/size invariants, а полный SHA-256 перепроверяется при фактическом использовании; hash-проверка под lock выполняется для ограниченных квотой bootstrap rows и metadata-less orphans; новый storage subsystem/БД/volume не добавляется. |
+| B4. Owner-reviewed migration на actual reviewed registry successor composition | §3.10: `BootstrapMainAuthorityPredecessor` встроен в `RegistryAuthorityPredecessor`, `reviewed_additive_authority`, `ReviewedEnrollmentAddition.validate`, `CompositeUnifiedCore.install_reviewed` и `ReviewedRegistrySuccessor.install`/history restoration. Исторические enrollment epochs восстанавливаются без bootstrap, затем bootstrap добавляется в successor epoch; поддержаны `latestPin`/`frozenHandoff` profiles и protected witness/decisions/grants/history/digest verification. `OWNER_BOOTSTRAP_MAIN_V1` migration требует явного `allow_bootstrap_main_policy_upgrade=True`: с `False` старый persisted authority не мигрирует и остаётся неизменным; combined Registry/functional predecessor variants также не содержат bootstrap baseline/scope. |
 
 ### Что изменено после координационного NO-GO review
 
@@ -184,10 +193,15 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
     `ASK`); попытка `desiredPolicy=ALLOW` отклоняется
     `GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED` в preview/apply (включая
     all-methods editor mode);
-  - legacy exact DENY сохраняется; conditional/inner policy (`NativeGitHubAdapter.inner_policy`)
-    всегда возвращает ASK для admitted actor/op либо DENY и не может
-    превратить ASK/ALLOW в обход hard-ASK — эффективная policy остаётся
-    ASK/DENY;
+  - exact/legacy DENY сохраняется и привязан к verified repository identity:
+    owner-created exact rule для case variant, historical slug после rename
+    с тем же `repositoryId` и V1 legacy exact DENY ищутся по всем
+    authoritative policy sources и сохранённым aliases; любая effective policy
+    кроме ASK (включая exact DENY) → `OPERATION_DENIED` в staging и Core
+    `submit_check`; conditional/inner policy
+    (`NativeGitHubAdapter.inner_policy`) всегда возвращает ASK для admitted
+    actor/op либо DENY и не может превратить ASK/ALLOW в обход hard-ASK —
+    эффективная policy остаётся ASK/DENY;
   - `bootstrap_main` входит в `portal.strong_operations`: каждое исполнение
     требует свежего Owner Portal WebAuthn (strong proof); machine/AI не может
     approve/reject/вызвать owner routes.
@@ -270,13 +284,22 @@ Exact fields; unknown/extra fields DENY. Gateway:
    `128 MiB`, TTL `24h`; учитываются metadata rows `kind=bootstrap_main` и
    orphan-файлы без metadata. Защищены artifacts, связанные с
    `PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED` и unresolved
-   `PUSH_STARTED` (attempt journal), а также task-artifact rows; protected
-   digest применяется и к metadata-less orphan files (они считаются в quota
-   и не удаляются после TTL). Перед reclaim проверяются metadata/file
-   consistency и digest/size всех bundle files; inconsistency или corruption
-   fail-closed с сохранением evidence. Reclaim удаляет только unprotected
-   orphan/terminal после TTL; отдельный storage subsystem/БД/volume не
-   создаётся.
+   `PUSH_STARTED` (attempt journal), а также task-artifact rows; digest
+   проверяется по **всем** Core requests с `params.artifactSha256` (включая
+   обычные native Git операции), unknown state/malformed reference fail-closed,
+   `CONFIRMED` attempt без exact receipt fail-closed. Protected digest
+   применяется и к metadata-less orphan files: digest, на который ссылается
+   любой request/attempt (включая terminal/partial/restored состояние),
+   передаётся отдельным `protected_orphans`, считается в quota и не удаляется
+   после TTL. Перед reclaim проверяются metadata/file consistency и SHA-256 +
+   size для bootstrap metadata rows и metadata-less orphan files; для task
+   artifact rows (которые bootstrap-reclaim не удаляет и которые не входят в
+   bootstrap quota) под `artifact_lock` проверяются только cheap metadata/size
+   invariants, а полный SHA-256 перепроверяется при фактическом использовании,
+   чтобы не читать/хешировать неограниченный накопленный task-artifact volume
+   под lock. Inconsistency или corruption fail-closed с сохранением evidence.
+   Reclaim удаляет только unprotected orphan/terminal после TTL; отдельный
+   storage subsystem/БД/volume не создаётся.
 
 Ответ (200):
 
@@ -669,15 +692,28 @@ caller/DB не поставляет historical scope/baseline. `install_policy_a
 История `owner_local_policy_v2_events`/rules, V1 legacy DENY, previous epochs,
 revision и остальные grants не переписываются/не сбрасываются; active
 `PENDING`/`APPROVED`/`DISPATCHED` останавливают переход fail-closed.
-`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` доступен как явный
-owner-reviewed opt-in release flag (принимается только с `UNIFIED_V2`), при
-этом source-derived predecessor также применяется при включённом bootstrap
-gate в trusted composition. Disabled rollout того же source на старом state
-не меняет authority/events; rollback disabled после enabled-migration
-падает fail-closed (no silent authority reset). Source tests проверяют
-isolated state copies, restart/epoch preservation и контроллерную
-совместимость; реальная live authority migration остаётся отдельным
-owner-managed release по UC-GW-005.
+`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` — обязательный явный
+owner-reviewed opt-in для миграции persisted authority: при
+`allow_bootstrap_main_policy_upgrade=False` (или отсутствии этого release
+значения) включение bootstrap gate на существующем state падает fail-closed и
+не меняет authority/events; source-derived predecessor передаётся только при
+явном флаге. Тот же predecessor встроен в reviewed registry successor
+composition: `RegistryAuthorityPredecessor` комбинирует снятие bootstrap с
+Registry/functional predecessor variants (historical functional epochs не
+получают bootstrap baseline/scope), а `ReviewedRegistrySuccessor.install` /
+`_restore_incumbent_history`, `CompositeUnifiedCore.install_reviewed`,
+`reviewed_additive_authority` и `ReviewedEnrollmentAddition.validate`
+восстанавливают historical enrollment epochs/witness без bootstrap и добавляют
+bootstrap в successor epoch. Это работает для schema v1/v2/v3
+`ReviewedHistoryEvidence`, `latestPin=true` и `frozenHandoff`, сохраняя
+protected witnesses, owner decisions/events, grants, historical epochs и
+digest verification. Disabled rollout того же source на старом state не
+меняет authority/events; rollback disabled после enabled-migration падает
+fail-closed (no silent authority reset). Source tests проверяют isolated state
+copies, restart/epoch preservation, combined functional/bootstrap migration,
+historical enrollment edge + latestPin/frozenHandoff profile, explicit false
+flag failure и контроллерную совместимость; реальная live authority migration
+остаётся отдельным owner-managed release по UC-GW-005.
 
 ### 3.11 Owner-only read-only разбор unresolved `PUSH_STARTED`
 
@@ -709,7 +745,7 @@ table и protected artifacts.
 | Дубликат/повтор одного UUID или повторный WRITE при незакрытой попытке | Core requestId uniqueness/payload fingerprint; adapter prior receipt; attempt journal; DISPATCHED before effect; blocking по verified immutable `repositoryId` (case/alias/rename/different digest) при PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED или unresolved `PUSH_STARTED`; unreliable marker commit → `UNCERTAIN` без push | Crash до receipt → DISPATCHED/UNCERTAIN; no replay; owner read-only runbook/closure; attempt journal не сбрасывается |
 | Partial/lost response после push | Durable receipt written only after creation proof + two-channel readback; core reconcile reads receipt only; no receipt → no EXECUTED claim | Нельзя доказать авторство эффекта без receipt; owner read-only readback/разбор |
 | Смена repo visibility/default branch/archived/ID после approval | Preview includes immutable repo state; Core re-prepare equality; fresh pre-push repo check; post-push repo check; drift → STALE/UNCERTAIN | Изменение после receipt не отменяет созданный ref; неатомарность внешних owner-операций признаётся |
-| Orphan/unsubmitted artifacts / DoS | Квота 16 artifacts / 128 MiB в существующем Store; idempotent same digest; bounded lazy reclaim только unprotected orphan/terminal после TTL; защита active ASK/UNCERTAIN/unresolved attempts и protected metadata-less orphans; metadata/file inconsistency fail-closed с сохранением evidence | Quota full при только защищённых артефактах → DENY до owner/manual review |
+| Orphan/unsubmitted artifacts / DoS | Квота 16 artifacts / 128 MiB в существующем Store; idempotent same digest; bounded lazy reclaim только unprotected orphan/terminal после TTL; защита active ASK/UNCERTAIN/unresolved attempts, всех requests с artifactSha256 и protected metadata-less orphans (включая ordinary native Git evidence); metadata/file inconsistency fail-closed с сохранением evidence; task artifacts не удаляются и не хешируются полностью под lock | Quota full при только защищённых артефактах → DENY до owner/manual review; metadata-less orphan без ссылок/с валидным digest может быть reclaimable после TTL |
 | Sensitive workflow files в истории | Python path projection flags `.github/workflows/*` in `sensitivePaths`; owner ASK sees paths; bundle still exact | Owner должен вручную review workflow history до approve; локальный scan дополнительный |
 
 ## 5. Критерии приёмки
@@ -790,10 +826,14 @@ live/CI/release как пройденные.
   quota; idempotent same digest не расходует квоту; превышение → DENY
   `GITHUB_BOOTSTRAP_ARTIFACT_QUOTA_EXCEEDED`; lazy reclaim удаляет только
   unprotected orphan/terminal после TTL; artifacts, связанные с
-  PENDING/APPROVED/DISPATCHED/UNCERTAIN или unresolved `PUSH_STARTED`, и
-  protected metadata-less orphans не удаляются; metadata/file inconsistency
-  fail-closed с сохранением evidence; crash file→SQLite и TTL quota пути
-  проверены; отдельный storage subsystem/volume/БД не создаётся.
+  PENDING/APPROVED/DISPATCHED/UNCERTAIN/CLOSED_UNCONFIRMED, unresolved
+  `PUSH_STARTED`, ordinary native Git request с `params.artifactSha256`, и
+  protected metadata-less orphans (включая terminal/restored reference)
+  не удаляются; unknown state/malformed reference/`CONFIRMED` без receipt
+  fail-closed; metadata/file inconsistency fail-closed с сохранением evidence;
+  crash file→SQLite и TTL quota пути проверены; task artifact rows не входят в
+  bootstrap quota и не удаляются bootstrap-reclaim; отдельный storage
+  subsystem/volume/БД не создаётся.
 - [ ] Readback mismatch/один канал недоступен/лишний tag/смена repoId → UNCERTAIN,
   no receipt.
 - [ ] Negative tests для bundle limits, object/path/history limits, missing
@@ -969,9 +1009,11 @@ preview). Для v1 также приняты и реализованы:
 (b) PR/CI/owner merge, отдельный Gateway release по UC-GW-005; (c) owner
 создаёт пустой private repo, подтверждает immutable `repositoryId` и доступ
 существующего минимального token без расширения scopes; (d) live acceptance
-по §5.3. Для действующего `UnifiedPolicyCore` owner-policy authority в source
-подготовлен и проверен штатный owner-reviewed transition (§3.10,
-`BootstrapMainAuthorityPredecessor`/`OWNER_BOOTSTRAP_MAIN_V1`), сохраняющий
-epochs/events/decisions/rules/legacy DENY/other grants; отдельный live
+по §5.3. Для действующего `UnifiedPolicyCore`/reviewed Registry successor
+owner-policy authority в source подготовлен и проверен штатный
+owner-reviewed transition (§3.10, `BootstrapMainAuthorityPredecessor`/
+`OWNER_BOOTSTRAP_MAIN_V1`), сохраняющий protected witnesses/epochs/events/
+decisions/rules/legacy DENY/other grants и требующий явного
+`allow_bootstrap_main_policy_upgrade=True` для миграции; отдельный live
 owner-managed release с этим переходом не выполнялся. Не считать
 source-тесты, merge или его отсутствие live acceptance.

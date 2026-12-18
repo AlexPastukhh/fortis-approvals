@@ -120,13 +120,84 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
             return self._bootstrap_attempt_conflict(
                 connection,repository_id,exclude_request_id=exclude_request_id)
 
-    def _bootstrap_require_admitted(self,actor,repository,canonical_repository):
-        # Exact/legacy DENY remains authoritative for the verified canonical
-        # repository identity, even when a caller used a case/alias form.
+    def _bootstrap_record_repository_names(self,repository_id,*names):
+        values=[]
+        for name in names:
+            if (type(name) is str and 0<len(name)<=200 and
+                    name not in values):
+                values.append(name)
+        if values:
+            with self._db() as db:
+                db.executemany(
+                    'INSERT OR IGNORE INTO bootstrap_repository_names VALUES(?,?)',
+                    [(repository_id,name) for name in values])
+
+    def _bootstrap_repository_aliases(self,repository_id,repository,info):
+        names={repository,info['repositoryCanonical'],
+               info['repositoryFullName']}
+        if '/' in info['repositoryFullName']:
+            names.add(info['repositoryFullName'].split('/',1)[1])
+        with self._db() as db:
+            names.update(row[0] for row in db.execute(
+                'SELECT name FROM bootstrap_repository_names WHERE repository_id=?',
+                (repository_id,)))
+            names.update(row[0] for row in db.execute(
+                'SELECT DISTINCT repository FROM bootstrap_attempts WHERE repository_id=?',
+                (repository_id,)))
         core=self._bootstrap_core()
-        targets=(repository,) if repository==canonical_repository else (
-            repository,canonical_repository)
-        for target in targets:
+        with core._db() as db:
+            names.update(row[0] for row in db.execute(
+                "SELECT DISTINCT json_extract(payload,'$.target') FROM requests "
+                "WHERE json_extract(payload,'$.service')='github' "
+                "AND json_extract(payload,'$.operation')='bootstrap_main' "
+                "AND json_extract(payload,'$.params.repositoryId')=?",
+                (repository_id,)))
+        return names
+
+    def _bootstrap_exact_policy_targets(self,actor,alias_casefolds):
+        core=self._bootstrap_core()
+        candidates=set()
+        def collect(mapping):
+            for key in list(mapping):
+                if (type(key) is tuple and len(key)==4 and key[0]==actor and
+                        key[1]=='github' and key[2]=='bootstrap_main' and
+                        type(key[3]) is str and
+                        key[3].casefold() in alias_casefolds):
+                    candidates.add(key[3])
+        collect(core.policies)
+        snapshot=getattr(core,'_snapshot',None)
+        if callable(snapshot):
+            with core._db() as db:
+                db.execute('BEGIN')
+                _,overlay,legacy=snapshot(db)
+            collect(overlay)
+            collect(legacy)
+        elif getattr(core,'_local_policy_initialized',False) is True:
+            with core._db() as db:
+                rows=db.execute(
+                    'SELECT target FROM owner_local_denials WHERE actor=? '
+                    'AND service=? AND operation=?',
+                    (actor,'github','bootstrap_main')).fetchall()
+            for (target,) in rows:
+                if type(target) is str and target.casefold() in alias_casefolds:
+                    candidates.add(target)
+        return candidates
+
+    def _bootstrap_require_admitted(self,actor,repository,info):
+        # Exact/legacy DENY is bound to the verified repository identity,
+        # including case variants and historical names after rename. Scan
+        # authoritative policy sources for exact targets matching any alias;
+        # never trust only the caller-supplied/current spelling.
+        core=self._bootstrap_core()
+        aliases=self._bootstrap_repository_aliases(
+            info['repositoryId'],repository,info)
+        alias_casefolds={name.casefold() for name in aliases
+                         if type(name) is str and name}
+        targets={repository,info['repositoryCanonical']}
+        targets.update(self._bootstrap_exact_policy_targets(
+            actor,alias_casefolds))
+        for target in sorted((name for name in targets if type(name) is str),
+                             key=lambda value:(value.casefold(),value)):
             policy=core._policy(actor,dict(service='github',
                 operation='bootstrap_main',target=target))
             require(policy=='ASK','OPERATION_DENIED')
@@ -135,8 +206,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         require(self.bootstrap_main_enabled(),'GITHUB_BOOTSTRAP_MAIN_DISABLED')
         info=self._bootstrap_repo_info(payload['target'],
             expected_repository_id=payload['params']['repositoryId'])
-        self._bootstrap_require_admitted(actor,payload['target'],
-            info['repositoryCanonical'])
+        self._bootstrap_require_admitted(actor,payload['target'],info)
         require(not self._bootstrap_unresolved(info['repositoryId'],db),
                 'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
 
@@ -163,23 +233,72 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
     def _bootstrap_protected_digests(self):
         protected=set()
         core=self._bootstrap_core()
+        # The artifact store is shared by all native Git operations. Collect
+        # every Core request that references an artifact digest, not only
+        # bootstrap_main, so push_commits evidence/orphans cannot be reclaimed.
         with core._db() as db:
             rows=db.execute(
-                "SELECT id,state,json_extract(payload,'$.params.artifactSha256') "
-                "FROM requests WHERE json_extract(payload,'$.service')='github' "
-                "AND json_extract(payload,'$.operation')='bootstrap_main'").fetchall()
-        for ident,state,artifact in rows:
+                "SELECT id,state,json_extract(payload,'$.service'),"
+                "json_extract(payload,'$.operation'),"
+                "json_extract(payload,'$.params.artifactSha256') "
+                "FROM requests WHERE json_extract(payload,'$.params.artifactSha256') "
+                "IS NOT NULL").fetchall()
+        for ident,state,service,operation,artifact in rows:
+            bootstrap=service=='github' and operation=='bootstrap_main'
+            code=('GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID' if bootstrap
+                  else 'WORKFLOW_ARTIFACT_REFERENCE_INVALID')
             require(type(state) is str and (state in _BOOTSTRAP_SAFE_TERMINAL or
                     state in _BOOTSTRAP_BLOCKING_STATES) and
                     type(artifact) is str and re.fullmatch('[0-9a-f]{64}',artifact),
-                    'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID')
+                    code)
             if state not in _BOOTSTRAP_SAFE_TERMINAL:
                 protected.add(artifact)
         with self._db() as db:
+            attempts=db.execute(
+                'SELECT request_id,phase,artifact_sha256 FROM bootstrap_attempts'
+            ).fetchall()
+            receipts={row[0]:row[1] for row in db.execute(
+                'SELECT request_id,result FROM receipts')}
+        for ident,phase,artifact in attempts:
+            require(type(ident) is str and phase in ('PUSH_STARTED','CONFIRMED') and
+                    type(artifact) is str and re.fullmatch('[0-9a-f]{64}',artifact),
+                    'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID')
+            if phase=='PUSH_STARTED':
+                protected.add(artifact)
+                continue
+            raw=receipts.get(ident)
+            try: receipt=json.loads(raw) if type(raw) is str else None
+            except (TypeError,ValueError): receipt=None
+            # A CONFIRMED attempt without its exact receipt is inconsistent
+            # restored/partial evidence: fail closed instead of deleting bytes.
+            require(type(receipt) is dict and receipt.get('requestId')==ident and
+                    receipt.get('operation')=='bootstrap_main' and
+                    receipt.get('artifactSha256')==artifact and
+                    receipt.get('creationConfirmed') is True,
+                    'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID')
+        return frozenset(protected)
+
+    def _bootstrap_protected_orphan_digests(self):
+        # A metadata-less orphan cannot be safely classified as terminal even
+        # when the owning request/attempt is terminal: preserve any artifact
+        # digest referenced by existing native Git history or attempt journal.
+        protected=set(self._bootstrap_protected_digests())
+        core=self._bootstrap_core()
+        with core._db() as db:
             rows=db.execute(
-                "SELECT artifact_sha256 FROM bootstrap_attempts WHERE phase!='CONFIRMED'").fetchall()
+                "SELECT json_extract(payload,'$.params.artifactSha256') FROM requests "
+                "WHERE json_extract(payload,'$.params.artifactSha256') IS NOT NULL"
+            ).fetchall()
         for (artifact,) in rows:
-            require(type(artifact) is str and re.fullmatch('[0-9a-f]{64}',artifact),
+            require(type(artifact) is str and
+                    re.fullmatch('[0-9a-f]{64}',artifact),
+                    'WORKFLOW_ARTIFACT_REFERENCE_INVALID')
+            protected.add(artifact)
+        with self._db() as db:
+            rows=db.execute('SELECT artifact_sha256 FROM bootstrap_attempts').fetchall()
+        for (artifact,) in rows:
+            require(type(artifact) is str and
+                    re.fullmatch('[0-9a-f]{64}',artifact),
                     'GITHUB_BOOTSTRAP_ARTIFACT_REFERENCE_INVALID')
             protected.add(artifact)
         return frozenset(protected)
@@ -208,6 +327,8 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         require(raw['private'] is True,'GITHUB_BOOTSTRAP_REPO_NOT_PRIVATE')
         if expected_repository_id is not None and repository_id!=expected_repository_id:
             raise Denied('GITHUB_BOOTSTRAP_REPOSITORY_ID_MISMATCH')
+        self._bootstrap_record_repository_names(
+            repository_id,repository,canonical,full)
         return dict(repositoryId=repository_id,repositoryFullName=full,
                     repositoryCanonical=canonical,
                     repositoryPrivate=True,defaultBranch='main')
@@ -295,8 +416,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         validate_github_action('bootstrap_main',repo,p)
         row,data=self._bootstrap_artifact(request)
         info=self._bootstrap_repo_info(repo,expected_repository_id=p['repositoryId'])
-        self._bootstrap_require_admitted(self.actor,repo,
-            info['repositoryCanonical'])
+        self._bootstrap_require_admitted(self.actor,repo,info)
         remote=self._bootstrap_remote_absent(repo)
         preview=dict(operation='bootstrap_main',repository=repo,
             repositoryId=info['repositoryId'],
@@ -319,8 +439,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
         self._repo(repository);sha(expected_main_sha)
         require(type(data) is bytes and 0<len(data)<=MAX_BUNDLE,'GIT_BUNDLE_LIMIT')
         info=self._bootstrap_repo_info(repository)
-        self._bootstrap_require_admitted(self.actor,repository,
-            info['repositoryCanonical'])
+        self._bootstrap_require_admitted(self.actor,repository,info)
         # Fail closed before remote/bundle work when the verified repository
         # identity already has an active/unresolved attempt. Rechecked under
         # the admission lock below to close the race with Core submit.
@@ -336,8 +455,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
             locked_info=self._bootstrap_repo_info(repository)
             require(locked_info['repositoryId']==info['repositoryId'],
                     'GITHUB_BOOTSTRAP_REPOSITORY_ID_MISMATCH')
-            self._bootstrap_require_admitted(self.actor,repository,
-                locked_info['repositoryCanonical'])
+            self._bootstrap_require_admitted(self.actor,repository,locked_info)
             require(not self._bootstrap_unresolved(locked_info['repositoryId']),
                     'GITHUB_BOOTSTRAP_ATTEMPT_UNRESOLVED')
             metadata=dict(metadata,repositoryId=locked_info['repositoryId'])
@@ -345,8 +463,10 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                                   if k not in ('kind','stagedAtUtc')}).encode())<=200000,
                     'GITHUB_BOOTSTRAP_HISTORY_LIMIT')
             protected=self._bootstrap_protected_digests()
+            protected_orphans=self._bootstrap_protected_orphan_digests()
             stored=self.workflow.stage_bootstrap_artifact(
-                self.actor,digest,data,metadata,protected=protected)
+                self.actor,digest,data,metadata,protected=protected,
+                protected_orphans=protected_orphans)
         self._bootstrap_metadata(stored)
         require(stored['repository']==repository and
                 stored['expectedMainSha']==expected_main_sha and
@@ -467,8 +587,7 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                     # are not atomic with SQLite; mismatch still stops pre-push.
                     info=self._bootstrap_repo_info(repo,
                         expected_repository_id=p['repositoryId'])
-                    self._bootstrap_require_admitted(self.actor,repo,
-                        info['repositoryCanonical'])
+                    self._bootstrap_require_admitted(self.actor,repo,info)
                 except Stale:
                     raise
                 except Denied as exc:
@@ -563,6 +682,9 @@ class NativeGitHubAdapter(AnalysisGitHubAdapter):
                        "ON bootstrap_attempts(repository,phase)")
             db.execute("CREATE INDEX IF NOT EXISTS bootstrap_attempts_repository_id "
                        "ON bootstrap_attempts(repository_id,phase)")
+            db.execute("""CREATE TABLE IF NOT EXISTS bootstrap_repository_names(
+                repository_id INTEGER NOT NULL, name TEXT NOT NULL,
+                PRIMARY KEY(repository_id,name))""")
         if config.dynamic_repositories:
             # No second repository allowlist: upstream token determines access.
             # Legacy single-repository mode remains the default until owner rollout.

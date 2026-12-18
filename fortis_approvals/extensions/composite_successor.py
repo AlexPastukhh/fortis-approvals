@@ -394,7 +394,8 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
     def install_reviewed(self, *, history, enrollment, choices, scope_binding,
                          expected_predecessor_digest, expected_successor_digest,
                          expected_companion_digest, transition, semantic_enrollment=None,
-                         release_active=False, expansion=None):
+                         release_active=False, expansion=None,
+                         bootstrap_predecessor=None):
         """Install/reopen the exact reviewed additive epoch on a clone.
 
         Companion schema must already be explicitly installed and checked.
@@ -423,7 +424,7 @@ class CompositeUnifiedCore(MaintenanceCoreMixin, CompositeCoreMixin, UnifiedPoli
             self, predecessor=history.incumbent, enrollment=enrollment, choices=choices,
             scope_binding=scope_binding, expected_predecessor_digest=expected_predecessor_digest,
             expected_successor_digest=expected_successor_digest,semantic_enrollment=semantic_enrollment,
-            expansion=expansion)
+            expansion=expansion, bootstrap_predecessor=bootstrap_predecessor)
         self._reviewed_history = history
         # Use the same read snapshot for the authority, history and companion.
         # An already activated release cannot install a predecessor again.
@@ -600,9 +601,57 @@ class ReviewedRegistrySuccessor:
         return OwnerPrincipalAuth(machine,owners={owner.owner:self.owner_principal},
                                   active_owner=active)
 
+    def _restore_incumbent_history(self, *, core, incumbent_choices,
+                                   incumbent_scope, opt_in,
+                                   registry_predecessor=None,
+                                   bootstrap_predecessor=None,
+                                   release_active=False):
+        removed_bootstrap={}
+        if bootstrap_predecessor is not None:
+            from .owner_policy_r7_v2 import BootstrapMainAuthorityPredecessor
+            need(type(bootstrap_predecessor) is BootstrapMainAuthorityPredecessor
+                 and getattr(opt_in,'allow_bootstrap_main_policy_upgrade',False) is True,
+                 'R7_REGISTRY_BOOTSTRAP_PREDECESSOR_INVALID')
+            additions=bootstrap_predecessor.baseline_additions()
+            need(type(additions) is dict and additions and
+                 all(core.policies.get(key)==value
+                     for key,value in additions.items()),
+                 'R7_REGISTRY_BOOTSTRAP_PREDECESSOR_INVALID')
+            incumbent_choices=dict(bootstrap_predecessor.choices)
+            incumbent_scope=bootstrap_predecessor.predecessor_scope()
+            for key in additions:
+                removed_bootstrap[key]=core.policies.pop(key)
+        try:
+            current=PolicyAdmission(core, incumbent_choices, scope_binding=incumbent_scope)
+            history=self.history
+            expansion=None
+            if type(history) is ReviewedHistoryEvidence:
+                from .owner_policy_r7_v2 import reviewed_mirror_v1_previous_scope
+                with core._db() as db:
+                    db.execute('PRAGMA query_only=ON')
+                    db.execute('BEGIN')
+                    previous_scope=reviewed_mirror_v1_previous_scope(
+                            incumbent_scope,
+                            all_methods=opt_in.allow_all_method_policy_upgrade)
+                    if history.expansion is not None:
+                        expansion=history.expansion
+                        history,incumbent_choices,incumbent_scope=history.restore_enrollment(
+                            core,db,current=current,predecessor=registry_predecessor,
+                            previous_scope=previous_scope,
+                            release_active=(release_active or not self.transition))
+                        current=history.incumbent
+                    else:
+                        history=history.restore(core,db,current=current,
+                            predecessor=registry_predecessor,previous_scope=previous_scope)
+            need(current.sha == history.incumbent.sha,
+                 'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED')
+            return history,expansion,incumbent_choices,incumbent_scope,current
+        finally:
+            core.policies.update(removed_bootstrap)
+
     def install(self, *, core, portal, ingress, machine_base, native, reader,
                 incumbent_choices, incumbent_scope, opt_in, registry_predecessor=None,
-                release_active=False, release_handoff=None):
+                bootstrap_predecessor=None, release_active=False, release_handoff=None):
         from .composite_authority import ContextAdmission
         from .maintenance_ingress import (MaintenanceIngress, RouteAdmission,
                                           machine_health_probe, owner_passive_route)
@@ -639,25 +688,12 @@ class ReviewedRegistrySuccessor:
         core.adapters['release']=merge
         # Keep the independently reconstructed incumbent policy and source
         # coordinates. New exact coordinates start DENY for owner review.
-        current = PolicyAdmission(core, incumbent_choices, scope_binding=incumbent_scope)
-        history = self.history
-        expansion=None
-        if type(history) is ReviewedHistoryEvidence:
-            from .owner_policy_r7_v2 import reviewed_mirror_v1_previous_scope
-            with core._db() as db:
-                db.execute('PRAGMA query_only=ON')
-                db.execute('BEGIN')
-                previous_scope=reviewed_mirror_v1_previous_scope(
-                        incumbent_scope, all_methods=opt_in.allow_all_method_policy_upgrade)
-                if history.expansion is not None:
-                    expansion=history.expansion
-                    history,incumbent_choices,incumbent_scope=history.restore_enrollment(
-                        core,db,current=current,predecessor=registry_predecessor,previous_scope=previous_scope,release_active=(release_active or not self.transition))
-                    current=history.incumbent
-                else:
-                    history = history.restore(core,db,current=current,predecessor=registry_predecessor,
-                                              previous_scope=previous_scope)
-        need(current.sha == history.incumbent.sha, 'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED')
+        (history,expansion,incumbent_choices,incumbent_scope,current)=(
+            self._restore_incumbent_history(core=core,
+                incumbent_choices=incumbent_choices,incumbent_scope=incumbent_scope,
+                opt_in=opt_in,registry_predecessor=registry_predecessor,
+                bootstrap_predecessor=bootstrap_predecessor,
+                release_active=release_active))
         if expansion is not None:
             reviewed=loads_strict(expansion._review)
             if reviewed['schemaVersion']==3:
@@ -699,12 +735,16 @@ class ReviewedRegistrySuccessor:
         core.adapters['registry']=group
         scope=enrollment_successor_scope(incumbent_scope,self.context,self.semantic,
             expansion.machine_adoption if expansion is not None else None)
+        if bootstrap_predecessor is not None:
+            choices=bootstrap_predecessor.apply_choices(choices)
+            scope=bootstrap_predecessor.apply_scope(scope)
         core.install_reviewed(history=history,enrollment=self.context,
             semantic_enrollment=self.semantic,choices=choices,scope_binding=scope,
             expected_predecessor_digest=history.incumbent.sha,
             expected_successor_digest=self.successor_digest,
             expected_companion_digest=self.companion_digest,transition=self.transition,
-            release_active=release_active,expansion=expansion)
+            release_active=release_active,expansion=expansion,
+            bootstrap_predecessor=bootstrap_predecessor)
 
         portal.strong_operations |= frozenset((key[1],key[2]) for key,values
             in core.authority.choices.items() if 'ASK' in values)

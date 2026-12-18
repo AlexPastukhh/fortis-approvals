@@ -106,6 +106,441 @@ class SuccessorTests(unittest.TestCase):
         return OwnerPolicyEditor(core, self.owner, source_digest=fixture.SOURCE,
                                  credential_generation=lambda: fixture.CREDS)
 
+    def test_bootstrap_transition_preserves_sealed_successor_history_and_reopens(self):
+        from copy import deepcopy
+        from fortis_approvals.core import canonical, loads_strict
+        from fortis_approvals.extensions.composite_successor import ReviewedRegistrySuccessor
+        from fortis_approvals.extensions.owner_policy_r7_v2 import (
+            R7UnifiedPolicySourceOptIn, BootstrapMainAuthorityPredecessor)
+        ordinary = SyntheticAdapter(self.root / 'bootstrap-successor-ordinary.sqlite')
+        old_github = {
+            'owner': 'PilotOwner', 'repository': 'sandbox',
+            'branch_prefix': 'fortis-e2e/', 'file_pr_branch': '',
+            'ci_reads': False, 'native_worktree': True, 'required_workflows': [],
+            'bootstrap_task': '', 'dynamic_repositories': True,
+            'ci_control_repositories': [], 'cd_read_repositories': []}
+        old_scope = {
+            'origin': 'bootstrap-successor',
+            'github': old_github,
+            'readGrants': {ACTOR: [['github', 'list_branches']]},
+            'writeGrants': {ACTOR: [['github', 'push_commits']]}}
+        old_path = self.root / 'bootstrap-successor-old.sqlite'
+        old_core = UnifiedPolicyCore(old_path,
+            adapters={'synthetic': ordinary},
+            policies={OLD: 'ALLOW'}, authenticator=self.auth,
+            owner_verifier=self.owner, policy_version='old-bs')
+        old_core.install_policy_authority({OLD: {'DENY', 'ALLOW'}},
+                                          scope_binding=old_scope)
+        old_core = UnifiedPolicyCore(old_path,
+            adapters={'synthetic': ordinary},
+            policies={OLD: 'ALLOW'}, authenticator=self.auth,
+            owner_verifier=self.owner, policy_version='old-bs')
+        old_core.install_policy_authority({OLD: ALL}, scope_binding=old_scope,
+            reviewed_upgrade_from={OLD: {'DENY', 'ALLOW'}})
+        old_witness = snapshot(old_core, lambda db: authority_witness(old_core, db))
+        history = snapshot(old_core, lambda db: ReviewedHistory(old_core, db,
+            expected_witness_digest=digest(old_witness)))
+        sealed = loads_strict(canonical(history.seal()))
+        evidence = ReviewedHistoryEvidence(sealed, expected_digest=digest(sealed))
+        legacy = snapshot(old_core, legacy_schema_witness)
+        with old_core._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            install_checked(db, expected=legacy)
+        bootstrap_coord = (ACTOR, 'github', 'bootstrap_main')
+        enabled_choices = {OLD: ALL, bootstrap_coord: {'DENY', 'ASK'}}
+        enabled_scope = deepcopy(old_scope)
+        enabled_scope['github'] = {**old_github, 'bootstrap_main': True}
+        enabled_scope['writeGrants'][ACTOR] = sorted(
+            [*old_scope['writeGrants'][ACTOR],
+             ['github', 'bootstrap_main']])
+        opt_in = R7UnifiedPolicySourceOptIn(fixture.SOURCE, lambda: fixture.CREDS,
+            allow_bootstrap_main_policy_upgrade=True)
+        def make_core():
+            binding = Binding()
+            adapter = GroupAdapter(binding=binding, ordinary=ordinary)
+            core = CompositeUnifiedCore(old_path,
+                adapters={'registry': adapter, 'synthetic': ordinary,
+                          'github': object()},
+                policies={OLD: 'ALLOW', bootstrap_coord: 'ASK'},
+                authenticator=self.auth, owner_verifier=self.owner,
+                policy_version='successor-bs')
+            adapter.core = binding.core = core
+            instance = str(uuid.uuid4())
+            ctrl = maintenance_fixture.Controller(instance, 'b' * 64)
+            hold_view = {'instanceId': instance, 'scopeDigest': 'b' * 64,
+                'snapshotRevision': 0, 'eventDigest': 'a' * 64, 'holds': []}
+            core.bind_maintenance(MaintenanceGate(instance_id=instance,
+                scope_digest='b' * 64, generation=maintenance_fixture.OLD,
+                read_interlock=ctrl.read, read_holds=lambda: hold_view))
+            return core, binding
+        core, binding = make_core()
+        bootstrap_predecessor = BootstrapMainAuthorityPredecessor(
+            core, enabled_scope, enabled_choices, all_methods=False)
+        successor = object.__new__(ReviewedRegistrySuccessor)
+        successor.history = evidence
+        successor.transition = True
+        # Without the reviewed bootstrap predecessor, the sealed incumbent
+        # authority cannot be reconstructed (isolated reproduction).
+        with self.assertRaisesRegex(Denied,
+                'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED'):
+            successor._restore_incumbent_history(core=core,
+                incumbent_choices=enabled_choices,
+                incumbent_scope=enabled_scope, opt_in=opt_in)
+        restored, expansion, incumbent_choices, incumbent_scope, current = (
+            successor._restore_incumbent_history(core=core,
+                incumbent_choices=enabled_choices,
+                incumbent_scope=enabled_scope, opt_in=opt_in,
+                bootstrap_predecessor=bootstrap_predecessor))
+        self.assertIsNone(expansion)
+        self.assertEqual(restored.incumbent.sha, old_core.authority.sha)
+        self.assertEqual(current.sha, old_core.authority.sha)
+        self.assertEqual(incumbent_scope, old_scope)
+        self.assertEqual(dict(incumbent_choices), dict(old_core.authority.choices))
+        # Install the exact additive successor authority: new enrollment
+        # coordinates + bootstrap_main in one epoch over the sealed incumbent.
+        for coord in (PARENT, *CHILDREN):
+            core.policies[coord] = 'DENY'
+        choices = bootstrap_predecessor.apply_choices({
+            **dict(incumbent_choices),
+            **{coord: ALL for coord in (PARENT, *CHILDREN)}})
+        scope = bootstrap_predecessor.apply_scope({
+            **incumbent_scope, 'compositeContext': self.enrollment.sha})
+        self.binding.admission = None
+        successor_digest = PolicyAdmission(
+            core, choices, scope_binding=scope).sha
+        companion = digest(snapshot(core, inspect_companion))
+        core.install_reviewed(history=restored, enrollment=self.enrollment,
+            choices=choices, scope_binding=scope,
+            expected_predecessor_digest=restored.incumbent.sha,
+            expected_successor_digest=successor_digest,
+            expected_companion_digest=companion, transition=True,
+            bootstrap_predecessor=bootstrap_predecessor)
+        self.assertEqual(core.authority.sha, successor_digest)
+        self.assertEqual(core.authority.baseline[bootstrap_coord], 'ASK')
+        self.assertEqual(core.authority.choices[bootstrap_coord],
+                         {'DENY', 'ASK'})
+        after = snapshot(core, lambda db: authority_witness(core, db))
+        self.assertEqual(compare_authority_epoch(old_witness, after,
+            expected_successor_digest=successor_digest),
+            'AUTHORITY_HISTORY_MATCH_ONLY')
+        self.assertEqual(after['epochCount'], old_witness['epochCount'] + 1)
+        # Reopen on the migrated authority adds no epoch and preserves it.
+        reopened, _ = make_core()
+        reopened_successor = object.__new__(ReviewedRegistrySuccessor)
+        reopened_successor.history = evidence
+        reopened_successor.transition = True
+        restored2, _, _, _, _ = reopened_successor._restore_incumbent_history(
+            core=reopened, incumbent_choices=enabled_choices,
+            incumbent_scope=enabled_scope, opt_in=opt_in,
+            bootstrap_predecessor=bootstrap_predecessor)
+        for coord in (PARENT, *CHILDREN):
+            reopened.policies[coord] = 'DENY'
+        reopened.install_reviewed(history=restored2,
+            enrollment=self.enrollment, choices=choices,
+            scope_binding=scope,
+            expected_predecessor_digest=restored2.incumbent.sha,
+            expected_successor_digest=successor_digest,
+            expected_companion_digest=companion, transition=False,
+            release_active=True, bootstrap_predecessor=bootstrap_predecessor)
+        self.assertEqual(reopened.authority.sha, successor_digest)
+        reopened_witness = snapshot(reopened,
+            lambda db: authority_witness(reopened, db))
+        self.assertEqual(reopened_witness, after)
+
+    def test_bootstrap_migration_with_historical_enrollment_latest_pin_and_flag(self):
+        from contextlib import closing
+        from copy import deepcopy
+        from fortis_approvals.core import canonical, loads_strict
+        from fortis_approvals.extensions.composite_authority import (
+            ContextEnrollment, ContextGrant, ReviewedEnrollmentAddition,
+            enrollment_successor_scope)
+        from fortis_approvals.extensions.composite_contract import definition
+        from fortis_approvals.extensions.composite_successor import ReviewedRegistrySuccessor
+        from fortis_approvals.extensions.owner_policy_r7_v2 import (
+            BootstrapMainAuthorityPredecessor, R7UnifiedPolicySourceOptIn)
+        from fortis_approvals.extensions.semantic_enrollment import SemanticEnrollment
+        from fortis_approvals.extensions.successor_runtime import ProtectedRegistrySuccessor
+        from fortis_approvals.integrations.registry.read_contract import REPOSITORY
+        from fortis_approvals.integrations.registry_contracts import semantic_contract as sc
+        ordinary = SyntheticAdapter(self.root / 'bootstrap-enroll-ordinary.sqlite')
+        old_github = {
+            'owner': 'PilotOwner', 'repository': 'sandbox',
+            'branch_prefix': 'fortis-e2e/', 'file_pr_branch': '',
+            'ci_reads': False, 'native_worktree': True, 'required_workflows': [],
+            'bootstrap_task': '', 'dynamic_repositories': True,
+            'ci_control_repositories': [], 'cd_read_repositories': []}
+        old_scope = {
+            'origin': 'bootstrap-enrollment',
+            'github': old_github,
+            'readGrants': {ACTOR: [['github', 'list_branches']]},
+            'writeGrants': {ACTOR: [['github', 'push_commits']]}}
+        old_path = self.root / 'bootstrap-enrollment-old.sqlite'
+        old_core = UnifiedPolicyCore(old_path, adapters={'synthetic': ordinary},
+            policies={OLD: 'ALLOW'}, authenticator=self.auth,
+            owner_verifier=self.owner, policy_version='old-enrollment')
+        old_core.install_policy_authority({OLD: ALL}, scope_binding=old_scope)
+        # Preserve an owner decision/event made before both enrollment and
+        # bootstrap migration.
+        editor = self.make_editor(old_core)
+        with old_core._db() as db:
+            revision, _, _ = old_core._snapshot(db)
+        candidate = dict(actor=OLD[0], provider=OLD[1], operation=OLD[2],
+            scope='exact', target=OLD[3], expectedPolicy='ALLOW',
+            desiredPolicy='DENY', expectedRevision=revision,
+            expectedPolicyVersion=old_core.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = editor.begin(self.owner._session, self.owner._csrf, candidate)
+        editor.finish(self.owner._session, self.owner._csrf,
+            begun['ceremonyId'], {'syntheticTestOnlyUv': True}, begun['change'])
+        old_witness = snapshot(old_core, lambda db: authority_witness(old_core, db))
+        old_history = snapshot(old_core, lambda db: ReviewedHistory(old_core, db,
+            expected_witness_digest=digest(old_witness)))
+        grants = tuple(ContextGrant(ACTOR, PARENT[2], PARENT[3], child[3],
+            REPOSITORY, child[3], 'test',
+            definition('registry', PARENT[2]).definition_digest)
+            for child in CHILDREN)
+        context_rows = sorted([grant.record() for grant in grants], key=canonical)
+        context = ContextEnrollment(grants, source_digest=fixture.SOURCE,
+            expected_digest=digest({'schemaVersion': 1,
+                'sourceDigest': fixture.SOURCE, 'grants': context_rows}))
+        def semantic(rows):
+            return SemanticEnrollment(rows, source_digest=fixture.SOURCE,
+                expected_digest=sc.digest({'schemaVersion': 1,
+                    'sourceDigest': fixture.SOURCE,
+                    'grants': sorted(rows, key=sc.canonical)}))
+        subject = {'repository': REPOSITORY, 'targetId': 'a',
+                   'environment': 'test'}
+        old_row = {'actor': ACTOR, 'service': 'registry',
+            'operation': 'get_component', 'target': 'scope',
+            'subject': subject}
+        old_semantic = semantic([old_row])
+        semantic_coord = (ACTOR, 'registry', 'get_component', 'scope')
+        legacy = snapshot(old_core, legacy_schema_witness)
+        with old_core._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            install_checked(db, expected=legacy)
+        def make_core(path, policies):
+            binding = Binding()
+            adapter = GroupAdapter(binding=binding, ordinary=ordinary)
+            core = CompositeUnifiedCore(path,
+                adapters={'registry': adapter, 'synthetic': ordinary,
+                          'github': object()},
+                policies=dict(policies), authenticator=self.auth,
+                owner_verifier=self.owner, policy_version='successor-enrollment')
+            adapter.core = binding.core = core
+            instance = str(uuid.uuid4())
+            ctrl = maintenance_fixture.Controller(instance, 'b' * 64)
+            hold_view = {'instanceId': instance, 'scopeDigest': 'b' * 64,
+                'snapshotRevision': 0, 'eventDigest': 'a' * 64, 'holds': []}
+            core.bind_maintenance(MaintenanceGate(instance_id=instance,
+                scope_digest='b' * 64, generation=maintenance_fixture.OLD,
+                read_interlock=ctrl.read, read_holds=lambda: hold_view))
+            return core, binding
+        first_policies = {OLD: 'ALLOW', PARENT: 'DENY',
+            **{coord: 'DENY' for coord in CHILDREN},
+            semantic_coord: 'DENY'}
+        first_choices = {OLD: ALL, PARENT: ALL,
+            **{coord: ALL for coord in CHILDREN}, semantic_coord: ALL}
+        first_scope = {**deepcopy(old_scope),
+            'compositeContext': context.sha, 'semanticScope': old_semantic.sha}
+        first_core, _ = make_core(old_path, first_policies)
+        first_digest = PolicyAdmission(first_core, first_choices,
+            scope_binding=first_scope).sha
+        first_core.install_reviewed(history=old_history,
+            enrollment=context, semantic_enrollment=old_semantic,
+            choices=first_choices, scope_binding=first_scope,
+            expected_predecessor_digest=old_core.authority.sha,
+            expected_successor_digest=first_digest,
+            expected_companion_digest=digest(snapshot(first_core, inspect_companion)),
+            transition=True)
+        self.assertEqual(first_core._policy(ACTOR, dict(service=OLD[1],
+            operation=OLD[2], target=OLD[3])), 'DENY')
+        incumbent_witness = snapshot(first_core,
+            lambda db: authority_witness(first_core, db))
+        incumbent_history = snapshot(first_core,
+            lambda db: ReviewedHistory(first_core, db,
+                expected_witness_digest=digest(incumbent_witness)))
+        next_path = self.root / 'bootstrap-enrollment-next.sqlite'
+        with closing(sqlite3.connect(old_path)) as source, \
+                closing(sqlite3.connect(next_path)) as target:
+            source.backup(target)
+        next_path.chmod(0o600)
+        next_semantic = semantic([old_row, {**old_row,
+            'operation': 'list_components'}])
+        added = (ACTOR, 'registry', 'list_components', 'scope')
+        bootstrap_coord = (ACTOR, 'github', 'bootstrap_main')
+        target_base_scope = enrollment_successor_scope(first_scope,
+            context, next_semantic, None)
+        enabled_runtime_scope = deepcopy(old_scope)
+        enabled_runtime_scope['github'] = {**old_github, 'bootstrap_main': True}
+        enabled_runtime_scope['writeGrants'][ACTOR] = sorted(
+            [*old_scope['writeGrants'][ACTOR],
+             ['github', 'bootstrap_main']])
+        candidate_policies = {OLD: 'ALLOW', bootstrap_coord: 'ASK'}
+        migration_core, _ = make_core(next_path, candidate_policies)
+        derived_choices = {OLD: ALL, bootstrap_coord: {'DENY', 'ASK'}}
+        bootstrap_predecessor = BootstrapMainAuthorityPredecessor(
+            migration_core, enabled_runtime_scope, derived_choices,
+            all_methods=False)
+        self.assertEqual(bootstrap_predecessor.predecessor_scope(), old_scope)
+        self.assertEqual(dict(bootstrap_predecessor.choices),
+                         {OLD: frozenset(ALL)})
+        target_policies = {**first_policies, added: 'DENY',
+            bootstrap_coord: 'ASK'}
+        prospective, _ = make_core(self.root / 'bootstrap-enrollment-prospective.sqlite',
+            target_policies)
+        target_choices = {**first_choices, added: ALL,
+            bootstrap_coord: {'DENY', 'ASK'}}
+        target_scope = bootstrap_predecessor.apply_scope(target_base_scope)
+        target_digest = PolicyAdmission(prospective, target_choices,
+            scope_binding=target_scope).sha
+        review = dict(schemaVersion=1, checkpoint={},
+            proposal={'expectedSourceRevision': 11},
+            task='registry-ordinary-release-ready-20261130',
+            actionRevision='1' * 40,
+            predecessorAuthorityDigest=first_digest,
+            successorAuthorityDigest=target_digest,
+            contextDigest=context.sha, semanticDigest=next_semantic.sha,
+            authorityWitnessDigest=digest(incumbent_witness),
+            ownerReviewProofDigest='2' * 64)
+        expansion = ReviewedEnrollmentAddition(previous_context=context,
+            previous_semantic=old_semantic, review=review,
+            expected_digest=digest(review))
+        sealed = {**incumbent_history.seal(), 'schemaVersion': 2,
+            'enrollmentAddition': {
+                'previousHistory': old_history.seal(),
+                'previousHistoryDigest': digest(old_history.seal()),
+                'previousContext': context.metadata(),
+                'previousContextDigest': context.sha,
+                'previousSemantic': old_semantic.metadata(),
+                'previousSemanticDigest': old_semantic.sha,
+                'review': review, 'reviewDigest': digest(review)}}
+        evidence = ReviewedHistoryEvidence(loads_strict(canonical(sealed)),
+            expected_digest=digest(sealed))
+        edge = {'reviewDigest': expansion.sha, 'evidenceDigest': 'e' * 64,
+            'predecessorAuthorityDigest': first_digest,
+            'sourceReceipt': {
+                'schemaVersion': 4, 'instanceId': str(uuid.uuid4()),
+                'operationId': str(uuid.uuid4()), 'sourceRevision': 12,
+                'sourceCursor': 'e' * 40, 'eventDigest': 'e' * 64,
+                'requestDigest': 'f' * 64,
+                'kind': 'OWNER_REVIEWED_ENROLLMENT_EDGE',
+                'deploymentAuthorized': False,
+                'integrityModel': 'LOCAL_EVENT_CHAIN_ONLY'}}
+        profile = {
+            'schemaVersion': 3, 'repository': REPOSITORY, 'target': 'scope',
+            'ownerPrincipal': ACTOR, 'context': context_rows,
+            'contextDigest': context.sha,
+            'semantic': next_semantic.metadata()['grants'],
+            'semanticDigest': next_semantic.sha,
+            'successorDigest': target_digest,
+            'companionDigest': digest(snapshot(migration_core, inspect_companion)),
+            'interlockDigest': '2' * 64, 'transition': True, 'latestPin': True,
+            'retainedEnrollmentSourceDigest': fixture.SOURCE,
+            'enrollmentEdge': edge,
+            'frozenHandoff': {'role': 'staged_target',
+                'attemptId': str(uuid.uuid4()),
+                'restrictionDigest': '3' * 64,
+                'interlockDigest': '2' * 64,
+                'registryDigest': '4' * 64},
+            'validatorRevision': 'a' * 40, 'impactBinding': {},
+            'buildPins': {}, 'ciPolicy': {}, 'ciPolicyDigest': sc.digest({})}
+        ProtectedRegistrySuccessor(profile, source_digest=fixture.SOURCE
+            ).verify_enrollment_history(evidence)
+        successor = object.__new__(ReviewedRegistrySuccessor)
+        successor.history = evidence
+        successor.transition = True
+        opt_denied = R7UnifiedPolicySourceOptIn(fixture.SOURCE,
+            lambda: fixture.CREDS, allow_bootstrap_main_policy_upgrade=False)
+        with self.assertRaisesRegex(Denied, 'R7_REGISTRY_BOOTSTRAP_PREDECESSOR_INVALID'):
+            successor._restore_incumbent_history(core=migration_core,
+                incumbent_choices=derived_choices,
+                incumbent_scope=enabled_runtime_scope, opt_in=opt_denied,
+                bootstrap_predecessor=bootstrap_predecessor)
+        opt_in = R7UnifiedPolicySourceOptIn(fixture.SOURCE,
+            lambda: fixture.CREDS, allow_bootstrap_main_policy_upgrade=True)
+        with self.assertRaisesRegex(Denied, 'R7_REGISTRY_INCUMBENT_AUTHORITY_CHANGED'):
+            successor._restore_incumbent_history(core=migration_core,
+                incumbent_choices=derived_choices,
+                incumbent_scope=enabled_runtime_scope, opt_in=opt_in)
+        restored, restored_expansion, incumbent_choices, incumbent_scope, current = (
+            successor._restore_incumbent_history(core=migration_core,
+                incumbent_choices=derived_choices,
+                incumbent_scope=enabled_runtime_scope, opt_in=opt_in,
+                bootstrap_predecessor=bootstrap_predecessor))
+        self.assertEqual(restored.witness, incumbent_witness)
+        self.assertEqual(current.sha, first_digest)
+        self.assertEqual(incumbent_scope, first_scope)
+        self.assertEqual(dict(incumbent_choices),
+            {key: frozenset(value) for key, value in first_choices.items()})
+        self.assertEqual(restored_expansion.sha, expansion.sha)
+        context_coords = {tuple(row[key])
+            for row in context.metadata()['grants']
+            for key in ('parent', 'child')}
+        choices = dict(incumbent_choices)
+        for coord in (next_semantic.coordinates() | context_coords) - set(
+                migration_core.policies):
+            migration_core.policies[coord] = 'DENY'
+            choices[coord] = ALL
+        choices = bootstrap_predecessor.apply_choices(choices)
+        scope = bootstrap_predecessor.apply_scope(enrollment_successor_scope(
+            incumbent_scope, context, next_semantic,
+            restored_expansion.machine_adoption))
+        self.assertEqual(scope, target_scope)
+        self.assertEqual(PolicyAdmission(migration_core, choices,
+            scope_binding=scope).sha, target_digest)
+        migration_core.install_reviewed(history=restored,
+            enrollment=context, semantic_enrollment=next_semantic,
+            choices=choices, scope_binding=scope,
+            expected_predecessor_digest=restored.incumbent.sha,
+            expected_successor_digest=target_digest,
+            expected_companion_digest=profile['companionDigest'],
+            transition=True, expansion=restored_expansion,
+            bootstrap_predecessor=bootstrap_predecessor)
+        self.assertEqual(migration_core.authority.sha, target_digest)
+        self.assertEqual(migration_core._policy(ACTOR, dict(
+            service=OLD[1], operation=OLD[2], target=OLD[3])), 'DENY')
+        after = snapshot(migration_core, lambda db: authority_witness(migration_core, db))
+        self.assertEqual(compare_authority_epoch(incumbent_witness, after,
+            expected_successor_digest=target_digest),
+            'AUTHORITY_HISTORY_MATCH_ONLY')
+        self.assertEqual(after['epochCount'], incumbent_witness['epochCount'] + 1)
+        # Reopen with the original profile/evidence, latestPin and frozen
+        # handoff metadata, adding no second epoch and preserving the decision.
+        reopened, _ = make_core(next_path, candidate_policies)
+        reopened_predecessor = BootstrapMainAuthorityPredecessor(
+            reopened, enabled_runtime_scope, derived_choices, all_methods=False)
+        reopened_successor = object.__new__(ReviewedRegistrySuccessor)
+        reopened_successor.history = evidence
+        reopened_successor.transition = True
+        restored2, expansion2, incumbent_choices2, incumbent_scope2, _ = (
+            reopened_successor._restore_incumbent_history(core=reopened,
+                incumbent_choices=derived_choices,
+                incumbent_scope=enabled_runtime_scope, opt_in=opt_in,
+                bootstrap_predecessor=reopened_predecessor))
+        choices2 = dict(incumbent_choices2)
+        for coord in (next_semantic.coordinates() | context_coords) - set(
+                reopened.policies):
+            reopened.policies[coord] = 'DENY'
+            choices2[coord] = ALL
+        choices2 = reopened_predecessor.apply_choices(choices2)
+        scope2 = reopened_predecessor.apply_scope(enrollment_successor_scope(
+            incumbent_scope2, context, next_semantic,
+            expansion2.machine_adoption))
+        reopened.install_reviewed(history=restored2, enrollment=context,
+            semantic_enrollment=next_semantic, choices=choices2,
+            scope_binding=scope2,
+            expected_predecessor_digest=restored2.incumbent.sha,
+            expected_successor_digest=target_digest,
+            expected_companion_digest=profile['companionDigest'],
+            transition=True, release_active=True,
+            expansion=expansion2, bootstrap_predecessor=reopened_predecessor)
+        self.assertEqual(reopened.authority.sha, target_digest)
+        self.assertEqual(snapshot(reopened,
+            lambda db: authority_witness(reopened, db)), after)
+        self.assertEqual(reopened._policy(ACTOR, dict(service=OLD[1],
+            operation=OLD[2], target=OLD[3])), 'DENY')
+
     def candidate_core(self):
         adapter = GroupAdapter(binding=self.binding, ordinary=self.ordinary)
         core = CompositeUnifiedCore(self.path, adapters={'registry': adapter,

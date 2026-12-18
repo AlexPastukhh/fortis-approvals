@@ -126,18 +126,27 @@ class ReviewedEnrollmentAddition:
         self.previous_semantic=previous_semantic
         self.sha=expected_digest
 
-    def validate(self, predecessor, enrollment, semantic, scope, successor_digest):
+    def validate(self, predecessor, enrollment, semantic, scope, successor_digest,
+                 *, bootstrap_predecessor=None):
         from .semantic_enrollment import SemanticEnrollment
         review=loads_strict(self._review)
         old_scope=predecessor.scope_binding
-        need(type(semantic) is SemanticEnrollment and type(old_scope) is dict
-             and old_scope.get('compositeContext')==self.previous_context.sha
+        need(type(semantic) is SemanticEnrollment and type(old_scope) is dict,
+             'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
+        expected_scope=enrollment_successor_scope(
+            old_scope,enrollment,semantic,self.machine_adoption)
+        if bootstrap_predecessor is not None:
+            from .owner_policy_r7_v2 import BootstrapMainAuthorityPredecessor
+            need(type(bootstrap_predecessor) is BootstrapMainAuthorityPredecessor,
+                 'COMPOSITE_BOOTSTRAP_PREDECESSOR_INVALID')
+            expected_scope=bootstrap_predecessor.apply_scope(expected_scope)
+        need(old_scope.get('compositeContext')==self.previous_context.sha
              and old_scope.get('semanticScope')==self.previous_semantic.sha
              and predecessor.sha==review['predecessorAuthorityDigest']
              and successor_digest==review['successorAuthorityDigest']
              and predecessor.sha!=successor_digest
              and enrollment.sha==review['contextDigest'] and semantic.sha==review['semanticDigest']
-             and scope==enrollment_successor_scope(old_scope,enrollment,semantic,self.machine_adoption),
+             and scope==expected_scope,
              'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
         return enrollment_addition_coordinates(self.previous_context,self.previous_semantic,enrollment,semantic,
                                                review=review)
@@ -192,7 +201,8 @@ def project_enrollment_review_authority(incumbent, *, expected_predecessor_diges
 
 def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
                                scope_binding, expected_predecessor_digest,
-                               expected_successor_digest, semantic_enrollment=None, expansion=None):
+                               expected_successor_digest, semantic_enrollment=None, expansion=None,
+                               bootstrap_predecessor=None):
     """Validate a proposed additive epoch; does NOT install it.
 
     Real predecessor reconstruction, historical epoch replay and owner
@@ -209,6 +219,10 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
     need(predecessor.sha == expected_predecessor_digest
          and scope_binding.get('compositeContext') == enrollment.sha,
          'COMPOSITE_SUCCESSOR_PIN_MISMATCH')
+    if bootstrap_predecessor is not None:
+        from .owner_policy_r7_v2 import BootstrapMainAuthorityPredecessor
+        need(type(bootstrap_predecessor) is BootstrapMainAuthorityPredecessor,
+             'COMPOSITE_BOOTSTRAP_PREDECESSOR_INVALID')
     old_scope = predecessor.scope_binding
     added_scope={'compositeContext'}
     semantic_coords=set()
@@ -220,16 +234,22 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
         semantic_coords=semantic_enrollment.coordinates()
         added_scope.add('semanticScope')
     if expansion is None:
-        need(type(old_scope) is dict and not (set(old_scope)&added_scope)
-             and {k: v for k, v in scope_binding.items() if k not in added_scope} == old_scope,
+        need(type(old_scope) is dict and not (set(old_scope)&added_scope),
              'COMPOSITE_SUCCESSOR_SCOPE_CHANGED')
+        expected_scope={**old_scope,'compositeContext':enrollment.sha}
+        if semantic_enrollment is not None:
+            expected_scope['semanticScope']=semantic_enrollment.sha
+        if bootstrap_predecessor is not None:
+            expected_scope=bootstrap_predecessor.apply_scope(expected_scope)
+        need(scope_binding == expected_scope, 'COMPOSITE_SUCCESSOR_SCOPE_CHANGED')
         old_semantic_coords=set()
         need(not any(k[1:3] in HANDOFF_CHOICES for k in semantic_coords),
              'COMPOSITE_HANDOFF_REVIEW_REQUIRED')
     else:
         need(type(expansion) is ReviewedEnrollmentAddition,'COMPOSITE_ENROLLMENT_REVIEW_CHANGED')
         old_semantic_coords=expansion.validate(predecessor,enrollment,semantic_enrollment,
-                                               scope_binding,expected_successor_digest)
+                                               scope_binding,expected_successor_digest,
+                                               bootstrap_predecessor=bootstrap_predecessor)
     old = dict(predecessor.baseline)
     old_choices = dict(predecessor.choices)
     need(not any(k in old and k not in old_semantic_coords and k[1:3]!=('github','list_pull_requests')
@@ -241,12 +261,29 @@ def reviewed_additive_authority(core, *, predecessor, enrollment, choices,
     enrolled = {tuple(row[key]) for row in enrollment.metadata()['grants']
                 for key in ('parent', 'child')}
     enrolled |= semantic_coords
+    if bootstrap_predecessor is not None:
+        bootstrap_baseline=bootstrap_predecessor.baseline_additions()
+        bootstrap_choices=bootstrap_predecessor.choice_additions()
+        bootstrap_set=set(bootstrap_baseline)
+        need(type(bootstrap_baseline) is dict and bootstrap_baseline
+             and type(bootstrap_choices) is dict
+             and set(bootstrap_choices) == bootstrap_set
+             and not (bootstrap_set & (set(old)|set(old_choices)|enrolled))
+             and all(k in core.policies and core.policies[k] == v
+                     for k, v in bootstrap_baseline.items())
+             and all(k in choices and frozenset(choices[k]) == v
+                     for k, v in bootstrap_choices.items()),
+             'COMPOSITE_BOOTSTRAP_PREDECESSOR_INVALID')
+    else:
+        bootstrap_set=set()
     added = set(core.policies) - set(old)
     need(added == set(choices) - set(old_choices)
-         and added <= enrolled and enrolled <= set(choices)
+         and bootstrap_set <= added
+         and (added - bootstrap_set) <= enrolled
+         and enrolled <= set(choices)
          and all(core.policies[k] == 'DENY'
                  and frozenset(choices[k]) == enrollment_choices(k)
-                 for k in added),
+                 for k in added - bootstrap_set),
          'COMPOSITE_SUCCESSOR_ADDITION_DENIED')
     successor = PolicyAdmission(core, choices, scope_binding=scope_binding)
     need(successor.sha == expected_successor_digest, 'COMPOSITE_SUCCESSOR_PIN_MISMATCH')

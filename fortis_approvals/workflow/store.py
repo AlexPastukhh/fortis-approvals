@@ -146,7 +146,7 @@ class Store:
         return result
 
     def stage_bootstrap_artifact(self, actor, digest, data, metadata, *, protected,
-                                 now=None):
+                                 protected_orphans=None, now=None):
         """Stage one immutable bootstrap bundle with finite quota and safe reclaim.
 
         Serialized with artifact admission/reclaim by artifact_lock. The file is
@@ -166,7 +166,15 @@ class Store:
                 type(protected) in (set,frozenset,tuple,list) and
                 all(type(x) is str and re.fullmatch('[0-9a-f]{64}',x) for x in protected),
                 'GITHUB_BOOTSTRAP_ARTIFACT_INVALID')
+        if protected_orphans is None:
+            protected_orphans=protected
+        require(type(protected_orphans) in (set,frozenset,tuple,list) and
+                all(type(x) is str and re.fullmatch('[0-9a-f]{64}',x)
+                    for x in protected_orphans),
+                'GITHUB_BOOTSTRAP_ARTIFACT_INVALID')
         protected=frozenset(protected)
+        # Metadata-less orphans stay unaffected by active-row protection.
+        protected_orphans=frozenset(protected_orphans)|protected
         stored={**metadata,'kind':'bootstrap_main','artifactSha256':digest,
                 'bundleBytes':len(data),'stagedAtUtc':now}
         target=self.artifacts/(digest+'.bundle')
@@ -241,8 +249,16 @@ class Store:
                         read_artifact_file(d,expected_size=m['bundleBytes'])
                         bootstrap.append((a,d,m))
                     else:
+                        # Task/other artifacts are never deleted by bootstrap
+                        # reclaim. Validate cheap metadata/file invariants
+                        # under lock; full content digest is rechecked whenever
+                        # the task artifact is actually used, avoiding an
+                        # unbounded read of all existing task bytes here.
                         require(files[d]['size']<=MAX_BUNDLE,'WORKFLOW_ARTIFACT_INVALID')
-                        read_artifact_file(d,expected_size=files[d]['size'])
+                        if 'bundleSha256' in m:
+                            require(type(m['bundleSha256']) is str and
+                                    m['bundleSha256']==d,
+                                    'WORKFLOW_ARTIFACT_INVALID')
                 orphans={}
                 for d,info in files.items():
                     if d in known or d==digest:
@@ -253,25 +269,33 @@ class Store:
                     read_artifact_file(d,expected_size=info['size'])
                     orphans[d]=info
                 reclaim_rows=[]
-                reclaim_files=[]
+                reclaim_row_digests=set()
+                reclaim_orphan_digests=set()
                 kept=[]
                 for a,d,m in bootstrap:
                     if d not in protected and m['stagedAtUtc']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
                         reclaim_rows.append((a,d))
-                        if d in files:reclaim_files.append(d)
+                        if d in files:reclaim_row_digests.add(d)
                     else:
                         kept.append((a,d,m))
                 for d,info in list(orphans.items()):
                     # Protected metadata-less orphans are still counted and
                     # never reclaimed, even after TTL.
-                    if d not in protected and info['mtime']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now:
-                        reclaim_files.append(d);del orphans[d]
+                    if (d not in protected and d not in protected_orphans and
+                            info['mtime']+BOOTSTRAP_ARTIFACT_TTL_SECONDS<=now):
+                        reclaim_orphan_digests.add(d);del orphans[d]
                 for a,d in reclaim_rows:
                     db.execute('DELETE FROM artifacts WHERE actor=? AND digest=?',(a,d))
                 # Recompute remaining rows in case a shared task row kept bytes.
                 remaining_rows={r[0] for r in db.execute('SELECT digest FROM artifacts')}
-                reclaim_paths=[self.artifacts/(d+'.bundle') for d in set(reclaim_files)
-                               if d not in remaining_rows and d not in protected]
+                reclaim_paths=[]
+                for d in reclaim_row_digests:
+                    if d not in remaining_rows and d not in protected:
+                        reclaim_paths.append(self.artifacts/(d+'.bundle'))
+                for d in reclaim_orphan_digests:
+                    if (d not in remaining_rows and d not in protected and
+                            d not in protected_orphans):
+                        reclaim_paths.append(self.artifacts/(d+'.bundle'))
                 count=len(kept)+len(orphans)+(1 if digest in files else 0)
                 total=sum(m['bundleBytes'] for _,_,m in kept)
                 total+=sum(info['size'] for info in orphans.values())
