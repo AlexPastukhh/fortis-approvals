@@ -26,6 +26,14 @@ inventory or extended policy authority was added. This conservatively means an
 ambiguous exact DENY may temporarily block bootstrap of other repositories in
 v1 until owner review; this is a documented intentional availability
 limitation, not a bypass.
+Source-CI compatibility fix: `fortis_approvals/core.py` was restored
+byte-identical to `main` (`998752c9…`), so the pinned release-storage source
+gate remains satisfied. Optional adapter `submission_guard`/`submit_check`
+admission hooks now live in the `IncidentCore.submit` extension in
+`fortis_approvals/incidents.py`; ordinary operations delegate unchanged to
+pinned `Core.submit`. The bootstrap gate still runs the same-adapter-lock
+admission and `submit_check` inside the Core write transaction.
+
 Regressions:
 `test_exact_deny_before_first_observation_fails_closed_after_rename` (owner
 sets exact DENY on `sandbox` before any staging/repository observation, live

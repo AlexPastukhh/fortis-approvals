@@ -3,7 +3,7 @@
 Not a deployment/authentication server. Owner verification is injected by the
 trusted G2 boundary; no dummy verifier or owner HTTP endpoint exists here.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -215,36 +215,27 @@ class Core:
             # Owner signature MUST bind the immutable before/after preview too.
             return hashlib.sha256(canonical({'actor': actor, 'request': json.loads(body),
                     'policyVersion': self.policy_version, 'preview': snapshot}).encode()).hexdigest()
-        adapter = self.adapters.get(payload['service'])
-        guard = getattr(adapter, 'submission_guard', None)
-        context = guard(actor, payload) if callable(guard) else nullcontext()
-        with context:
-            with self._db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                prior = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
-                if prior:
-                    if (prior['fingerprint'] != fingerprint(json.loads(prior['snapshot'])) or
-                        prior['actor'] != actor):
-                        raise Conflict('REQUEST_ID_CONFLICT')
-                    return self._view(prior)
-                key = (payload['service'], payload['operation'])
-                policy = self._policy(actor, payload)
-                if policy == 'DENY' or policy not in ('ALLOW', 'ASK') or key[0] not in self.adapters:
-                    raise Denied('OPERATION_DENIED')
-                check = getattr(adapter, 'submit_check', None)
-                if callable(check):
-                    # Called under the same Core write transaction and the
-                    # adapter's admission context (e.g. bootstrap serialization).
-                    check(actor, payload, db)
-                snapshot = adapter.prepare(payload)  # read-only, domain validates
-                digest = fingerprint(snapshot)
-                now = int(self.clock())
-                state = 'PENDING' if policy == 'ASK' else 'APPROVED'
-                db.execute('''INSERT INTO requests (id, fingerprint, actor, payload, snapshot,
-                               state, policy_version, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)''',
-                           (request_id, digest, actor, body, canonical(snapshot), state,
-                            self.policy_version, now, now + self.expiry_seconds))
-                self._event(db, request_id, state, {'policy': policy})
+        with self._db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            prior = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
+            if prior:
+                if (prior['fingerprint'] != fingerprint(json.loads(prior['snapshot'])) or
+                    prior['actor'] != actor):
+                    raise Conflict('REQUEST_ID_CONFLICT')
+                return self._view(prior)
+            key = (payload['service'], payload['operation'])
+            policy = self._policy(actor, payload)
+            if policy == 'DENY' or policy not in ('ALLOW', 'ASK') or key[0] not in self.adapters:
+                raise Denied('OPERATION_DENIED')
+            snapshot = self.adapters[key[0]].prepare(payload)  # read-only, domain validates
+            digest = fingerprint(snapshot)
+            now = int(self.clock())
+            state = 'PENDING' if policy == 'ASK' else 'APPROVED'
+            db.execute('''INSERT INTO requests (id, fingerprint, actor, payload, snapshot,
+                           state, policy_version, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)''',
+                       (request_id, digest, actor, body, canonical(snapshot), state,
+                        self.policy_version, now, now + self.expiry_seconds))
+            self._event(db, request_id, state, {'policy': policy})
         if policy == 'ALLOW':
             return self.execute(request_id)
         return self._read(request_id)

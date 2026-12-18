@@ -4,12 +4,13 @@ The persistence-compatible Core, WebAuthn and base OwnerPortal source bytes are
 immutable release guards. This module subclasses those components for new
 owner-facing operations, never mutating legacy tables or machine routes.
 """
+from contextlib import nullcontext
 import hashlib
 import json
 import re
 import sqlite3
 
-from .core import Core, Denied, ApprovalError, Stale, canonical
+from .core import Core, Denied, Conflict, ApprovalError, Stale, canonical
 from .owner_auth import OwnerWebAuthn, _hash
 from .owner_shell_portal import OwnerShellPortal
 from .extensions.owner_inventory import owner_policy_inventory
@@ -36,6 +37,54 @@ class IncidentCore(Core):
                            (request_id, row['created_at'], state, canonical(detail or {})))
                 return
         super()._event(db, request_id, state, detail)
+
+    def submit(self, actor, payload):
+        # Optional adapter admission hooks extend submit only for adapters that
+        # explicitly declare them (currently github.bootstrap_main). All other
+        # operations delegate unchanged to pinned Core.submit, preserving the
+        # release-storage source gate and ordinary request semantics.
+        adapter = (self.adapters.get(payload.get('service'))
+                   if isinstance(payload, dict) and
+                   type(payload.get('service')) is str else None)
+        guard = getattr(adapter, 'submission_guard', None)
+        check = getattr(adapter, 'submit_check', None)
+        if not callable(guard) and not callable(check):
+            return super().submit(actor, payload)
+        body = self._payload(payload)
+        request_id = payload['requestId']
+        def fingerprint(snapshot):
+            # Owner signature MUST bind the immutable before/after preview too.
+            return hashlib.sha256(canonical({'actor': actor, 'request': json.loads(body),
+                    'policyVersion': self.policy_version, 'preview': snapshot}).encode()).hexdigest()
+        context = guard(actor, payload) if callable(guard) else nullcontext()
+        with context:
+            with self._db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                prior = db.execute('SELECT * FROM requests WHERE id=?', (request_id,)).fetchone()
+                if prior:
+                    if (prior['fingerprint'] != fingerprint(json.loads(prior['snapshot'])) or
+                        prior['actor'] != actor):
+                        raise Conflict('REQUEST_ID_CONFLICT')
+                    return self._view(prior)
+                key = (payload['service'], payload['operation'])
+                policy = self._policy(actor, payload)
+                if policy == 'DENY' or policy not in ('ALLOW', 'ASK') or key[0] not in self.adapters:
+                    raise Denied('OPERATION_DENIED')
+                if callable(check):
+                    # Same Core write transaction and adapter admission context.
+                    check(actor, payload, db)
+                snapshot = self.adapters[key[0]].prepare(payload)
+                digest = fingerprint(snapshot)
+                now = int(self.clock())
+                state = 'PENDING' if policy == 'ASK' else 'APPROVED'
+                db.execute('''INSERT INTO requests (id, fingerprint, actor, payload, snapshot,
+                               state, policy_version, created_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?)''',
+                           (request_id, digest, actor, body, canonical(snapshot), state,
+                            self.policy_version, now, now + self.expiry_seconds))
+                self._event(db, request_id, state, {'policy': policy})
+        if policy == 'ALLOW':
+            return self.execute(request_id)
+        return self._read(request_id)
 
     def owner_incident_closure(self, request_id):
         # Owner portal only. Preserve the operator attestation and audit event,

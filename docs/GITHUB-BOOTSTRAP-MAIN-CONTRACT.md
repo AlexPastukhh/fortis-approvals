@@ -72,8 +72,10 @@ activation gates.
   destination/`*`, bundle validation полностью до durable `PUSH_STARTED`,
   post-marker failures только UNCERTAIN.
 - `workflow/adapters.py` (`NativeGitHubAdapter`, поверх существующего
-  `GitHubAdapter` receipt/transport boundary) и `core.py` (optional
-  submission guard/hook): immutable `repositoryId`, staging/prepare/apply
+  `GitHubAdapter` receipt/transport boundary) и `incidents.py`
+  (`IncidentCore.submit` optional submission guard/hook; pinned
+  `fortis_approvals/core.py` остаётся byte-identical для release-storage
+  gate): immutable `repositoryId`, staging/prepare/apply
   binding, repeat-write guard, durable `bootstrap_attempts` в существующей
   `github-receipts.sqlite`, two-channel readback, receipt, Core STALE/UNCERTAIN
   transitions.
