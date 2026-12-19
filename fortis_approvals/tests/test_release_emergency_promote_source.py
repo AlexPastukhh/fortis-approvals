@@ -98,6 +98,17 @@ class BackupCleanupSourceTests(unittest.TestCase):
         self.assertEqual(MANAGE.count("Backup-Cleanup $BackupIds"), 1)
         self.assertIn("Assert-BackupCleanupSelectionSelfTest", MANAGE)
 
+    def test_cleanup_uses_host_admission_independent_of_controller_pin(self):
+        lock = section(MANAGE, "function Open-ReleaseControllerLock {", "\nfunction Invoke-OrdinaryMaterialPublication {")
+        for token in ("$AdmissionArgs=@('--manual-admission')",
+                      "$Action -cin @('BackupCleanup','ReleaseStateCleanup')",
+                      "$AdmissionArgs=@('--maintenance-admission')",
+                      "@AdmissionArgs @RecoveryArgs",
+                      "FORTIS_RELEASE_MANUAL_ADMISSION_PASS"):
+            self.assertIn(token, lock)
+        self.assertEqual(lock.count("--maintenance-admission"), 1)
+        self.assertLess(lock.index("--maintenance-admission"), lock.index("& $Py"))
+
     def test_exact_registered_ids_and_protected_recovery_scope(self):
         ids = section(PRIMARY, "function Get-BackupCleanupIds {", "function Assert-BackupCleanupCandidate {")
         self.assertIn("^[0-9a-f]{32}$", ids)

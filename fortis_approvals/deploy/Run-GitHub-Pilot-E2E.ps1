@@ -94,9 +94,9 @@ function Private-Process {
             }
         } catch {
             if ($_.Exception.Message -ceq 'PILOT_PRIVATE_STDIN_TIMEOUT') { throw }
-            # Keep stderr and exit code private until the standard classifier
-            # below; Docker 125 must not surface an unredacted IOException.
-            $StdinFailed=$true
+            # Empty input has nothing to write; a process may legitimately
+            # close its stdin pipe before this zero-byte write observes it.
+            if (-not [string]::IsNullOrEmpty($InputText)) { $StdinFailed=$true }
         }
         try { $Process.StandardInput.Close() }
         catch {

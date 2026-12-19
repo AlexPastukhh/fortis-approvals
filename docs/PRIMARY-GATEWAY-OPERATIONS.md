@@ -678,6 +678,15 @@ volumes can be removed; current/previous and other recovery dependencies
 remain protected. The action does not remove containers, images, working
 state, Registry resources, credentials, existing records or pointers.
 
+Cleanup and release-state cleanup are owner maintenance actions, not
+release-handoff transitions. While holding the same `host.lock` and
+controller lock, they use the protected host's read-only maintenance
+admission: unresolved handoff, preparation, delivery, ledger and shell
+state are still checked, but the evolving source controller and its file ACL
+are not required to match the release profile's pinned `controllerSha256`.
+Normal controller source evolution therefore does not block maintenance;
+strict release-manual admission still pins the reviewed controller.
+
 The new protected `primary-cleanup-*/record.json` records the exact selection
 and actual removed IDs. A successful operation reports
 `FORTIS_BACKUP_CLEANUP_VERIFIED` after absence and retained identity readback.
