@@ -33,6 +33,7 @@ class BoundedReleaseProcessSourceTests(unittest.TestCase):
         self.assertNotIn("$Process.WaitForExit(0)",body)
         self.assertNotIn("$Process.WaitForExit(-1)",body)
         self.assertNotIn("$Process.StandardInput.Write($InputText)", body)
+        self.assertIn("if (-not [string]::IsNullOrEmpty($InputText)) { $StdinFailed=$true }", body)
         self.assertLess(
             body.index("$WriteTask.Wait(30000)"),
             body.index("$Process.WaitForExit($WaitTimeoutMs)"),

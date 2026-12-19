@@ -13179,10 +13179,15 @@ function Open-ReleaseControllerLock {
                     $Py=(Get-Command py.exe -CommandType Application -ErrorAction Stop).Source
                     Push-Location -LiteralPath $Profile.executorRoot
                     try{
-                        $RecoveryArgs=@()
-                        if($Action -cin @('Apply','Return') -and $AttemptRecord){$RecoveryArgs=@($Action,$AttemptRecord)}
+                        $AdmissionArgs=@('--manual-admission');$RecoveryArgs=@()
+                        if($Action -cin @('BackupCleanup','ReleaseStateCleanup')){
+                            # Maintenance cleanup is intentionally independent of
+                            # release-controller pin/ACL rebind after normal source
+                            # evolution; all host-state/ledger guards still run.
+                            $AdmissionArgs=@('--maintenance-admission')
+                        } elseif($Action -cin @('Apply','Return') -and $AttemptRecord){$RecoveryArgs=@($Action,$AttemptRecord)}
                         elseif($Action -cin @('Backup','Promote')){$RecoveryArgs=@($Action)}
-                        $Guard=& $Py -3 -m fortis_powershell_executor.protected_release_host --manual-admission @RecoveryArgs
+                        $Guard=& $Py -3 -m fortis_powershell_executor.protected_release_host @AdmissionArgs @RecoveryArgs
                         if($LASTEXITCODE -ne 0 -or $Guard -cne 'FORTIS_RELEASE_MANUAL_ADMISSION_PASS'){
                             throw 'RELEASE_HANDOFF_UNRESOLVED'
                         }
