@@ -127,6 +127,38 @@ class BackupCleanupSourceTests(unittest.TestCase):
         self.assertLess(plan.index("Get-BackupCleanupVolumeIdentity $CurrentBackupId"), plan.index("Receipt $CurrentBackup.backupVolume"))
         self.assertNotIn("('volume','rm'", plan)
 
+    def test_historical_baseline_inventory_projection_is_bounded(self):
+        paths = section(PRIMARY, "function Test-HistoricalBackupInventoryFile {",
+                        "function Get-HistoricalBackupInventoryReferenceText {")
+        for token in ("^enrollment-check-material-[0-9a-f]{32}-[0-9a-f]{40}$",
+                      "^enrollment-rebind-[0-9a-f]{32}-[0-9a-f]{40}$",
+                      "^passive-[0-9a-f]{8}-[0-9a-f]{32}$",
+                      "^paired-[0-9a-f]{8}-[0-9a-f]{32}$",
+                      "^build-provision(?:-r[0-9]+)?$",
+                      "'fortis-owner-check-material-baseline-v1'",
+                      "'fortis-final-rebind-baseline-v1'",
+                      "'fortis-fresh-passive-admission-v1'",
+                      "'fortis-fresh-build-provision-baseline-v1'"):
+            self.assertIn(token, paths)
+        projection = section(PRIMARY, "function Get-HistoricalBackupInventoryReferenceText {",
+                             "function Get-BackupCleanupVolumeIdentity {")
+        for token in ("$Record.PSObject.Properties['schema']", "$Inventory.Value -isnot [pscustomobject]",
+                      "$Field.Value -isnot [array]", "ConvertTo-Json -InputObject $Record -Depth 100 -Compress",
+                      "[regex]::Matches($Text,$Needle).Count", "$Volume.IndexOf($Id,[StringComparison]::OrdinalIgnoreCase)",
+                      "$Inventory.Value.volumes=$Kept"):
+            self.assertIn(token, projection)
+        plan = section(PRIMARY, "function Get-BackupCleanupPlan {", "function Backup-Cleanup {")
+        for token in ("$SelectedIds=@($Rows", "Test-HistoricalBackupInventoryFile $File.FullName $ReleaseBase",
+                      "$Parsed=Read-Private $File.FullName", "Get-HistoricalBackupInventoryReferenceText",
+                      "ReferenceText.IndexOf($Row.id", "BACKUP_CLEANUP_RELEASE_RECORD_REFERENCE"):
+            self.assertIn(token, plan)
+        selftest = section(PRIMARY, "function Assert-BackupCleanupSelectionSelfTest {",
+                           "# Enumerate the bounded owner record/evidence tree")
+        for token in ("fortis-owner-check-material-baseline-v1", "fortis-final-rebind-baseline-v1",
+                      "fortis-fresh-passive-admission-v1", "fortis-fresh-build-provision-baseline-v1",
+                      "BACKUP_CLEANUP_HISTORICAL_SELFTEST_FAILED"):
+            self.assertIn(token, selftest)
+
     def test_preview_and_confirmation_precede_only_exact_effect_and_readback(self):
         action = section(PRIMARY, "function Backup-Cleanup {", "function Assert-ReleaseStateCleanupCandidate {")
         tokens = ("Get-BackupCleanupPlan $Ids", "if($PreviewOnly){return}", "Read-Host",

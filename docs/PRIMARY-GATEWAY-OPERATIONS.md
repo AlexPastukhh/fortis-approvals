@@ -678,6 +678,18 @@ volumes can be removed; current/previous and other recovery dependencies
 remain protected. The action does not remove containers, images, working
 state, Registry resources, credentials, existing records or pointers.
 
+Release-record reference scanning remains fail-closed. The only historical
+inventory mentions projected out of the blocking substring check are the
+`inventory.volumes` entries of validated pre-effect baseline files at their
+known historical paths (`enrollment-check-material-*/baseline.json`,
+`enrollment-rebind-*/rebind-baseline.json`, `passive-*/admission-package-result.json`,
+`paired-*/build/baseline.json`, `passive-*/build-provision*/baseline.json`),
+after their schema, inventory shape and exact occurrence counts are verified.
+Those evidence files are never modified. Any mention outside those validated
+inventory entries, any schema/path mismatch, active release/check/backup
+record, or unreadable file still blocks cleanup with
+`BACKUP_CLEANUP_RELEASE_RECORD_REFERENCE`.
+
 Cleanup and release-state cleanup are owner maintenance actions, not
 release-handoff transitions. While holding the same `host.lock` and
 controller lock, they use the protected host's read-only maintenance

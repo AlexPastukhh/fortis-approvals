@@ -674,6 +674,45 @@ function Assert-BackupCleanupSelectionSelfTest {
         catch{if($_.Exception.Message -cne 'BACKUP_CLEANUP_VOLUME_HELD'){throw};$Rejected=$true}
         if(-not $Rejected){throw 'BACKUP_CLEANUP_HOLDER_SELFTEST_FAILED'}
     }
+    $HistoricalId='e'*32
+    foreach($Case in @(
+        @{Path=('enrollment-check-material-'+('1'*32)+'-'+('2'*40)+'\baseline.json');Schema='fortis-owner-check-material-baseline-v1'},
+        @{Path=('enrollment-rebind-'+('1'*32)+'-'+('2'*40)+'\rebind-baseline.json');Schema='fortis-final-rebind-baseline-v1'},
+        @{Path=('passive-'+('1'*8)+'-'+('2'*32)+'\admission-package-result.json');Schema='fortis-fresh-passive-admission-v1'},
+        @{Path=('paired-'+('1'*8)+'-'+('2'*32)+'\build\baseline.json');Schema='fortis-fresh-build-provision-baseline-v1'},
+        @{Path=('passive-'+('1'*8)+'-'+('2'*32)+'\build-provision\baseline.json');Schema='fortis-fresh-build-provision-baseline-v1'},
+        @{Path=('passive-'+('1'*8)+'-'+('2'*32)+'\build-provision-r5\baseline.json');Schema='fortis-fresh-build-provision-baseline-v1'}
+    )){
+        $HistoricalPath=Join-Path $ReleaseBase $Case.Path
+        $HistoricalText=ConvertTo-Json -Depth 8 -Compress -InputObject ([pscustomobject]@{
+            schema=$Case.Schema;inventory=[pscustomobject]@{images=@();containers=@();volumes=@(('fortis-gateway-backup-'+$HistoricalId),('fortis-github-pilot-state-'+$HistoricalId),'keep-volume')}})
+        $HistoricalRecord=$HistoricalText|ConvertFrom-Json
+        $Projected=Get-HistoricalBackupInventoryReferenceText $HistoricalText $HistoricalRecord $HistoricalPath $ReleaseBase @($HistoricalId)
+        if($Projected.IndexOf($HistoricalId,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+           $Projected.IndexOf('keep-volume',[StringComparison]::Ordinal) -lt 0){throw 'BACKUP_CLEANUP_HISTORICAL_SELFTEST_FAILED'}
+    }
+    $HistoricalPath=Join-Path $ReleaseBase ('enrollment-check-material-'+('1'*32)+'-'+('2'*40)+'\baseline.json')
+    $HistoricalText=ConvertTo-Json -Depth 8 -Compress -InputObject ([pscustomobject]@{
+        schema='fortis-owner-check-material-baseline-v1'
+        inventory=[pscustomobject]@{images=@();containers=@();volumes=@(('fortis-gateway-backup-'+$HistoricalId))}})
+    $HistoricalRecord=$HistoricalText|ConvertFrom-Json
+    $OtherPath=Join-Path $ReleaseBase ('primary-backup-'+$HistoricalId+'\record.json')
+    if((Get-HistoricalBackupInventoryReferenceText $HistoricalText $HistoricalRecord $OtherPath $ReleaseBase @($HistoricalId)) -cne $HistoricalText){
+        throw 'BACKUP_CLEANUP_HISTORICAL_SELFTEST_FAILED'
+    }
+    $WrongSchema=$HistoricalText|ConvertFrom-Json
+    $WrongSchema.schema='fortis-other-v1'
+    $WrongText=ConvertTo-Json -Depth 8 -Compress -InputObject $WrongSchema
+    if((Get-HistoricalBackupInventoryReferenceText $WrongText ($WrongText|ConvertFrom-Json) $HistoricalPath $ReleaseBase @($HistoricalId)) -cne $WrongText){
+        throw 'BACKUP_CLEANUP_HISTORICAL_SELFTEST_FAILED'
+    }
+    $Mixed=$HistoricalText|ConvertFrom-Json
+    $Mixed|Add-Member -NotePropertyName note -NotePropertyValue ('active '+$HistoricalId)
+    $MixedText=ConvertTo-Json -Depth 8 -Compress -InputObject $Mixed
+    $MixedProjected=Get-HistoricalBackupInventoryReferenceText $MixedText ($MixedText|ConvertFrom-Json) $HistoricalPath $ReleaseBase @($HistoricalId)
+    if($MixedProjected.IndexOf($HistoricalId,[StringComparison]::OrdinalIgnoreCase) -lt 0){
+        throw 'BACKUP_CLEANUP_HISTORICAL_SELFTEST_FAILED'
+    }
     Write-Host 'FORTIS_BACKUP_CLEANUP_SELECTION_SELFTEST_PASS'
 }
 
@@ -699,6 +738,65 @@ function Get-BackupCleanupReferenceFiles {
             }
         }
     }
+}
+
+function Test-HistoricalBackupInventoryFile {
+    param([string]$Path,[string]$Root)
+    $RootFull=[IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $PathFull=[IO.Path]::GetFullPath($Path)
+    if(-not $PathFull.StartsWith($RootFull+'\',[StringComparison]::OrdinalIgnoreCase)){return $null}
+    $Parts=@($PathFull.Substring($RootFull.Length+1) -split '\\')
+    if($Parts.Count -eq 2){
+        if($Parts[0] -cmatch '^enrollment-check-material-[0-9a-f]{32}-[0-9a-f]{40}$' -and
+           $Parts[1] -ceq 'baseline.json'){return 'fortis-owner-check-material-baseline-v1'}
+        if($Parts[0] -cmatch '^enrollment-rebind-[0-9a-f]{32}-[0-9a-f]{40}$' -and
+           $Parts[1] -ceq 'rebind-baseline.json'){return 'fortis-final-rebind-baseline-v1'}
+        if($Parts[0] -cmatch '^passive-[0-9a-f]{8}-[0-9a-f]{32}$' -and
+           $Parts[1] -ceq 'admission-package-result.json'){return 'fortis-fresh-passive-admission-v1'}
+    } elseif($Parts.Count -eq 3){
+        if($Parts[0] -cmatch '^paired-[0-9a-f]{8}-[0-9a-f]{32}$' -and
+           $Parts[1] -ceq 'build' -and $Parts[2] -ceq 'baseline.json'){return 'fortis-fresh-build-provision-baseline-v1'}
+        if($Parts[0] -cmatch '^passive-[0-9a-f]{8}-[0-9a-f]{32}$' -and
+           $Parts[1] -cmatch '^build-provision(?:-r[0-9]+)?$' -and
+           $Parts[2] -ceq 'baseline.json'){return 'fortis-fresh-build-provision-baseline-v1'}
+    }
+    return $null
+}
+
+function Get-HistoricalBackupInventoryReferenceText {
+    param([string]$Text,$Record,[string]$Path,[string]$Root,[string[]]$Ids)
+    $Expected=Test-HistoricalBackupInventoryFile $Path $Root
+    if(-not $Expected -or -not $Record){return $Text}
+    $Schema=$Record.PSObject.Properties['schema']
+    $Inventory=$Record.PSObject.Properties['inventory']
+    if($null -eq $Schema -or $Schema.Value -cne $Expected -or
+       $null -eq $Inventory -or $null -eq $Inventory.Value -or
+       $Inventory.Value -isnot [pscustomobject]){return $Text}
+    foreach($Key in @('images','containers','volumes')){
+        $Field=$Inventory.Value.PSObject.Properties[$Key]
+        if($null -eq $Field -or $Field.Value -isnot [array]){return $Text}
+        foreach($Item in @($Field.Value)){
+            if($Item -isnot [string] -or -not $Item -or $Item.Contains(',')){return $Text}
+        }
+    }
+    $Original=ConvertTo-Json -InputObject $Record -Depth 100 -Compress
+    foreach($Id in $Ids){
+        $Needle='(?i)'+[regex]::Escape($Id)
+        if([regex]::Matches($Text,$Needle).Count -ne [regex]::Matches($Original,$Needle).Count){return $Text}
+    }
+    $Kept=@()
+    $Removed=$false
+    $Volumes=$Inventory.Value.PSObject.Properties['volumes'].Value
+    foreach($Volume in @($Volumes)){
+        $Match=$false
+        foreach($Id in $Ids){
+            if($Volume.IndexOf($Id,[StringComparison]::OrdinalIgnoreCase) -ge 0){$Match=$true;break}
+        }
+        if($Match){$Removed=$true}else{$Kept+=@($Volume)}
+    }
+    if(-not $Removed){return $Text}
+    $Inventory.Value.volumes=$Kept
+    return (ConvertTo-Json -InputObject $Record -Depth 100 -Compress)
 }
 
 function Get-BackupCleanupVolumeIdentity {
@@ -900,15 +998,35 @@ function Get-BackupCleanupPlan {
             recordHash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
             sourceHash=$Record.sourceHash;evidence=@()})
     }
+    $SelectedIds=@($Rows | ForEach-Object {$_.id})
     foreach($File in @(Get-BackupCleanupReferenceFiles $ReleaseBase)){
         # Completed cleanup records are immutable evidence, not new recovery
         # holds on the backups that were protected at the time.
         if($HistoricalCleanupRecords -contains $File.FullName){continue}
         $Content=Get-Content -LiteralPath $File.FullName -Raw
         if(-not $Content){continue}
+        $HasSelected=$false
         foreach($Row in $Rows){
             $Own=Join-Path $ReleaseBase ('primary-backup-'+$Row.id+'\record.json')
-            if($File.FullName -ine $Own -and $Content.IndexOf($Row.id,[StringComparison]::OrdinalIgnoreCase) -ge 0){
+            if($File.FullName -ine $Own -and
+               $Content.IndexOf($Row.id,[StringComparison]::OrdinalIgnoreCase) -ge 0){$HasSelected=$true;break}
+        }
+        if(-not $HasSelected){continue}
+        $ReferenceText=$Content
+        if(Test-HistoricalBackupInventoryFile $File.FullName $ReleaseBase){
+            try{
+                $Parsed=Read-Private $File.FullName
+                $ReferenceText=Get-HistoricalBackupInventoryReferenceText $Content $Parsed $File.FullName $ReleaseBase $SelectedIds
+            }catch{
+                # Unreadable or non-private baseline containers keep the
+                # original fail-closed substring reference.
+                $ReferenceText=$Content
+            }
+        }
+        foreach($Row in $Rows){
+            $Own=Join-Path $ReleaseBase ('primary-backup-'+$Row.id+'\record.json')
+            if($File.FullName -ine $Own -and
+               $ReferenceText.IndexOf($Row.id,[StringComparison]::OrdinalIgnoreCase) -ge 0){
                 throw 'BACKUP_CLEANUP_RELEASE_RECORD_REFERENCE'
             }
         }
