@@ -144,7 +144,7 @@ class BackupCleanupSourceTests(unittest.TestCase):
                              "function Get-BackupCleanupVolumeIdentity {")
         for token in ("$Record.PSObject.Properties['schema']", "$Inventory.Value -isnot [pscustomobject]",
                       "$Field.Value -isnot [array]", "ConvertTo-Json -InputObject $Record -Depth 100 -Compress",
-                      "[regex]::Matches($Text,$Needle).Count", "fortis-gateway-backup-",
+                      "[regex]::Matches($Text,$Needle).Count", "$Volume.IndexOf($Id,[StringComparison]::OrdinalIgnoreCase)",
                       "$Inventory.Value.volumes=$Kept"):
             self.assertIn(token, projection)
         plan = section(PRIMARY, "function Get-BackupCleanupPlan {", "function Backup-Cleanup {")

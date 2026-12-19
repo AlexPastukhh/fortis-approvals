@@ -685,7 +685,7 @@ function Assert-BackupCleanupSelectionSelfTest {
     )){
         $HistoricalPath=Join-Path $ReleaseBase $Case.Path
         $HistoricalText=ConvertTo-Json -Depth 8 -Compress -InputObject ([pscustomobject]@{
-            schema=$Case.Schema;inventory=[pscustomobject]@{images=@();containers=@();volumes=@(('fortis-gateway-backup-'+$HistoricalId),'keep-volume')}})
+            schema=$Case.Schema;inventory=[pscustomobject]@{images=@();containers=@();volumes=@(('fortis-gateway-backup-'+$HistoricalId),('fortis-github-pilot-state-'+$HistoricalId),'keep-volume')}})
         $HistoricalRecord=$HistoricalText|ConvertFrom-Json
         $Projected=Get-HistoricalBackupInventoryReferenceText $HistoricalText $HistoricalRecord $HistoricalPath $ReleaseBase @($HistoricalId)
         if($Projected.IndexOf($HistoricalId,[StringComparison]::OrdinalIgnoreCase) -ge 0 -or
@@ -784,13 +784,14 @@ function Get-HistoricalBackupInventoryReferenceText {
         $Needle='(?i)'+[regex]::Escape($Id)
         if([regex]::Matches($Text,$Needle).Count -ne [regex]::Matches($Original,$Needle).Count){return $Text}
     }
-    $Names=@($Ids | ForEach-Object {'fortis-gateway-backup-'+$_})
     $Kept=@()
     $Removed=$false
     $Volumes=$Inventory.Value.PSObject.Properties['volumes'].Value
     foreach($Volume in @($Volumes)){
         $Match=$false
-        foreach($Name in $Names){if($Volume -ceq $Name){$Match=$true;break}}
+        foreach($Id in $Ids){
+            if($Volume.IndexOf($Id,[StringComparison]::OrdinalIgnoreCase) -ge 0){$Match=$true;break}
+        }
         if($Match){$Removed=$true}else{$Kept+=@($Volume)}
     }
     if(-not $Removed){return $Text}
