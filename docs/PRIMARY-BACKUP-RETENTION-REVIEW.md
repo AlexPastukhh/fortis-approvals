@@ -141,6 +141,11 @@ scope, but a reference to an earlier inventory/evidence plan. A historical
 inventory reference is not by itself a recovery dependency. Preserve that
 evidence; do not equate it to an active hold or infer approval to retire
 a backup. The prior report returned ready=0, and no candidate was retired.
+`BackupCleanup` therefore projects only validated `inventory.volumes`
+entries from the known historical pre-effect baseline file schemas and
+paths before its substring reference check; those evidence files remain
+untouched, and every other mention or mismatched/unreadable file still
+blocks cleanup.
 
 Review actual operational references and recovery assurance under
 UC-CONT-022 before any separate owner-authorized maintenance.
