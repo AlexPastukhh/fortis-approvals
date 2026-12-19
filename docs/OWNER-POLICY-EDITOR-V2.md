@@ -201,6 +201,34 @@ full-state clone/readback, Apply, Owner Portal acceptance, Backup and Promote.
 After release the owner may separately choose a new policy. The source
 candidate must not be advertised as deployed until this is completed.
 
+## Bootstrap-main authority transition (source candidate, 2026-12-18)
+
+Enabling the default-disabled hard-ASK `github.bootstrap_main` gate on existing
+persisted `UNIFIED_V2` state adds exactly one coordinate/grant/scope field.
+Source-owned `BootstrapMainAuthorityPredecessor` reconstructs the exact
+disabled-gate authority, and `install_policy_authority` records one monotone
+authority epoch while preserving prior epochs/events/rules/decisions,
+protected witnesses, V1 legacy DENY and all other grants. Migration requires
+the explicit release value `"ownerPolicyAuthorityUpgrade": "OWNER_BOOTSTRAP_MAIN_V1"`
+(accepted only with `UNIFIED_V2`): with
+`allow_bootstrap_main_policy_upgrade=False` the old persisted authority is not
+migrated and startup fails closed. The same source-owned predecessor integrates
+with reviewed Registry successor composition (`latestPin`, `frozenHandoff`,
+historical enrollment epochs, combined Registry/functional predecessors):
+historical evidence is replayed without bootstrap and bootstrap is added to the
+successor epoch with existing digest verification and grants/witnesses
+preserved. Disabled rollout leaves authority unchanged; rollback to disabled
+against migrated state fails closed. An exact DENY that does not match known aliases (for example, written before
+the first repository observation and surviving a rename or reuse of the old
+slug by another repository ID) is not ignored: an observed alias binding to a
+different repository ID does not prove which ID the owner's earlier decision
+targeted. Bootstrap staging/admission fails closed with
+`GITHUB_BOOTSTRAP_DENY_IDENTITY_OWNER_REVIEW_REQUIRED` until the owner reviews
+the policy through the standard editor/release path. This ambiguous DENY may
+intentionally block bootstrap of other repositories in v1 (availability
+limitation). No live authority migration or activation is performed by this
+source change.
+
 ## Reviewed successor inventory correction (source candidate, 2026-11-28)
 
 The actual #289 owner screenshot showed missing Registry semantic methods even

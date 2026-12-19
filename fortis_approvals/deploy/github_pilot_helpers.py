@@ -1166,6 +1166,11 @@ def admit(container, expected, *, pilot):
     require(type(multi) is bool and (not multi or pilot and expected.get('nativeWorktree') is True),
             'PILOT_DYNAMIC_REPOSITORIES_CONFIGURATION_INVALID')
     if multi:required['FORTIS_GITHUB_NATIVE_MULTI_REPO']='1'
+    bootstrap_main=expected.get('bootstrapMain',False)
+    require(type(bootstrap_main) is bool and
+            (not bootstrap_main or (pilot and expected.get('nativeWorktree') is True and multi)),
+            'PILOT_BOOTSTRAP_MAIN_CONFIG_INVALID')
+    if bootstrap_main:required['FORTIS_GITHUB_BOOTSTRAP_MAIN']='1'
     ci_repos=expected.get('ciControlRepositories','')
     require(type(ci_repos) is str and (not ci_repos or bool(re.fullmatch(
         r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}(?:,[A-Za-z0-9][A-Za-z0-9_.-]{0,99}){0,19}',ci_repos))) and

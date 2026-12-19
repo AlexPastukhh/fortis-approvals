@@ -329,6 +329,51 @@ print(len(files))
             if code in ERROR_CODES:return code
         return 'UNKNOWN'
 
+    def bootstrap_package(self,repo,expected_main_sha,ident,reason):
+        import uuid
+        require(str(uuid.UUID(ident))==ident,'WORKER_REQUEST_ID_INVALID')
+        sha(expected_main_sha)
+        require(type(reason) is str and 0<len(reason.strip())<=1500,
+                'WORKER_BOOTSTRAP_REQUEST_INVALID')
+        root,state,run,text=self._open(repo)
+        folder=secure_dir(state/'bootstrap')
+        metadata=dict(operation='bootstrap_main',repository=repo,
+                      expectedMainSha=expected_main_sha,reason=reason)
+        with repository_lock(state/'repository.lock'):
+            record=folder/(ident+'.json');bundle=folder/(ident+'.bundle')
+            if record.exists():
+                require(not record.is_symlink() and not bundle.is_symlink() and
+                        record.is_file() and bundle.is_file() and
+                        record.stat().st_mode & 0o777 == 0o600 and
+                        bundle.stat().st_mode & 0o777 == 0o600,
+                        'WORKER_BOOTSTRAP_JOURNAL_INVALID')
+                saved=json.loads(record.read_text())
+                require(saved.get('intent')==metadata,'WORKER_BOOTSTRAP_REQUEST_CONFLICT')
+                data=bundle.read_bytes()
+                require(0<len(data)<=24*1024*1024 and
+                        hashlib.sha256(data).hexdigest()==saved.get('bundleSha256'),
+                        'WORKER_BOOTSTRAP_BUNDLE_CHANGED')
+                return data
+            require(not bundle.exists(),'WORKER_PARTIAL_BOOTSTRAP_PACKAGE_INSPECT')
+            before=self._snapshot(repo,None,root,run,text)
+            require(before['branch']=='main' and
+                    before['headSha']==expected_main_sha and before['clean'],
+                    'WORKER_BOOTSTRAP_CLEAN_MAIN_REQUIRED')
+            run(['--no-replace-objects','bundle','create',bundle,'refs/heads/main'],root)
+            bundle.chmod(0o600)
+            require(0<bundle.stat().st_size<=24*1024*1024,'WORKER_BUNDLE_LIMIT')
+            data=bundle.read_bytes()
+            after=self._snapshot(repo,None,root,run,text)
+            require(after['branch']=='main' and
+                    after['headSha']==expected_main_sha and after['clean'],
+                    'WORKER_BOOTSTRAP_MAIN_CHANGED')
+            fd=os.open(record,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+            with os.fdopen(fd,'w') as f:
+                f.write(canonical(dict(intent=metadata,
+                    bundleSha256=hashlib.sha256(data).hexdigest())))
+                f.flush();os.fsync(f.fileno())
+            return data
+
     def publish_package(self,repo,task,old,new,ident,reason):
         import uuid
         require(str(uuid.UUID(ident))==ident,'WORKER_REQUEST_ID_INVALID')

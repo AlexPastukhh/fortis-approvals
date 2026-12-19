@@ -27,7 +27,7 @@ GITHUB_READ_OPERATIONS = frozenset({
     ("github", "get_commit_status"),
 })
 GITHUB_ACTION_OPERATIONS = frozenset({
-    ("github", "create_branch"), ("github", "push_files"), ("github", "push_commits"), ("github", "mark_pr_ready"), ("github", "create_pull_request"),
+    ("github", "create_branch"), ("github", "push_files"), ("github", "push_commits"), ("github", "bootstrap_main"), ("github", "mark_pr_ready"), ("github", "create_pull_request"),
     ("github", "merge_pull_request"), ("github", "update_pull_request"), ("github", "update_workflow_file"),
     ("github", "dispatch_workflow"), ("github", "rerun_workflow"),
     ("github", "cancel_workflow"), ("github", "approve_workflow_run"),
@@ -309,6 +309,16 @@ def validate_github_action(operation, target, params):
             raise Denied("GITHUB_ARTIFACT_INVALID")
         if params["expectedHeadSha"] is not None: _sha(params["expectedHeadSha"])
         _sha(params["newSha"])
+    elif operation == "bootstrap_main":
+        if set(params) != {"expectedMainSha", "artifactSha256", "repositoryId"}:
+            raise Denied("GITHUB_BOOTSTRAP_MAIN_PARAMS_INVALID")
+        _sha(params["expectedMainSha"])
+        if (type(params["artifactSha256"]) is not str or
+                not re.fullmatch("[0-9a-f]{64}", params["artifactSha256"])):
+            raise Denied("GITHUB_BOOTSTRAP_ARTIFACT_INVALID")
+        if (type(params["repositoryId"]) is not int or
+                not 0 < params["repositoryId"] < 2**63):
+            raise Denied("GITHUB_BOOTSTRAP_REPOSITORY_ID_INVALID")
     elif operation == "mark_pr_ready":
         if set(params) != {"number","expectedHeadSha"} or type(params["number"]) is not int or not 1 <= params["number"] <= 1000000:
             raise Denied("GITHUB_READY_PARAMS_DENIED")

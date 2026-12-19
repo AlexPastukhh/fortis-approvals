@@ -334,8 +334,8 @@ Expect-Guard {Credential-Inventory} 'CREDENTIAL_CONTAINER_INVENTORY_INVALID'
 # Actual admission branch preserves the strict State-Helper container DTO
 # while preventing credential recovery from becoming another release route.
 & {
-    foreach($FunctionName in @('Admit','Read-MachinePowerShellBinding','Read-MachinePowerShellVolume',
-        'Read-MachinePowerShellDigest','Read-ReleaseHandoffFlag')){
+    foreach($FunctionName in @('Admit','Read-BootstrapMainFlag','Read-MachinePowerShellBinding',
+        'Read-MachinePowerShellVolume','Read-MachinePowerShellDigest','Read-ReleaseHandoffFlag')){
         $Node=$ast.Find({param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -ceq $FunctionName},$false)
         if(-not $Node){throw ('MISSING_FUNCTION '+$FunctionName)}
         . ([scriptblock]::Create($Node.Extent.Text))

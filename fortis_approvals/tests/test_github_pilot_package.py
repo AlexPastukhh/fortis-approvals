@@ -258,6 +258,30 @@ class AdmissionTests(unittest.TestCase):
         e['dynamicRepositories']='true'
         with self.assertRaisesRegex(RuntimeError,'PILOT_DYNAMIC_REPOSITORIES_CONFIGURATION_INVALID'):
             HELPERS.admit(c,e,pilot=True)
+
+    def test_bootstrap_main_gate_requires_native_dynamic_and_exact_env(self):
+        c,e=self.fixture()
+        e.update(filePrBranch='fortis-e2e/11111111-1111-4111-8111-111111111111-approve',
+                 ciReads=True,nativeWorktree=True,requiredWorkflows='408327525',
+                 bootstrapTask='source-bootstrap',dynamicRepositories=True)
+        c['Config']['Env'] += [
+            'FORTIS_GITHUB_FILE_PR_BRANCH='+e['filePrBranch'],
+            'FORTIS_GITHUB_CI_READS=1','FORTIS_GITHUB_NATIVE_WORKTREE=1',
+            'FORTIS_GITHUB_REQUIRED_WORKFLOWS=408327525',
+            'FORTIS_GITHUB_BOOTSTRAP_TASK=source-bootstrap',
+            'FORTIS_GITHUB_NATIVE_MULTI_REPO=1']
+        self.assertEqual(HELPERS.admit(c,e,pilot=True),{'admission':'PASS'})
+        e['bootstrapMain']=True
+        with self.assertRaisesRegex(RuntimeError,'PILOT_PUBLIC_CONFIGURATION_MISMATCH'):
+            HELPERS.admit(c,e,pilot=True)
+        c['Config']['Env'].append('FORTIS_GITHUB_BOOTSTRAP_MAIN=1')
+        self.assertEqual(HELPERS.admit(c,e,pilot=True),{'admission':'PASS'})
+        e['bootstrapMain']='true'
+        with self.assertRaisesRegex(RuntimeError,'PILOT_BOOTSTRAP_MAIN_CONFIG_INVALID'):
+            HELPERS.admit(c,e,pilot=True)
+        e['bootstrapMain']=True;e['dynamicRepositories']=False
+        with self.assertRaisesRegex(RuntimeError,'PILOT_BOOTSTRAP_MAIN_CONFIG_INVALID'):
+            HELPERS.admit(c,e,pilot=True)
         e['dynamicRepositories']=True
         e['nativeWorktree']=False
         with self.assertRaisesRegex(RuntimeError,'PILOT_DYNAMIC_REPOSITORIES_CONFIGURATION_INVALID'):

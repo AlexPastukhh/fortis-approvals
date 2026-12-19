@@ -37,6 +37,9 @@ def install(*,core,portal,broker,config,root,actor,transport=None,backend=None,w
     if config.dynamic_repositories:
         reads=reads|{('github','list_repositories')}
     writes={('github',x) for x in ('push_commits','create_pull_request','mark_pr_ready','merge_pull_request','update_pull_request','update_workflow_file','publish_visual_review','append_visual_revision','create_release_label','add_pr_release_labels','remove_pr_release_label')}
+    if getattr(config,'bootstrap_main',False) is True:
+        # Explicit owner-configured, default-disabled hard-ASK operation.
+        writes=writes|{('github','bootstrap_main')}
     for service,operation in reads:core.policies[(actor,service,operation)]='ALLOW'
     for service,operation in writes:core.policies[(actor,service,operation)]='ASK'
     core.policies[(actor,'github','push_commits')]=adapter.push_policy

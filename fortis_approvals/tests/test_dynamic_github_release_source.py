@@ -91,6 +91,33 @@ class ReleaseOptInSourceTests(unittest.TestCase):
         self.assertIn("get('operation')=='create_task'",self.helper)
         self.assertNotIn('UPDATE jobs SET state',self.helper)
 
+    def test_bootstrap_main_gate_is_default_disabled_and_release_pinned(self):
+        self.assertIn('[switch]$EnableBootstrapMain',self.script)
+        self.assertIn('function Read-BootstrapMainFlag',self.script)
+        self.assertIn('RELEASE_BOOTSTRAP_MAIN_REQUIRES_APPROVED_IMAGE_BUILD',self.script)
+        self.assertIn('RELEASE_BOOTSTRAP_MAIN_RECORD_INVALID',self.script)
+        self.assertIn('RELEASE_BOOTSTRAP_MAIN_RECORD_COMPATIBILITY_SELFTEST_FAILED',self.script)
+        self.assertIn('RELEASE_BOOTSTRAP_MAIN_FLAG_FORWARDING_SELFTEST_FAILED',self.script)
+        self.assertIn('bootstrapMain=((Read-BootstrapMainFlag $Source.runtime) -or [bool]$EnableBootstrapMain)',self.script)
+        self.assertIn('bootstrapMain=(Read-BootstrapMainFlag $P)',self.script)
+        # The stock Windows fixture extracts Admit/Public-Inspect from the
+        # controller and must load Read-BootstrapMainFlag with them.
+        self.assertIn("'Read-BootstrapMainFlag'",
+            (ROOT/'fortis_approvals/tests/docker_inspect_metadata_fixture.ps1').read_text())
+        self.assertIn("-not $_.StartsWith('FORTIS_GITHUB_BOOTSTRAP_MAIN=')",self.script)
+        self.assertIn("if($Runtime.bootstrapMain){$EnvLines+='FORTIS_GITHUB_BOOTSTRAP_MAIN=1'}",self.script)
+        self.assertIn('RELEASE_BOOTSTRAP_MAIN_REQUIRES_NATIVE_DYNAMIC',self.script)
+        self.assertIn("if bootstrap_main:required['FORTIS_GITHUB_BOOTSTRAP_MAIN']='1'",self.helper)
+        self.assertIn('PILOT_BOOTSTRAP_MAIN_CONFIG_INVALID',self.helper)
+        self.assertIn('GITHUB_BOOTSTRAP_OWNER_POLICY_ALLOW_DENIED',
+            (ROOT/'fortis_approvals/extensions/owner_policy_engine_v2.py').read_text())
+        self.assertIn('OWNER_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/extensions/runtime.py').read_text())
+        self.assertIn('OWNER_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/r7_unified_server.py').read_text())
+        self.assertTrue((ROOT/'docs/GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md').is_file())
+        self.assertNotIn('bootstrap_main', (ROOT/'fortis_approvals/workflow/intents.py').read_text().split('GITHUB_COMMANDS = ',1)[1].split(')',1)[0])
+
     def test_selftest_and_primary_promotion_are_separate(self):
         self.assertIn('RELEASE_DYNAMIC_FLAG_FORWARDING_SELFTEST_FAILED',self.script)
         self.assertIn('RELEASE_DYNAMIC_RECORD_COMPATIBILITY_SELFTEST_FAILED',self.script)

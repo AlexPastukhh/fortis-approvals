@@ -20,6 +20,7 @@
 | [UC-GW-014](powershell-executor.md#uc-gw-014) | Repo AI отправляет Windows PowerShell через ASK | Typed client → PENDING → owner WebAuthn; никакого ALLOW или прямого Windows proxy |
 | [UC-GW-015](powershell-executor.md#uc-gw-015) | Проверить одобрение/Reject и связанную квитанцию | Core audit + typed result + исходная Windows SQLite без нового эффекта |
 | [UC-GW-016](powershell-executor.md#uc-gw-016) | Timeout, lost ACK, UNCERTAIN и восстановление | Исходный UUID, no-replay, изолированные fault-injection и owner recovery |
+| [UC-GW-017](integrations.md#uc-gw-017) | Первичная публикация существующей main-истории в новый пустой private repo | Source-only default-disabled `github.bootstrap_main`: hard-ASK/WebAuthn, exact SHA, repositoryId, bundle validation до PUSH_STARTED, two readbacks, quota/lazy reclaim; без обхода и history rewrite |
 
 Каждый новый чат читает короткий вход главного реестра и полностью
 UC-CONT-002, UC-CONT-003 и [UC-GW-009](incidents.md#uc-gw-009);

@@ -331,7 +331,7 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
     if unified_policy_source_opt_in is not None:
         from .extensions.owner_policy_r7_v2 import (
             derive_admission, trusted_scope_binding, reviewed_mirror_v1_previous_scope,
-            RegistryAuthorityPredecessor)
+            RegistryAuthorityPredecessor, BootstrapMainAuthorityPredecessor)
         from .extensions.owner_policy_editor_v2 import OwnerPolicyEditor
         core._composing = False
         scope_binding=trusted_scope_binding(organizations=organizations,
@@ -350,6 +350,15 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
         choices=derive_admission(core,broker,native=native,extension_runtime=runtime,
                              allow_label_policy_upgrade=upgrade,
                              allow_all_method_policy_upgrade=all_methods)
+        bootstrap_predecessor=None
+        if (github_pilot is not None and github_pilot.bootstrap_main is True and
+                unified_policy_source_opt_in.allow_bootstrap_main_policy_upgrade is True):
+            # Enabling the default-disabled gate adds exactly one source-defined
+            # baseline/choice/grant/scope coordinate. This transition is only
+            # authorized by the explicit owner-reviewed opt-in flag; without
+            # it an existing persisted authority must fail closed.
+            bootstrap_predecessor=BootstrapMainAuthorityPredecessor(
+                core,scope_binding,choices,all_methods=all_methods)
         predecessor=None
         if functional is not None:
             # First activation is an explicitly owner-reviewed all-methods
@@ -358,7 +367,8 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
                 raise Denied('R7_REGISTRY_REVIEWED_AUTHORITY_UPGRADE_REQUIRED')
             predecessor=RegistryAuthorityPredecessor(
                 core,scope_binding,choices,
-                previous_functional_digests=functional.reviewed_authority_predecessor_digests())
+                previous_functional_digests=functional.reviewed_authority_predecessor_digests(),
+                bootstrap_predecessor=bootstrap_predecessor)
         if reviewed_registry_successor is not None:
             from .extensions.staging import ReleaseGate
             gate = ReleaseGate(registry_candidate_reader._release_nonce, runtime.digest)
@@ -370,15 +380,19 @@ def build_r7_unified_candidate(*, state, owner_origin, ingress_host,
                 core=core,portal=portal,ingress=ingress,machine_base=machine_base,
                 native=native,reader=registry_candidate_reader,incumbent_choices=choices,
                 incumbent_scope=scope_binding,opt_in=unified_policy_source_opt_in,
-                registry_predecessor=predecessor,release_active=release_active,
-                release_handoff=release_handoff)
+                registry_predecessor=predecessor,
+                bootstrap_predecessor=bootstrap_predecessor,
+                release_active=release_active,release_handoff=release_handoff)
             return core,owner,portal,ingress
         core.install_policy_authority(
             choices, scope_binding=scope_binding,
             reviewed_previous_scope=reviewed_mirror_v1_previous_scope(
                 scope_binding, all_methods=all_methods),
             reviewed_registry_predecessor=predecessor,
-            reviewed_upgrade_from=(predecessor.choices if predecessor is not None else
+            reviewed_bootstrap_predecessor=bootstrap_predecessor,
+            reviewed_upgrade_from=(
+                predecessor.choices if predecessor is not None else
+                bootstrap_predecessor.choices if bootstrap_predecessor is not None else
                 derive_admission(core,broker,native=native,
                  extension_runtime=runtime,allow_label_policy_upgrade=all_methods)
                  if upgrade or all_methods else None))

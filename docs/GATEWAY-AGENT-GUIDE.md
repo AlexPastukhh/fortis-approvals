@@ -62,6 +62,22 @@ own backup, promotion, autostart and rollback; initial cutover evidence is dated
   matrix here. Check effective capabilities before acting.
 - GitHub registration is opt-in; it does not itself assign grants or policies.
   Source-present legacy methods are not automatically admitted in native mode.
+- **`github.bootstrap_main` (source candidate, default-disabled):** source
+  v1 in [github integration README](../fortis_approvals/integrations/github/README.md#bootstrap-existing-main-history-source-candidate-default-disabled)
+  and [UC-GW-017](use-cases/integrations.md#uc-gw-017) publishes an existing
+  local clean `main` history into an owner-created empty private repo. It is
+  hard-ASK `{DENY,ASK}` + WebAuthn and requires explicit config gate
+  (`GitHubPilotConfig.bootstrap_main` / `FORTIS_GITHUB_BOOTSTRAP_MAIN=1`) plus
+  separate owner release; it does not call `create_repository`, expand token
+  scopes, rewrite history or auto-retry. Use only the typed
+  `WorkflowClient.bootstrap_main(...)` after live capability
+  `githubBootstrapMain`; absent marker means disabled/STOP. PENDING waits in
+  Owner Portal; `UNCERTAIN` follows [UC-GW-009](use-cases/incidents.md#uc-gw-009)
+  and unresolved attempt journal blocks repeat bootstrap for the same verified
+  immutable `repositoryId` (case/alias/rename/different digest included).
+  Unreliable marker commit is fail-closed `UNCERTAIN`; owner-only read-only
+  investigation of unresolved `PUSH_STARTED` follows
+  [owner readback runbook](GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md).
 - Provider credentials stay in Gateway. The separate legacy Repo Git helper
   still exists; its removal and migration of other repositories were not part
   of acceptance. Do not use that helper or a connector for this Gateway path.

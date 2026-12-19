@@ -251,6 +251,78 @@ class WorkflowClient:
             dict(task=task,expectedHeadSha=expected_head_sha),
             request_id=request_id,reason=reason,wait_owner=wait_owner)
 
+    def bootstrap_main(self,repository,expected_main_sha,*,request_id=None,reason):
+        """Package local clean main, stage once, submit hard-ASK bootstrap."""
+        require(self.worker is not None,'GITHUB_BOOTSTRAP_WORKER_REQUIRED')
+        ident=request_id or str(uuid.uuid4())
+        try:
+            require(type(ident) is str and str(uuid.UUID(ident))==ident,
+                    'GITHUB_BOOTSTRAP_REQUEST_ID_INVALID')
+            require(type(expected_main_sha) is str and
+                    re.fullmatch('[0-9a-f]{40}',expected_main_sha),
+                    'GITHUB_BOOTSTRAP_SHA_INVALID')
+            caps=self.capabilities(refresh=True)
+            marker=caps.get('githubBootstrapMain') if type(caps) is dict else None
+            require(marker is not None,'GITHUB_BOOTSTRAP_MAIN_DISABLED')
+            expected_fields={
+                'version':1,'approval':'WebAuthn',
+                'configGate':'FORTIS_GITHUB_BOOTSTRAP_MAIN','branch':'main',
+                'privateRepositoryRequired':True,
+                'remoteRefsRequired':'no-branches-or-tags',
+                'atomicProtection':'main-create-only',
+                'existingRefOverwrite':'FORBIDDEN',
+                'bundleFormat':'git-bundle-v1','automaticRetry':False}
+            require(type(marker) is dict and
+                    set(marker)==set(expected_fields)|{'policy'} and
+                    all(marker.get(k)==v for k,v in expected_fields.items()) and
+                    marker.get('policy') in ('ASK','DENY'),
+                    'GITHUB_BOOTSTRAP_CAPABILITY_MISMATCH')
+            policies=caps.get('githubMethodPolicies')
+            require(marker['policy']=='ASK' and
+                    isinstance(policies,dict) and
+                    policies.get('bootstrap_main')=='ASK' and
+                    'bootstrap_main' in caps.get('askGitHub',[]) and
+                    'bootstrap_main' not in caps.get('allowGitHub',[]),
+                    'GITHUB_BOOTSTRAP_POLICY_DENIED')
+            # Never re-stage/re-submit an existing request UUID. The original
+            # Core status is the only safe answer on reentry.
+            prior=self.result(ident)
+            if type(prior) is dict and prior.get('state')!='NOT_FOUND':
+                return self.github.status(ident)
+            data=self.worker.bootstrap_package(
+                repository,expected_main_sha,ident,reason)
+            artifact=hashlib.sha256(data).hexdigest()
+            uploaded=self.gateway.post('/v1/git/bootstrap-artifact',dict(
+                repository=repository,expectedMainSha=expected_main_sha,
+                bundle=base64.b64encode(data).decode('ascii')))
+            stage_fields={'artifactSha256','bundleBytes','repository','repositoryId',
+                'branch','expectedMainSha','historyCommitCount','historyRootSha',
+                'paths','sensitivePaths','policy','approval'}
+            require(type(uploaded) is dict and set(uploaded)==stage_fields and
+                    uploaded['artifactSha256']==artifact and
+                    uploaded['bundleBytes']==len(data) and
+                    uploaded['repository']==repository and
+                    uploaded['expectedMainSha']==expected_main_sha and
+                    uploaded['branch']=='main' and
+                    type(uploaded['repositoryId']) is int and
+                    not isinstance(uploaded['repositoryId'],bool) and
+                    0<uploaded['repositoryId']<2**63 and
+                    uploaded['policy']=='ASK' and uploaded['approval']=='WebAuthn' and
+                    type(uploaded['historyCommitCount']) is int and
+                    1<=uploaded['historyCommitCount']<=1000 and
+                    type(uploaded['historyRootSha']) is str and
+                    re.fullmatch('[0-9a-f]{40}',uploaded['historyRootSha']) and
+                    type(uploaded['paths']) is list and
+                    type(uploaded['sensitivePaths']) is list,
+                    'GITHUB_BOOTSTRAP_STAGE_RESPONSE_INVALID')
+            return self.github.bootstrap_main(repository,expected_main_sha,
+                artifact,uploaded['repositoryId'],request_id=ident,reason=reason)
+        except Exception as exc:
+            if not getattr(exc,'request_id',None):
+                try:exc.request_id=ident
+                except Exception:pass
+            raise
+
     def publish(self,repository,task,expected_old,new_sha,*,request_id=None,reason):
         if self.automatic_recovery:
             return self.intents.publish(repository,task,expected_old,new_sha,

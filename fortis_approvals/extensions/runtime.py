@@ -30,7 +30,8 @@ class ExtensionConfig:
               ('ownerPolicyAuthorityUpgrade' not in value or
                (value.get('ownerPolicyEditor') == 'UNIFIED_V2' and
                 value['ownerPolicyAuthorityUpgrade'] in ('OWNER_LABELS_V1',
-                                                           'OWNER_ALL_METHODS_V1'))),
+                                                           'OWNER_ALL_METHODS_V1',
+                                                           'OWNER_BOOTSTRAP_MAIN_V1'))),
               'INTEGRATION_CONFIG_INVALID')
         providers = value['providers']
         check(type(providers) is dict and 0 <= len(providers) <= 50, 'INTEGRATION_CONFIG_INVALID')

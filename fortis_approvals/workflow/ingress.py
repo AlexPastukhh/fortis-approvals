@@ -21,7 +21,7 @@ from .artifact_diagnostics import (
     bounded_artifact_error, bounded_artifact_phase, ARTIFACT_FAILURE_HEADER)
 
 NATIVE_PATHS=frozenset({'/v1/workspace/submit','/v1/workspace/claim','/v1/workspace/finish',
-    '/v1/workspace/result','/v1/workspace/reconcile','/v1/workspace/details','/v1/workspace/list_uncertain','/v1/workspace/list_requests','/v1/workspace/activity','/v1/workspace/heartbeat','/v1/workspace/capabilities','/v1/git/artifact','/v1/git/fetch','/v1/github/visual-review/stage',
+    '/v1/workspace/result','/v1/workspace/reconcile','/v1/workspace/details','/v1/workspace/list_uncertain','/v1/workspace/list_requests','/v1/workspace/activity','/v1/workspace/heartbeat','/v1/workspace/capabilities','/v1/git/artifact','/v1/git/bootstrap-artifact','/v1/git/fetch','/v1/github/visual-review/stage',
     '/v1/powershell/submit','/v1/powershell/result','/v1/powershell/capabilities'})
 
 
@@ -47,7 +47,7 @@ class NativeIngress:
         require(env.get('CONTENT_TYPE')=='application/json','WORKFLOW_JSON_REQUIRED')
         value=env.get('CONTENT_LENGTH','')
         require(type(value) is str and value.isdecimal() and not value.startswith('0'),'WORKFLOW_LENGTH_INVALID')
-        size=int(value);limit=(MAX_BUNDLE*4//3+8192 if path=='/v1/git/artifact' else
+        size=int(value);limit=(MAX_BUNDLE*4//3+8192 if path in ('/v1/git/artifact','/v1/git/bootstrap-artifact') else
             10*1024*1024*4//3+8192 if path=='/v1/github/visual-review/stage' else 524288)
         require(0<size<=limit,'WORKFLOW_BODY_LIMIT')
         raw=env['wsgi.input'].read(size);require(len(raw)==size,'WORKFLOW_LENGTH_INVALID')
@@ -145,6 +145,12 @@ class NativeIngress:
             revision_policy=core._policy(actor,dict(service='github',operation='append_visual_revision',target='visual-workspace'))
             dynamic=getattr(self.github.config,'dynamic_repositories',False)
             require(type(dynamic) is bool,'WORKFLOW_DYNAMIC_FLAG_INVALID')
+            bootstrap_enabled=(getattr(self.github,'bootstrap_main_enabled',lambda:False)() is True)
+            bootstrap_policy=(core._policy(actor,dict(service='github',
+                operation='bootstrap_main',target=self.github.config.repository))
+                if bootstrap_enabled else 'DENY')
+            if bootstrap_policy not in ('ASK','DENY'):
+                bootstrap_policy='DENY'
             # The registered actor's effective policy is authoritative. Do
             # not keep ASK-only method-name ceilings in machine capabilities.
             # A target-specific visual operation uses its existing exact
@@ -162,6 +168,9 @@ class NativeIngress:
                     self.github.config.repository)
                 method_policies[op]=core._policy(actor,dict(
                     service='github',operation=op,target=target))
+            if 'bootstrap_main' in method_policies:
+                method_policies['bootstrap_main']=('ASK' if
+                    method_policies['bootstrap_main']=='ASK' else 'DENY')
             # Report only operations actually available under BOTH broker grant
             # and Core exact actor/target ALLOW. Source presence is not access.
             candidate_repos=getattr(self.github.config,'cd_read_repositories',())
@@ -170,10 +179,10 @@ class NativeIngress:
                 if all(op in granted and core._policy(actor,dict(
                     service=op[0],operation=op[1],target=repo))=='ALLOW'
                     for op in DEPLOYMENT_READ_OPERATIONS))
-            return dict(owner=self.github.config.owner,repository=self.github.config.repository,
+            caps=dict(owner=self.github.config.owner,repository=self.github.config.repository,
                 dynamicRepositories=dynamic,branchPrefix='task/',workspaceOperations=sorted(WORKSPACE_OPS),
                 allowGitHub=['push_commits']+
-                    sorted(op for op,policy in method_policies.items() if policy=='ALLOW'),
+                    sorted(op for op,policy in method_policies.items() if policy=='ALLOW' and op!='bootstrap_main'),
                 askGitHub=sorted(op for op,policy in method_policies.items() if policy=='ASK'),
                 githubMethodPolicies=method_policies,
                 githubIssueReads=['list_issues','get_issue','list_issue_comments'],
@@ -215,6 +224,16 @@ class NativeIngress:
                                 'signal':'heartbeat-observation-v1','quiescenceProof':False},
                 workerDiagnostics={'codes':'bounded-class-v1','rawExceptionText':False},
                 diagnosticContract=advertised_diagnostic_capability())
+            if bootstrap_enabled:
+                caps['githubBootstrapMain']={
+                    'version':1,'policy':bootstrap_policy,'approval':'WebAuthn',
+                    'configGate':'FORTIS_GITHUB_BOOTSTRAP_MAIN','branch':'main',
+                    'privateRepositoryRequired':True,
+                    'remoteRefsRequired':'no-branches-or-tags',
+                    'atomicProtection':'main-create-only',
+                    'existingRefOverwrite':'FORBIDDEN',
+                    'bundleFormat':'git-bundle-v1','automaticRetry':False}
+            return caps
         if path=='/v1/github/visual-review/stage':
             require(set(body)=={'requestId','repository','runId','index','name','sha256','data'},
                     'VISUAL_MEDIA_PARAMS_INVALID')
@@ -232,6 +251,18 @@ class NativeIngress:
                 return self._publisher_fetch(body)
             self.github._access(body['repository']);sha(body['expectedSha'],optional=True)
             return self.github.backend.fetch_bundle(body['repository'],body['ref'],body['expectedSha'])
+        if path=='/v1/git/bootstrap-artifact':
+            require(self.github.bootstrap_main_enabled(),'GITHUB_BOOTSTRAP_MAIN_DISABLED')
+            require(set(body)=={'repository','expectedMainSha','bundle'},
+                    'GITHUB_BOOTSTRAP_MAIN_PARAMS_INVALID')
+            sha(body['expectedMainSha'])
+            require(type(body['bundle']) is str and
+                    len(body['bundle'])<=MAX_BUNDLE*4//3+4,'GIT_BUNDLE_LIMIT')
+            try:data=base64.b64decode(body['bundle'],validate=True)
+            except ValueError:raise Denied('GITHUB_BOOTSTRAP_BUNDLE_INVALID') from None
+            require(0<len(data)<=MAX_BUNDLE,'GIT_BUNDLE_LIMIT')
+            return self.github.stage_bootstrap_main(
+                body['repository'],body['expectedMainSha'],data)
         if path=='/v1/git/artifact':
             require(set(body)=={'repository','task','expectedHeadSha','newSha','bundle'},'WORKFLOW_PARAMS_INVALID')
             repo=self.github._access(body['repository']);task=self.github.task(repo,body['task'])
@@ -242,13 +273,14 @@ class NativeIngress:
             require(0<len(data)<=MAX_BUNDLE,'GIT_BUNDLE_LIMIT')
             ident=hashlib.sha256(data).hexdigest()
             metadata=self.github.backend.validate(repo,task,body['expectedHeadSha'],body['newSha'],data)
-            dest=self.store.artifacts/(ident+'.bundle')
-            try:fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
-            except FileExistsError:
-                require(not dest.is_symlink() and hashlib.sha256(dest.read_bytes()).hexdigest()==ident,'GIT_ARTIFACT_CHANGED')
-            else:
-                with os.fdopen(fd,'wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
-            self.store.save_artifact(actor,ident,metadata)
+            with self.store.artifact_lock:
+                dest=self.store.artifacts/(ident+'.bundle')
+                try:fd=os.open(dest,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                except FileExistsError:
+                    require(not dest.is_symlink() and hashlib.sha256(dest.read_bytes()).hexdigest()==ident,'GIT_ARTIFACT_CHANGED')
+                else:
+                    with os.fdopen(fd,'wb') as f:f.write(data);f.flush();os.fsync(f.fileno())
+                self.store.save_artifact(actor,ident,metadata)
             return dict(artifactSha256=ident,newSha=metadata['newSha'],branch=metadata['branch'],
                 paths=metadata['paths'],policy='ASK' if metadata['sensitivePaths'] else 'ALLOW')
         if path=='/v1/workspace/submit':
@@ -356,7 +388,9 @@ class NativeIngress:
                 require(actor==self.actor or global_read,'WORKFLOW_ACTOR_DENIED')
             if not self.limiter.take(actor):return RepoIngress._reply(start,429,dict(error='WORKFLOW_RATE_LIMIT'),
                 retry_after_seconds=self.limiter.retry_after(actor))
-            if (path in ('/v1/git/artifact','/v1/github/visual-review/stage') or
+            if path in ('/v1/git/bootstrap-artifact',):
+                require(self.github.bootstrap_main_enabled(),'GITHUB_BOOTSTRAP_MAIN_DISABLED')
+            if (path in ('/v1/git/artifact','/v1/git/bootstrap-artifact','/v1/github/visual-review/stage') or
                     actor == PUBLISHER_ACTOR and path == '/v1/git/fetch') and not self.upload_limiter.take(actor):
                 return RepoIngress._reply(start,429,dict(error='WORKFLOW_UPLOAD_RATE_LIMIT'),
                     retry_after_seconds=self.upload_limiter.retry_after(actor))
@@ -368,7 +402,7 @@ class NativeIngress:
             return RepoIngress._reply(start,202 if result.get('state')=='PENDING' else 200,result)
         except Conflict:return RepoIngress._reply(start,409,dict(error='WORKFLOW_CONFLICT'))
         except (GitCommandFailure,GitCommandTimeout) as exc:
-            if path in ('/v1/git/artifact','/v1/git/fetch'):
+            if path in ('/v1/git/artifact','/v1/git/bootstrap-artifact','/v1/git/fetch'):
                 return RepoIngress._reply(start,500,dict(error='WORKFLOW_GIT_FAILED'),
                     diagnostic_contract=True,
                     artifact_diagnostic=bounded_artifact_error(exc),
@@ -376,7 +410,7 @@ class NativeIngress:
                     retry_after_seconds=60 if str(exc)=='GIT_RATE_LIMIT_REPORTED' else None)
             return RepoIngress._reply(start,500,dict(error='WORKFLOW_OUTCOME_UNCONFIRMED'))
         except (Denied,Stale) as exc:
-            if path=='/v1/git/artifact':
+            if path in ('/v1/git/artifact','/v1/git/bootstrap-artifact'):
                 return RepoIngress._reply(start,403,dict(error='WORKFLOW_DENIED'),
                     diagnostic_contract=True,
                     artifact_diagnostic=bounded_artifact_error(exc),
