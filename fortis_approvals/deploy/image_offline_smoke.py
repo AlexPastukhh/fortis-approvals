@@ -213,6 +213,40 @@ def smoke_owner_policy_v2():
         assert ('read-authorization','approve') in p.strong_operations
         assert not other_remote.calls
     print('IMAGE_OWNER_ALL_METHODS_POLICY_V3_OPT_IN_PASS')
+    # A third isolated candidate proves the explicit combined all-methods +
+    # bootstrap upgrade is installed and preserves the hard-ASK ceiling.
+    combined_config=ExtensionConfig({'schemaVersion':1,'providers':{},
+        'ownerPolicyEditor':'UNIFIED_V2',
+        'ownerPolicyAuthorityUpgrade':'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1'})
+    combined_selector=_owner_release_unified_policy(combined_config,
+        str(uuid.uuid4()),lambda:'b'*64)
+    assert combined_selector.allow_all_method_policy_upgrade is True
+    assert combined_selector.allow_bootstrap_main_policy_upgrade is True
+    assert combined_selector.allow_label_policy_upgrade is False
+    bootstrap_pilot=GitHubPilotConfig('OfflineOwner','offline_repo',
+        file_pr_branch='fortis-e2e/'+str(uuid.uuid4())+'-approve',
+        ci_reads=True,native_worktree=True,required_workflows=(1,),
+        dynamic_repositories=True,bootstrap_main=True)
+    with tempfile.TemporaryDirectory(prefix='fortis-image-all-methods-bootstrap-') as tmp:
+        state=Path(tmp)/'private';state.mkdir(mode=0o700)
+        combined_remote=FakeSonar()
+        c,o,p,i=build_r7_unified_candidate(
+            state=state,owner_origin='http://localhost:19203',
+            ingress_host='host.docker.internal:19204',ingress_grant=grant,
+            sonar_transport=combined_remote,organizations=('offline_org',),
+            project_keys=('offline_project',),extensions=combined_config,
+            github_pilot=bootstrap_pilot,github_transport=github,
+            unified_policy_source_opt_in=combined_selector)
+        assert c.authority.choices[(ACTOR,'github','bootstrap_main')]=={
+            'DENY','ASK'}
+        for method in ('update_pull_request','merge_pull_request'):
+            assert c.authority.choices[(ACTOR,'github',method)]=={
+                'DENY','ASK','ALLOW'}
+        assert getattr(i.base.broker,'read_approval',None) is not None
+        assert ('read-authorization','approve') in p.strong_operations
+        assert ('github','bootstrap_main') in p.strong_operations
+        assert not combined_remote.calls
+    print('IMAGE_OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1_OPT_IN_PASS')
 
 
 if __name__ == '__main__':

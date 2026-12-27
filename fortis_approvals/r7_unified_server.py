@@ -99,9 +99,11 @@ def _owner_release_unified_policy(extensions, release_nonce, credential_generati
     upgrade = extensions.value.get('ownerPolicyAuthorityUpgrade')
     return R7UnifiedPolicySourceOptIn(_installed_policy_source_digest(),credential_generation,
         allow_label_policy_upgrade=(upgrade=='OWNER_LABELS_V1'),
-        allow_all_method_policy_upgrade=(upgrade=='OWNER_ALL_METHODS_V1'),
+        allow_all_method_policy_upgrade=(upgrade in
+            ('OWNER_ALL_METHODS_V1', 'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1')),
         release_handoff_generation=release_handoff_generation,
-        allow_bootstrap_main_policy_upgrade=(upgrade=='OWNER_BOOTSTRAP_MAIN_V1'))
+        allow_bootstrap_main_policy_upgrade=(upgrade in
+            ('OWNER_BOOTSTRAP_MAIN_V1', 'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1')))
 
 
 def _runtime_policy_generation(*, owner, runtime, grant, sonar_token,

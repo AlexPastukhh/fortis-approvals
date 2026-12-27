@@ -423,9 +423,13 @@ owner WebAuthn approval, durable receipt и fail-closed `UNCERTAIN` без
    как явный owner-reviewed opt-in для миграции (`allow_bootstrap_main_policy_upgrade=False`
    fail-closed и оставляет state неизменным), поддержан также для actual
    reviewed Registry successor composition с `latestPin`/`frozenHandoff` и
-   historical enrollment epochs; combined Registry/functional predecessor
-   strips bootstrap, а protected witnesses/decisions/grants/history и digest
-   verification сохраняются. Disabled rollout и rollback fail-closed
+   historical enrollment epochs; для existing `OWNER_ALL_METHODS_V1` +
+   paired Registry successor используется combined literal
+   `ownerPolicyAuthorityUpgrade: OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1`
+   (только с `UNIFIED_V2`), включающий оба флага и сохраняющий
+   all-methods successor guard и hard-ASK ceiling; combined
+   Registry/functional predecessor strips bootstrap, а protected
+   witnesses/decisions/grants/history и digest verification сохраняются. Disabled rollout и rollback fail-closed
    проверены на изолированных копиях. Нет force/tags/delete/other
    refs, history rewrite, PR, token scope expansion или Windows runtime
    changes; owner merge/update/release остаются отдельными действиями. Общий
