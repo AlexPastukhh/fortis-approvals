@@ -181,6 +181,12 @@ branch и `experimental/cdp/docs/03-maintenance.md` (`cdp` из task branch).
   field `bootstrapMain`, helper `admit` требует точный
   `FORTIS_GITHUB_BOOTSTRAP_MAIN=1`; активация требует отдельного owner release.
   Ручное изменение env действующего контейнера запрещено.
+  Для уже установленного состояния с `ownerPolicyAuthorityUpgrade:
+  OWNER_ALL_METHODS_V1` и paired Registry successor используется явный
+  combined literal `ownerPolicyAuthorityUpgrade:
+  OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1` (только с `UNIFIED_V2`), одновременно
+  включающий all-methods и bootstrap authority opt-in; одиночные значения
+  остаются без изменений.
 - **Gate disabled (default):** операция не регистрируется в broker grant, не
   объявляется в capabilities, staging route отвечает
   `GITHUB_BOOTSTRAP_MAIN_DISABLED`, policy эффективно DENY; artifact не
@@ -718,7 +724,18 @@ owner-reviewed opt-in для миграции persisted authority: при
 `allow_bootstrap_main_policy_upgrade=False` (или отсутствии этого release
 значения) включение bootstrap gate на существующем state падает fail-closed и
 не меняет authority/events; source-derived predecessor передаётся только при
-явном флаге. Тот же predecessor встроен в reviewed registry successor
+явном флаге. Для live-состояния `OWNER_ALL_METHODS_V1` с paired Registry
+successor, где startup одновременно требует `allow_all_method_policy_upgrade`,
+используется единый явный combined literal `ownerPolicyAuthorityUpgrade:
+OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1` (только с `UNIFIED_V2`): он включает оба
+флага одновременно, сохраняет `allow_label_policy_upgrade=False`, all-methods
+successor guard и hard-ASK ceiling, а миграция проходит через существующий
+`BootstrapMainAuthorityPredecessor(all_methods=True)` и
+`RegistryAuthorityPredecessor` с сохранением predecessor digest/epochs/
+witness/grants/history. Одиночные `OWNER_LABELS_V1`, `OWNER_ALL_METHODS_V1`,
+`OWNER_BOOTSTRAP_MAIN_V1` и default-disabled поведение не изменяются.
+
+Тот же predecessor встроен в reviewed registry successor
 composition: `RegistryAuthorityPredecessor` комбинирует снятие bootstrap с
 Registry/functional predecessor variants (historical functional epochs не
 получают bootstrap baseline/scope), а `ReviewedRegistrySuccessor.install` /
@@ -1040,8 +1057,9 @@ preview). Для v1 также приняты и реализованы:
 по §5.3. Для действующего `UnifiedPolicyCore`/reviewed Registry successor
 owner-policy authority в source подготовлен и проверен штатный
 owner-reviewed transition (§3.10, `BootstrapMainAuthorityPredecessor`/
-`OWNER_BOOTSTRAP_MAIN_V1`), сохраняющий protected witnesses/epochs/events/
-decisions/rules/legacy DENY/other grants и требующий явного
-`allow_bootstrap_main_policy_upgrade=True` для миграции; отдельный live
-owner-managed release с этим переходом не выполнялся. Не считать
-source-тесты, merge или его отсутствие live acceptance.
+`OWNER_BOOTSTRAP_MAIN_V1`; для existing `OWNER_ALL_METHODS_V1` + paired
+Registry successor — combined `OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1`),
+сохраняющий protected witnesses/epochs/events/decisions/rules/legacy DENY/other
+grants и требующий явного `allow_bootstrap_main_policy_upgrade=True` для
+миграции; отдельный live owner-managed release с этим переходом не выполнялся.
+Не считать source-тесты, merge или его отсутствие live acceptance.

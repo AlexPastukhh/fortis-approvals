@@ -76,6 +76,8 @@ class OptInR7BuilderTests(unittest.TestCase):
         from fortis_approvals.core import Denied
         for raw in (
             {'schemaVersion':1,'providers':{},'ownerPolicyAuthorityUpgrade':'OWNER_LABELS_V1'},
+            {'schemaVersion':1,'providers':{},
+             'ownerPolicyAuthorityUpgrade':'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1'},
             {'schemaVersion':1,'providers':{},'ownerPolicyEditor':'UNIFIED_V2',
              'ownerPolicyAuthorityUpgrade':'INVALID'},
             {'schemaVersion':1,'providers':{},'ownerPolicyEditor':'UNIFIED_V2',
@@ -89,7 +91,21 @@ class OptInR7BuilderTests(unittest.TestCase):
             _owner_release_unified_policy(cfg,None,lambda:CREDS)
         opt=_owner_release_unified_policy(cfg,str(uuid.uuid4()),lambda:CREDS)
         self.assertTrue(opt.allow_label_policy_upgrade)
+        self.assertFalse(opt.allow_all_method_policy_upgrade)
+        self.assertFalse(opt.allow_bootstrap_main_policy_upgrade)
         self.assertIs(type(opt),R7UnifiedPolicySourceOptIn)
+        for literal, expected in (
+            ('OWNER_ALL_METHODS_V1', (False, True, False)),
+            ('OWNER_BOOTSTRAP_MAIN_V1', (False, False, True)),
+            ('OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1', (False, True, True)),
+        ):
+            cfg=ExtensionConfig({'schemaVersion':1,'providers':{},
+                'ownerPolicyEditor':'UNIFIED_V2',
+                'ownerPolicyAuthorityUpgrade':literal})
+            opt=_owner_release_unified_policy(cfg,str(uuid.uuid4()),lambda:CREDS)
+            self.assertEqual((opt.allow_label_policy_upgrade,
+                opt.allow_all_method_policy_upgrade,
+                opt.allow_bootstrap_main_policy_upgrade), expected)
 
     def test_all_method_r7_read_ask_installed_and_provider_not_called_before_uv(self):
         from fortis_approvals.extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn

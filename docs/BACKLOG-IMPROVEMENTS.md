@@ -38,6 +38,22 @@ authorize merge, Gateway release, activation, Windows runtime change or
 separate owner Gateway release, live capability/WebAuthn/bootstrap acceptance
 and the owner decision on historical `C:\Users\<redacted>` paths remain open.
 
+### 2026-12-27 — combined all-methods + bootstrap authority-upgrade compatibility correction (D-024, source-only)
+
+Owner GO D-024 after R-010 confirmed installed `OWNER_ALL_METHODS_V1` + paired
+Registry successor could not activate `bootstrap_main` with the single
+`OWNER_BOOTSTRAP_MAIN_V1` literal (startup requires all-methods when the
+successor configuration is present). Source adds the explicit combined literal
+`ownerPolicyAuthorityUpgrade: OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1` (only with
+`UNIFIED_V2`), mapping `allow_all_method_policy_upgrade=True` and
+`allow_bootstrap_main_policy_upgrade=True` while preserving `OWNER_LABELS_V1`,
+`OWNER_ALL_METHODS_V1`, `OWNER_BOOTSTRAP_MAIN_V1`, default-disabled rollout,
+all-methods successor guard, hard-ASK ceiling, predecessor digest/epoch/
+witness/grants/history and fail-closed rollback. Isolated-state and config
+tests cover prior all-methods + Registry/functional predecessor migration and
+negative cases. Source-only until exact PR/CI/owner merge and separate owner
+release/activation; production/Windows/Registry/Check/Apply remain untouched.
+
 ## Registry Functional V1 — discovery boundary and diagnostics (2026-12-12)
 
 Local corrective slice on accepted paired #312 base. Actual owner Board

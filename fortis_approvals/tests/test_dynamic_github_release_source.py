@@ -115,6 +115,14 @@ class ReleaseOptInSourceTests(unittest.TestCase):
             (ROOT/'fortis_approvals/extensions/runtime.py').read_text())
         self.assertIn('OWNER_BOOTSTRAP_MAIN_V1',
             (ROOT/'fortis_approvals/r7_unified_server.py').read_text())
+        self.assertIn('OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/extensions/runtime.py').read_text())
+        self.assertIn('OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1',
+            (ROOT/'fortis_approvals/r7_unified_server.py').read_text())
+        self.assertIn('OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1',
+            (ROOT/'docs/GITHUB-BOOTSTRAP-MAIN-CONTRACT.md').read_text())
+        self.assertIn('OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1',
+            (ROOT/'docs/OWNER-POLICY-EDITOR-V2.md').read_text())
         self.assertTrue((ROOT/'docs/GITHUB-BOOTSTRAP-MAIN-OWNER-READBACK.md').is_file())
         self.assertNotIn('bootstrap_main', (ROOT/'fortis_approvals/workflow/intents.py').read_text().split('GITHUB_COMMANDS = ',1)[1].split(')',1)[0])
 

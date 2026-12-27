@@ -137,7 +137,7 @@ requires fresh Owner Portal WebAuthn. Enabling the gate on an existing
 `UnifiedPolicyCore` or reviewed Registry successor composition uses a
 source-derived `BootstrapMainAuthorityPredecessor` and the standard monotone
 authority-epoch upgrade; the explicit release flag
-`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` is required for migration
+`ownerPolicyAuthorityUpgrade: OWNER_BOOTSTRAP_MAIN_V1` is required for migration; on an existing `OWNER_ALL_METHODS_V1` + paired Registry successor state use the explicit combined literal `OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1` (only with `UNIFIED_V2`), which enables all-methods and bootstrap together without changing single modes or the hard-ASK/successor guards
 (`allow_bootstrap_main_policy_upgrade=False` fails closed and leaves old
 authority unchanged). Reviewed successor migration preserves protected
 witnesses/decisions/grants/history and digest verification across `latestPin`,

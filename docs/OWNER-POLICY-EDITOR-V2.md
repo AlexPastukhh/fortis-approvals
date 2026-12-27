@@ -212,7 +212,16 @@ protected witnesses, V1 legacy DENY and all other grants. Migration requires
 the explicit release value `"ownerPolicyAuthorityUpgrade": "OWNER_BOOTSTRAP_MAIN_V1"`
 (accepted only with `UNIFIED_V2`): with
 `allow_bootstrap_main_policy_upgrade=False` the old persisted authority is not
-migrated and startup fails closed. The same source-owned predecessor integrates
+migrated and startup fails closed. On an existing `OWNER_ALL_METHODS_V1`
+state with a paired Registry successor, where startup also requires
+`allow_all_method_policy_upgrade`, use the single explicit combined literal
+`"ownerPolicyAuthorityUpgrade": "OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1"` (only
+with `UNIFIED_V2`): it enables both flags together, keeps
+`allow_label_policy_upgrade=False`, preserves the all-methods successor guard
+and hard-ASK ceiling, and migrates through the same source-owned
+`BootstrapMainAuthorityPredecessor(all_methods=True)` and
+`RegistryAuthorityPredecessor` without changing the single-mode values or
+default-disabled behavior. The same source-owned predecessor integrates
 with reviewed Registry successor composition (`latestPin`, `frozenHandoff`,
 historical enrollment epochs, combined Registry/functional predecessors):
 historical evidence is replayed without bootstrap and bootstrap is added to the

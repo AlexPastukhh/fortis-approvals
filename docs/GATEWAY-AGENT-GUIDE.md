@@ -68,7 +68,11 @@ own backup, promotion, autostart and rollback; initial cutover evidence is dated
   local clean `main` history into an owner-created empty private repo. It is
   hard-ASK `{DENY,ASK}` + WebAuthn and requires explicit config gate
   (`GitHubPilotConfig.bootstrap_main` / `FORTIS_GITHUB_BOOTSTRAP_MAIN=1`) plus
-  separate owner release; it does not call `create_repository`, expand token
+  separate owner release; on an existing `OWNER_ALL_METHODS_V1` + paired
+  Registry successor state activation uses the explicit combined release value
+  `ownerPolicyAuthorityUpgrade: OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1` (only with
+  `UNIFIED_V2`), preserving old single modes/default-disabled and all-methods
+  successor guard; it does not call `create_repository`, expand token
   scopes, rewrite history or auto-retry. Use only the typed
   `WorkflowClient.bootstrap_main(...)` after live capability
   `githubBootstrapMain`; absent marker means disabled/STOP. PENDING waits in

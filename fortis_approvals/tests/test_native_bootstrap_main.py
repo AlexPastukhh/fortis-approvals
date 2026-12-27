@@ -2084,6 +2084,142 @@ class BootstrapPolicyTransitionTests(unittest.TestCase):
         with self.assertRaises(Denied):
             self.build(copied_state, self.config_disabled, opt_disabled)
 
+    def test_combined_all_methods_bootstrap_literal_migrates_existing_state(self):
+        from fortis_approvals.deploy.github_pilot_helpers import _local_policy_receipt
+        from fortis_approvals.extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn
+        from fortis_approvals.extensions.runtime import ExtensionConfig
+        from fortis_approvals.r7_unified_server import _owner_release_unified_policy
+
+        expected = {
+            'OWNER_LABELS_V1': (True, False, False),
+            'OWNER_ALL_METHODS_V1': (False, True, False),
+            'OWNER_BOOTSTRAP_MAIN_V1': (False, False, True),
+            'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1': (False, True, True),
+        }
+        for literal, flags in expected.items():
+            config = ExtensionConfig({'schemaVersion': 1, 'providers': {},
+                'ownerPolicyEditor': 'UNIFIED_V2',
+                'ownerPolicyAuthorityUpgrade': literal})
+            option = _owner_release_unified_policy(config, str(uuid.uuid4()),
+                lambda: CREDS)
+            self.assertEqual((option.allow_label_policy_upgrade,
+                option.allow_all_method_policy_upgrade,
+                option.allow_bootstrap_main_policy_upgrade), flags)
+        with self.assertRaises(Denied):
+            ExtensionConfig({'schemaVersion': 1, 'providers': {},
+                'ownerPolicyAuthorityUpgrade':
+                    'OWNER_ALL_METHODS_BOOTSTRAP_MAIN_V1'})
+
+        state = self.root / 'combined-state'; state.mkdir(mode=0o700)
+        all_only = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_all_method_policy_upgrade=True)
+        core0, owner0, portal0, _ = self.build(
+            state, self.config_disabled, all_only)
+        old_authority = core0.authority.sha
+        with core0._db() as db:
+            rev, _, _ = core0._snapshot(db)
+        candidate = dict(actor=m1.ACTOR, provider='github',
+            operation='mark_pr_ready', scope='exact', target='sandbox',
+            expectedPolicy='ASK', desiredPolicy='DENY',
+            expectedRevision=rev,
+            expectedPolicyVersion=core0.policy_version,
+            reasonCode='OWNER_POLICY_CHANGE')
+        begun = portal0.editor.begin(owner0._session, owner0._csrf, candidate)
+        portal0.editor.finish(owner0._session, owner0._csrf, begun['ceremonyId'],
+            {'syntheticTestOnlyUv': True}, begun['change'])
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            old_meta = db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall()
+            old_rules = db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall()
+            old_events = db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall()
+            old_receipt = _local_policy_receipt(db)
+        self.assertEqual(old_meta[0][1], old_authority)
+        # Existing all-methods flag alone cannot migrate the enabled gate.
+        with self.assertRaises(Denied):
+            self.build(state, self.config_enabled, all_only)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), old_meta)
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='owner_local_policy_v2_authority_epochs'").fetchone())
+        combined = R7UnifiedPolicySourceOptIn(SOURCE, lambda: CREDS,
+            allow_all_method_policy_upgrade=True,
+            allow_bootstrap_main_policy_upgrade=True)
+        migrated, _, portal1, ingress1 = self.build(
+            state, self.config_enabled, combined)
+        new_authority = migrated.authority.sha
+        self.assertNotEqual(new_authority, old_authority)
+        self.assertEqual(migrated.authority.choices[
+            (m1.ACTOR, 'github', 'bootstrap_main')], {'DENY', 'ASK'})
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'ASK')
+        self.assertEqual(migrated._policy(m1.ACTOR, dict(service='github',
+            operation='mark_pr_ready', target='sandbox')), 'DENY')
+        self.assertEqual(migrated.authority.choices[
+            (m1.ACTOR, 'github', 'create_pull_request')],
+            {'DENY', 'ASK', 'ALLOW'})
+        self.assertIn('githubBootstrapMain', ingress1._dispatch(
+            '/v1/workspace/capabilities', {}, self.grant, m1.ACTOR))
+        self.assertIs(ingress1.broker.read_approval, migrated._owner_read_approval)
+        rows = portal1.editor.inventory()['operations']
+        bootstrap_row = next(r for r in rows if r['actor'] == m1.ACTOR and
+            (r['provider'], r['operation']) == ('github', 'bootstrap_main') and
+            r['scope'] == 'actor')
+        self.assertEqual(bootstrap_row['editablePolicies'], ['ASK', 'DENY'])
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            meta = db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall()
+            epochs = db.execute(
+                'SELECT id,through_revision,old_authority,new_authority,old_choices '
+                'FROM owner_local_policy_v2_authority_epochs ORDER BY id').fetchall()
+            self.assertEqual(meta[0][0], old_meta[0][0])
+            self.assertEqual(meta[0][1], new_authority)
+            self.assertEqual(meta[0][2], old_meta[0][2])
+            self.assertEqual(len(epochs), 1)
+            self.assertEqual(epochs[0][:4],
+                (1, old_meta[0][0], old_authority, new_authority))
+            self.assertEqual(db.execute(
+                'SELECT coordinate,policy FROM owner_local_policy_v2_rules '
+                'ORDER BY coordinate').fetchall(), old_rules)
+            self.assertEqual(db.execute(
+                'SELECT revision,request_id,at,owner,change '
+                'FROM owner_local_policy_v2_events ORDER BY revision').fetchall(),
+                old_events)
+            self.assertEqual(_local_policy_receipt(db)['revision'],
+                             old_receipt['revision'])
+        restarted, _, _, _ = self.build(state, self.config_enabled, combined)
+        self.assertEqual(restarted.authority.sha, new_authority)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM owner_local_policy_v2_authority_epochs'
+            ).fetchone()[0], 1)
+        # Rollback to the old all-methods-only mode fails closed on migrated state.
+        with self.assertRaises(Denied):
+            self.build(state, self.config_disabled, all_only)
+        with sqlite3.connect(state / 'approvals.sqlite') as db:
+            self.assertEqual(db.execute(
+                'SELECT revision,authority,legacy_digest '
+                'FROM owner_local_policy_v2_meta').fetchall(), meta)
+        # Combined upgrade with the gate disabled keeps default-disabled behavior.
+        state2 = self.root / 'combined-disabled'; state2.mkdir(mode=0o700)
+        disabled, _, _, disabled_ingress = self.build(
+            state2, self.config_disabled, combined)
+        self.assertEqual(disabled._policy(m1.ACTOR, dict(service='github',
+            operation='bootstrap_main', target='sandbox')), 'DENY')
+        self.assertNotIn('githubBootstrapMain', disabled_ingress._dispatch(
+            '/v1/workspace/capabilities', {}, self.grant, m1.ACTOR))
+        self.assertEqual(disabled.authority.choices[
+            (m1.ACTOR, 'github', 'create_pull_request')],
+            {'DENY', 'ASK', 'ALLOW'})
+
     def test_bootstrap_transition_preserves_prior_authority_epochs_and_rules(self):
         from fortis_approvals.extensions.owner_policy_r7_v2 import R7UnifiedPolicySourceOptIn
         state = self.root / 'epoch-state'; state.mkdir(mode=0o700)
@@ -2260,6 +2396,57 @@ class BootstrapPolicyTransitionTests(unittest.TestCase):
             ).fetchall()
         self.assertEqual([tuple(row) for row in epochs],
                          [(old_digest, new_digest)])
+        # The same combined predecessor must admit an existing all-methods +
+        # Registry/functional baseline, with only the bootstrap coordinate added.
+        all_bootstrap_predecessor = BootstrapMainAuthorityPredecessor(
+            core, scope, choices, all_methods=True)
+        all_predecessor = RegistryAuthorityPredecessor(core, scope, choices,
+            previous_functional_digests=(
+                '41d27088b48ab14887ab99602f6d86dd3ebcaf7e8e4d30b9c5b409cf6f337bb4',),
+            bootstrap_predecessor=all_bootstrap_predecessor)
+        all_variants = all_predecessor.variants()
+        self.assertGreaterEqual(len(all_variants), 2)
+        all_functional = [(variant_scope, variant_baseline)
+            for variant_scope, variant_baseline in all_variants
+            if 'registryFunctional' in variant_scope]
+        self.assertTrue(all_functional)
+        all_old_scope, all_old_baseline = all_functional[0]
+        all_old_choices = dict(all_predecessor.choices)
+        self.assertNotIn((m1.ACTOR, 'github', 'bootstrap_main'), all_old_choices)
+        all_old_digest = PolicyAdmission(core, all_old_choices,
+            scope_binding=all_old_scope,
+            historical_baseline=all_old_baseline).sha
+        all_old_path = self.root / 'bootstrap-registry-all-old.sqlite'
+        all_old_core = UnifiedPolicyCore(all_old_path, adapters=adapters,
+            policies=all_old_baseline, authenticator=auth,
+            owner_verifier=self.owner, policy_version='all-old-registry')
+        all_old_core.install_policy_authority(all_old_choices,
+            scope_binding=all_old_scope)
+        self.assertEqual(all_old_core.authority.sha, all_old_digest)
+        all_new_path = self.root / 'bootstrap-registry-all-new.sqlite'
+        with closing(sqlite3.connect(all_old_path)) as source, \
+                closing(sqlite3.connect(all_new_path)) as target:
+            source.backup(target)
+        all_new_path.chmod(0o600)
+        all_new_core = UnifiedPolicyCore(all_new_path, adapters=adapters,
+            policies=policies, authenticator=auth, owner_verifier=self.owner,
+            policy_version='all-new-registry')
+        all_new_digest = PolicyAdmission(all_new_core, choices,
+            scope_binding=scope).sha
+        all_new_core.install_policy_authority(choices, scope_binding=scope,
+            reviewed_registry_predecessor=all_predecessor,
+            reviewed_bootstrap_predecessor=all_bootstrap_predecessor,
+            reviewed_upgrade_from=all_predecessor.choices)
+        self.assertEqual(all_new_core.authority.sha, all_new_digest)
+        self.assertEqual(all_new_core.authority.choices[
+            (m1.ACTOR, 'github', 'bootstrap_main')], {'DENY', 'ASK'})
+        with all_new_core._db() as db:
+            all_epochs = db.execute(
+                'SELECT old_authority,new_authority '
+                'FROM owner_local_policy_v2_authority_epochs ORDER BY id'
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in all_epochs],
+                         [(all_old_digest, all_new_digest)])
 
 
 class BootstrapGateDisabledTests(unittest.TestCase):
